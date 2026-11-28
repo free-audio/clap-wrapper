@@ -271,6 +271,11 @@ bool Plugin::connectClap(const clap_plugin_t *clap)
 
   getExtension(_plugin, _ext._preset_load, CLAP_EXT_PRESET_LOAD);
   if (!_ext._preset_load) getExtension(_plugin, _ext._preset_load, CLAP_EXT_PRESET_LOAD_COMPAT);
+  getExtension(_plugin, _ext._remote_controls, CLAP_EXT_REMOTE_CONTROLS);
+  if (_ext._remote_controls == nullptr)
+  {
+    getExtension(_plugin, _ext._remote_controls, CLAP_EXT_REMOTE_CONTROLS_COMPAT);
+  }
   getExtension(_plugin, _ext._auv2_param_ordering, CLAP_PLUGIN_AUV2_PARAM_ORDERING);
   getExtension(_plugin, _ext._standalone_features, CLAP_WRAPPER_STANDALONE_FEATURES);
 

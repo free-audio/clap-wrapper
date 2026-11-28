@@ -1814,6 +1814,51 @@ static const char *const _windowApi = CLAP_WINDOW_API_COCOA;
   return [AUParameterTree createTreeWithChildren:@[]];
 }
 
+// The few controls a host's compact view shows (Logic Pro for iPad's plug-in
+// controls, GarageBand's), in the plugin's own order: its remote-control
+// pages, first page first. A plugin without them gets AUAudioUnit's answer,
+// and the host takes the first parameters in the tree, whatever they are.
+- (NSArray<NSNumber *> *)parametersForOverviewWithCount:(NSInteger)count
+{
+  if (count <= 0 || !_impl || !_impl->_plugin || !_impl->_parameterTree)
+  {
+    return [super parametersForOverviewWithCount:count];
+  }
+
+  const clap_plugin_t *plugin = _impl->_plugin->_plugin;
+  const clap_plugin_remote_controls_t *remote = _impl->_plugin->_ext._remote_controls;
+  if (!remote)
+  {
+    return [super parametersForOverviewWithCount:count];
+  }
+
+  const NSUInteger wanted = (NSUInteger)count;
+  NSMutableArray<NSNumber *> *addresses = [NSMutableArray new];
+  {
+    auto mainGuard = _impl->_plugin->AlwaysMainThread();
+    const uint32_t pages = remote->count(plugin);
+    for (uint32_t p = 0; p < pages && addresses.count < wanted; ++p)
+    {
+      clap_remote_controls_page_t page{};
+      if (!remote->get(plugin, p, &page)) continue;
+
+      for (uint32_t i = 0; i < CLAP_REMOTE_CONTROLS_COUNT && addresses.count < wanted; ++i)
+      {
+        const clap_id paramId = page.param_ids[i];
+        if (paramId == CLAP_INVALID_ID) continue;
+        // Only what the tree holds: a hidden parameter is not in it.
+        if (![_impl->_parameterTree parameterWithAddress:(AUParameterAddress)paramId]) continue;
+
+        NSNumber *address = @((AUParameterAddress)paramId);
+        if (![addresses containsObject:address]) [addresses addObject:address];
+      }
+    }
+  }
+
+  if (addresses.count == 0) return [super parametersForOverviewWithCount:count];
+  return addresses;
+}
+
 - (NSArray<NSString *> *)MIDIOutputNames
 {
   if (_impl && !_impl->_midiOutputNames.empty())
