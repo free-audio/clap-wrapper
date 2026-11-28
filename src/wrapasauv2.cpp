@@ -2368,7 +2368,8 @@ void WrapAsAUV2::flushParameters()
 
 void WrapAsAUV2::drainParameterEvents()
 {
-  // onIdle()'s stopped-host test: while a host renders, its next render delivers the queue
+  // While a host renders, its next render delivers the queue, so a save or restore during playback
+  // can miss the last buffer's sets.
   const bool rendering =
       _initialized && (_renderedSinceIdle || _idleTicksSinceRender < _idleTicksBeforeFlush);
   if (!_requestedFlush || rendering) return;
