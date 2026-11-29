@@ -1936,6 +1936,12 @@ bool ClapAsVst3::register_timer(uint32_t period_ms, clap_id *timer_id)
       // pass the id to the plugin
       *timer_id = to.timer_id;
 #if LIN
+      // The host's run loop holds a raw pointer to a registered handler, so it
+      // has to be unregistered before it is released.
+      if (auto *const runLoop = _iRunLoop.load(); to.handler && runLoop)
+      {
+        runLoop->unregisterTimer(to.handler.get());
+      }
       to.handler.reset();
       attachTimers(_iRunLoop);
 #endif
@@ -2219,7 +2225,8 @@ void ClapAsVst3::attachTimers(Steinberg::Linux::IRunLoop *r)
 
     for (auto &t : _timersObjects)
     {
-      if (!t.handler)
+      // period 0 is a slot freed by unregister_timer() and waiting for reuse
+      if (!t.handler && t.period > 0)
       {
         t.handler = Steinberg::owned(new TimerHandler(this, t.timer_id));
         r->registerTimer(t.handler.get(), t.period);
