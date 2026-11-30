@@ -106,7 +106,7 @@ void SettingsWindow::build()
   heading.text = "Audio/MIDI Setup for " + name;
   headingRule.kind = Kind::Rule;
 
-  label(apiLabel, "Audio API:");
+  label(apiLabel, "Engine:");
   menu(api, [this] { onApiChanged(); });
   label(outputLabel, "Output:");
   menu(output, [this] { onDeviceChanged(); });
