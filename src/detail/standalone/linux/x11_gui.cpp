@@ -164,6 +164,13 @@ void X11Gui::runloop()
 
         if (tfd != fdToTimerId.end())
         {
+          // a timerfd stays readable until its expirations are read, and the epoll here is
+          // level triggered, so without this epoll_wait returns at once from now on and we
+          // spin through on_timer at 100 % CPU. Read before on_timer, which may unregister
+          // (and close) this very timer.
+          uint64_t expirations{0};
+          if (read(fd, &expirations, sizeof(expirations)) != sizeof(expirations)) continue;
+
           if (plugin->_ext._timer)
           {
             plugin->_ext._timer->on_timer(plugin->_plugin, tfd->second);
@@ -572,8 +579,12 @@ bool X11Gui::register_timer(int period_ms, clap_id *tid)
   int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
   struct itimerspec ts;
   memset(&ts, 0, sizeof(ts));
-  ts.it_interval.tv_nsec = period_ms * 1e6;  // Repeat every 1s
-  ts.it_value.tv_nsec = period_ms * 1e6;     // First expiry in 1s
+  // tv_nsec has to stay below one second, or timerfd_settime fails with EINVAL; and a zero
+  // it_value would disarm the timer, so a period of 0 runs as fast as a 1 ms one
+  const auto period = std::max(period_ms, 1);
+  ts.it_interval.tv_sec = period / 1000;
+  ts.it_interval.tv_nsec = (period % 1000) * 1000000L;
+  ts.it_value = ts.it_interval;
   timerfd_settime(tfd, 0, &ts, NULL);
 
   epoll_event event;
