@@ -2292,8 +2292,8 @@ void Plugin::createSettingsControls()
   // in tab order
   settings.heading.create(WC_STATICW, "", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, Id::Static, parent);
 
-  label(settings.apiLabel, "Audio API:");
-  settings.api.create("Audio API", Id::AudioApi, parent);
+  label(settings.apiLabel, "Engine:");
+  settings.api.create("Engine", Id::AudioApi, parent);
   label(settings.outputLabel, "Output:");
   settings.output.create("Output", Id::AudioOutput, parent);
   label(settings.outputChannelsLabel, "Output Channels:");
