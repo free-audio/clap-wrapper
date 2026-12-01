@@ -456,8 +456,11 @@ static MIDIPortRef sMIDIInputPort = 0;
     // The TCC dialog is async, so on first launch the engine is built
     // WITHOUT the input node — rebuild it once the user grants access,
     // otherwise an effect processes silence until the app is relaunched.
-    if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] ==
-        AVAuthorizationStatusNotDetermined)
+    // Never without a microphone usage text in the Info.plist: macOS ends
+    // an app that asks then. The input stays silent instead.
+    if ([[NSBundle mainBundle] objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"] &&
+        [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] ==
+            AVAuthorizationStatusNotDetermined)
     {
       [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
                                completionHandler:^(BOOL granted) {

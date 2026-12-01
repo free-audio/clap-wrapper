@@ -589,8 +589,10 @@ static bool showingAudioError{false};
   // microphone access only for a plugin with audio inputs, which initialize() has counted
   // by now: an instrument never opens an input, and asking anyway puts a permission dialog
   // in front of every first launch of it. while that dialog is unanswered, opening a device
-  // that has inputs as well as outputs blocks for every app on the machine
+  // that has inputs as well as outputs blocks for every app on the machine. never without a
+  // microphone usage text in the Info.plist (NO_MICROPHONE): macOS ends an app that asks then
   if (freeaudio::clap_wrapper::standalone::getStandaloneHost()->numAudioInputs > 0 &&
+      [[NSBundle mainBundle] objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"] &&
       [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] ==
           AVAuthorizationStatusNotDetermined)
   {
