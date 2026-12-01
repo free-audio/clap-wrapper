@@ -40,33 +40,40 @@ target_add_auv2_wrapper(
         MACOS_EMBEDDED_CLAP_LOCATION "$<TARGET_BUNDLE_DIR:${PROJECT_NAME}_clap>"
 )
 
-add_library(classinfo-load-status-clap MODULE classinfo_load_status.cpp)
-target_compile_definitions(classinfo-load-status-clap PRIVATE CLASSINFO_LOAD_STATUS_CLAP)
-target_link_libraries(classinfo-load-status-clap PRIVATE clap)
-target_add_clap_configuration(TARGET classinfo-load-status-clap
-        OUTPUT_NAME classinfo-load-status
-        BUNDLE_IDENTIFIER "org.free-audio.classinfo-load-status.clap"
-        BUNDLE_VERSION "1.0"
-)
+function(add_classinfo_load_status_fixtures)
+    # Both AU variants share a bundle name and are loaded from the build tree.
+    set(CLAP_WRAPPER_COPY_AFTER_BUILD OFF)
 
-foreach(format IN ITEMS WRAPPER JUCE)
-    set(component classinfo-load-status-${format})
-    add_library(${component} MODULE)
-    set_target_properties(${component} PROPERTIES
-            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${format}")
-    target_add_auv2_wrapper(TARGET ${component}
+    add_library(classinfo-load-status-clap MODULE classinfo_load_status.cpp)
+    target_compile_definitions(classinfo-load-status-clap PRIVATE CLASSINFO_LOAD_STATUS_CLAP)
+    target_link_libraries(classinfo-load-status-clap PRIVATE clap)
+    target_add_clap_configuration(TARGET classinfo-load-status-clap
             OUTPUT_NAME classinfo-load-status
-            BUNDLE_IDENTIFIER "org.free-audio.classinfo-load-status.${format}"
+            BUNDLE_IDENTIFIER "org.free-audio.classinfo-load-status.clap"
             BUNDLE_VERSION "1.0"
-            MANUFACTURER_NAME "Free Audio"
-            MANUFACTURER_CODE "FrAD"
-            SUBTYPE_CODE "ClSt"
-            INSTRUMENT_TYPE "aumu"
-            DICTIONARY_STREAM_FORMAT ${format}
-            MACOS_EMBEDDED_CLAP_LOCATION "$<TARGET_BUNDLE_DIR:classinfo-load-status-clap>"
     )
-    add_dependencies(${component}-build-helper classinfo-load-status-clap)
-endforeach()
+
+    foreach(format IN ITEMS WRAPPER JUCE)
+        set(component classinfo-load-status-${format})
+        add_library(${component} MODULE)
+        set_target_properties(${component} PROPERTIES
+                LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${format}")
+        target_add_auv2_wrapper(TARGET ${component}
+                OUTPUT_NAME classinfo-load-status
+                BUNDLE_IDENTIFIER "org.free-audio.classinfo-load-status.${format}"
+                BUNDLE_VERSION "1.0"
+                MANUFACTURER_NAME "Free Audio"
+                MANUFACTURER_CODE "FrAD"
+                SUBTYPE_CODE "ClSt"
+                INSTRUMENT_TYPE "aumu"
+                DICTIONARY_STREAM_FORMAT ${format}
+                MACOS_EMBEDDED_CLAP_LOCATION "$<TARGET_BUNDLE_DIR:classinfo-load-status-clap>"
+        )
+        add_dependencies(${component}-build-helper classinfo-load-status-clap)
+    endforeach()
+endfunction()
+
+add_classinfo_load_status_fixtures()
 
 add_executable(classinfo-load-status-test classinfo_load_status.cpp)
 target_link_libraries(classinfo-load-status-test PRIVATE "-framework AudioToolbox" "-framework CoreFoundation")
