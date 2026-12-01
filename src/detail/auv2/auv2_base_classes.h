@@ -561,7 +561,10 @@ class WrapAsAUV2 : public ausdk::AUBase,
     if (!_processAdapter) return kAudioUnitErr_Uninitialized;
 
     const int16_t channel = static_cast<int16_t>(inGroupID & 0x0F);
-    const int32_t key = static_cast<int32_t>(inParams.mPitch + 0.5f) & 0x7F;  // nearest MIDI key
+    // Saturate the rounded pitch at the top MIDI key. The adapter carries the remainder as tuning.
+    constexpr int32_t maxKey = 0x7F;
+    const int32_t roundedKey = static_cast<int32_t>(inParams.mPitch + 0.5f);
+    const int32_t key = roundedKey > maxKey ? maxKey : roundedKey & maxKey;
     // Hand back a unique instance id that also embeds the key in its low 7 bits
     // so StopNote (which only receives the id) can recover it without a table.
     const int32_t note_id = ((_noteInstanceCounter++ & 0x7FFF) << 7) | key;
