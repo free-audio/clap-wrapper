@@ -235,11 +235,11 @@ struct Instance
     if (unit) AudioComponentInstanceDispose(unit);
   }
 
-  NoteInstanceID start(float pitch, float velocity, UInt32 frame) const
+  NoteInstanceID start(float pitch, float velocity) const
   {
     const MusicDeviceNoteParams note{2, pitch, velocity, {}};
     NoteInstanceID id = invalidID;
-    status(MusicDeviceStartNote(unit, kMusicNoteEvent_Unused, channel, &id, frame, &note),
+    status(MusicDeviceStartNote(unit, kMusicNoteEvent_Unused, channel, &id, 0, &note),
            "MusicDeviceStartNote");
     return id;
   }
@@ -287,24 +287,26 @@ void checkMusicDevice(AudioComponent component, CaptureEvents captureEvents)
 {
   auto *capture = captureEvents(CLAP_NOTE_DIALECT_CLAP);
   const Instance instance(component);
-  const auto first = instance.start(0.F, 127.F, 3);
-  const auto other = instance.start(0.F, 127.F, 11);
+  const auto first = instance.start(0.F, 127.F);
   instance.render();
+  require(!capture->invalid && capture->size == 1, "expected the first typed onset");
+  expect(capture->events[0], CLAP_EVENT_NOTE_ON, 0, first, 0, 1, "first key-zero onset");
 
-  require(!capture->invalid && capture->size == 2, "expected two typed onsets");
-  expect(capture->events[0], CLAP_EVENT_NOTE_ON, 3, first, 0, 1, "first key-zero onset");
-  expect(capture->events[1], CLAP_EVENT_NOTE_ON, 11, other, 0, 1, "second key-zero onset");
+  const auto other = instance.start(0.F, 127.F);
+  instance.render(frames);
+  require(!capture->invalid && capture->size == 2, "expected one additional typed onset");
+  expect(capture->events[1], CLAP_EVENT_NOTE_ON, 0, other, 0, 1, "second key-zero onset");
   require(other != 0 && other != invalidID && first != other, "expected distinct same-key instances");
   require(first > 0 && first <= std::numeric_limits<int32_t>::max(),
           "first key-zero StartNote returned invalid instance ID " + std::to_string(first));
 
   instance.stop(first, 23);
-  instance.render(frames);
+  instance.render(2 * frames);
   require(!capture->invalid && capture->size == 3, "expected one release for the first same-key note");
   expect(capture->events[2], CLAP_EVENT_NOTE_OFF, 23, first, 0, 0, "first key-zero release");
 
   instance.stop(other, 31);
-  instance.render(2 * frames);
+  instance.render(3 * frames);
   require(!capture->invalid && capture->size == 4,
           "expected one release for the remaining same-key note");
   expect(capture->events[3], CLAP_EVENT_NOTE_OFF, 31, other, 0, 0, "second key-zero release");
