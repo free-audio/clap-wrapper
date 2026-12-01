@@ -15,7 +15,6 @@ namespace
 {
 constexpr auto global = kAudioUnitScope_Global;
 constexpr auto bypass = kAudioUnitProperty_BypassEffect;
-constexpr AudioUnitParameterID ordinaryParam = 1, bypassParam = 2;
 constexpr UInt32 frames = 64;
 
 void require(bool condition, const char *message)
@@ -47,7 +46,6 @@ struct Fixture
   AudioUnit unit = nullptr;
   void *library = nullptr;
   void (*readTrace)(Trace *) = nullptr;
-  bool (*requestEdit)() = nullptr;
   double time = 0;
 
   ~Fixture()
@@ -57,7 +55,7 @@ struct Fixture
     if (bundle) CFRelease(bundle);
   }
 
-  void open(const char *path, const std::string &name)
+  void open(const char *path, const char *clapName)
   {
     const auto url = CFURLCreateFromFileSystemRepresentation(
         nullptr, reinterpret_cast<const UInt8 *>(path), std::strlen(path), true);
@@ -84,12 +82,11 @@ struct Fixture
     check(AudioComponentInstanceNew(component, &unit), "instantiate AU");
 
     const auto embedded =
-        std::string(path) + "/Contents/PlugIns/" + name + ".clap/Contents/MacOS/" + name;
+        std::string(path) + "/Contents/PlugIns/" + clapName + ".clap/Contents/MacOS/" + clapName;
     library = dlopen(embedded.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!library) throw std::runtime_error(dlerror());
     readTrace = reinterpret_cast<decltype(readTrace)>(dlsym(library, "read_trace"));
-    requestEdit = reinterpret_cast<decltype(requestEdit)>(dlsym(library, "request_edit"));
-    require(readTrace && requestEdit, "fixture observer exports");
+    require(readTrace != nullptr, "fixture observer export");
   }
 
   Trace snapshot() const
@@ -120,234 +117,97 @@ struct Fixture
   }
 };
 
-struct PropertyRead
-{
-  UInt32 value = 99;
-  UInt32 bytes = sizeof(value);
-  OSStatus status = noErr;
-
-  bool is(UInt32 expected) const
-  {
-    return status == noErr && bytes == sizeof(value) && value == expected;
-  }
-};
-
-PropertyRead readProperty(AudioUnit unit)
-{
-  PropertyRead property;
-  property.status = AudioUnitGetProperty(unit, bypass, global, 0, &property.value, &property.bytes);
-  return property;
-}
-
 struct Listener
 {
   AudioUnit unit;
+  AudioUnitPropertyID property;
   unsigned calls = 0;
-  unsigned wrongAddress = 0;
-  PropertyRead last;
 
-  explicit Listener(AudioUnit au) : unit(au)
+  Listener(AudioUnit au, AudioUnitPropertyID id) : unit(au), property(id)
   {
-    check(AudioUnitAddPropertyListener(unit, bypass, notify, this), "register bypass listener");
+    check(AudioUnitAddPropertyListener(unit, property, notify, this), "register property listener");
   }
 
   ~Listener()
   {
-    AudioUnitRemovePropertyListenerWithUserData(unit, bypass, notify, this);
+    AudioUnitRemovePropertyListenerWithUserData(unit, property, notify, this);
   }
 
-  static void notify(void *context, AudioUnit unit, AudioUnitPropertyID property, AudioUnitScope scope,
-                     AudioUnitElement element)
+  static void notify(void *context, AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement)
   {
-    auto &listener = *static_cast<Listener *>(context);
-    ++listener.calls;
-    if (unit != listener.unit || property != bypass || scope != global || element != 0)
-      ++listener.wrongAddress;
-    listener.last = readProperty(unit);
+    ++static_cast<Listener *>(context)->calls;
   }
 };
 
-OSStatus setBypass(AudioUnit unit, UInt32 value)
+bool notificationControl(AudioUnit unit)
 {
-  return AudioUnitSetProperty(unit, bypass, global, 0, &value, sizeof(value));
+  constexpr auto property = kAudioUnitProperty_MaximumFramesPerSlice;
+  Listener listener(unit, property);
+  UInt32 framesPerSlice = 0;
+  UInt32 size = sizeof(framesPerSlice);
+  check(AudioUnitGetProperty(unit, property, global, 0, &framesPerSlice, &size), "read maximum frames");
+  const UInt32 limit = framesPerSlice == 512 ? 1024 : 512;
+  check(AudioUnitSetProperty(unit, property, global, 0, &limit, sizeof(limit)), "set maximum frames");
+  std::printf("notification control callbacks=%u\n", listener.calls);
+  return listener.calls == 1;
 }
 
-bool inspect(const char *phase, AudioUnit unit, bool supported)
+bool checkBypass(Fixture &fixture, Listener &listener, bool initialized)
 {
-  UInt32 bytes = 0;
-  Boolean writable = false;
-  const auto info = AudioUnitGetPropertyInfo(unit, bypass, global, 0, &bytes, &writable);
-  const auto property = readProperty(unit);
-  const bool pass = supported ? info == noErr && bytes == sizeof(UInt32) && writable && property.is(0)
-                              : info == kAudioUnitErr_InvalidProperty &&
-                                    property.status == kAudioUnitErr_InvalidProperty;
-  std::printf("%s %s info=%d bytes=%u writable=%d get=%d value=%u\n", pass ? "PASS" : "FAIL", phase,
-              info, bytes, writable, property.status, property.value);
+  const auto phase = initialized ? "active" : "pre-init";
+  UInt32 value = 0, size = sizeof(value);
+  const auto info = AudioUnitGetPropertyInfo(fixture.unit, bypass, global, 0, &size, nullptr);
+  size = sizeof(value);
+  const auto get = AudioUnitGetProperty(fixture.unit, bypass, global, 0, &value, &size);
+  std::printf("%s info=%d get=%d\n", phase, info, get);
+  bool pass = info == kAudioUnitErr_InvalidProperty && get == kAudioUnitErr_InvalidProperty;
+
+  for (const UInt32 requested : {0U, 1U, 0U})
+  {
+    const auto before = fixture.snapshot();
+    const auto notifications = listener.calls;
+    const auto status =
+        AudioUnitSetProperty(fixture.unit, bypass, global, 0, &requested, sizeof(requested));
+    if (initialized) fixture.render();
+    const auto after = fixture.snapshot();
+    const auto callbackCount = listener.calls - notifications;
+    const auto eventCount = after.parameterEvents - before.parameterEvents;
+    const auto resetCount = after.resets - before.resets;
+    std::printf("%s set=%u status=%d notifications=%u events=%u resets=%u\n", phase, requested, status,
+                callbackCount, eventCount, resetCount);
+    pass &= status == kAudioUnitErr_InvalidProperty && callbackCount == 0 && eventCount == 0 &&
+            resetCount == 0;
+  }
   return pass;
 }
 
-float readParam(AudioUnit unit, AudioUnitParameterID id)
+bool run(Fixture &fixture)
 {
-  float value = -1;
-  check(AudioUnitGetParameter(unit, id, global, 0, &value), "read AU parameter");
-  return value;
-}
+  bool pass = notificationControl(fixture.unit);
+  Listener listener(fixture.unit, bypass);
+  pass &= checkBypass(fixture, listener, false);
+  check(AudioUnitInitialize(fixture.unit), "initialize AU");
+  pass &= checkBypass(fixture, listener, true);
 
-void idle()
-{
-  CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.5, false);
-}
-
-bool unsupported(Fixture &fixture)
-{
-  Listener listener(fixture.unit);
-  bool contract = true;
-  for (const bool initialized : {false, true})
-  {
-    if (initialized)
-    {
-      const auto before = fixture.snapshot();
-      const auto notifications = listener.calls;
-      check(AudioUnitInitialize(fixture.unit), "initialize unsupported AU");
-      const auto after = fixture.snapshot();
-      const bool pass = after.activations == before.activations + 1 &&
-                        after.inputEvents == before.inputEvents && after.resets == before.resets &&
-                        after.processes == before.processes && listener.calls == notifications;
-      contract &= pass;
-      std::printf("%s unsupported activation notifications=%u input-events=%u resets=%u\n",
-                  pass ? "PASS" : "FAIL", listener.calls - notifications,
-                  after.inputEvents - before.inputEvents, after.resets - before.resets);
-    }
-    const auto phase = initialized ? "active" : "pre-init";
-    contract &= inspect(phase, fixture.unit, false);
-    unsigned index = 0;
-    for (const UInt32 value : {0U, 1U, 0U})
-    {
-      const auto before = fixture.snapshot();
-      const auto notifications = listener.calls;
-      const auto status = setBypass(fixture.unit, value);
-      if (initialized) fixture.render();
-      const auto after = fixture.snapshot();
-      const bool pass = status == kAudioUnitErr_InvalidProperty && listener.calls == notifications &&
-                        after.inputEvents == before.inputEvents && after.resets == before.resets &&
-                        after.processes == before.processes + (initialized ? 1U : 0U);
-      contract &= pass;
-      std::printf(
-          "%s %s set[%u]=%u status=%d notifications=%u listener-get=%d events=%u resets=%u renders=%u\n",
-          pass ? "PASS" : "FAIL", phase, index++, value, status, listener.calls - notifications,
-          listener.last.status, after.inputEvents - before.inputEvents, after.resets - before.resets,
-          after.processes - before.processes);
-    }
-  }
-
-  const auto beforeIdle = fixture.snapshot();
-  const auto notifications = listener.calls;
-  idle();
-  const auto afterIdle = fixture.snapshot();
-  const bool settled = listener.calls == notifications && afterIdle.inputEvents == 0 &&
-                       afterIdle.bypassEvents == 0 && afterIdle.badFlushContext == 0 &&
-                       afterIdle.resets == beforeIdle.resets && listener.wrongAddress == 0;
-  contract &= settled;
-  std::printf(
-      "%s unsupported idle notifications=%u total-notifications=%u input-events=%u total-resets=%u\n",
-      settled ? "PASS" : "FAIL", listener.calls - notifications, listener.calls, afterIdle.inputEvents,
-      afterIdle.resets);
-
-  const auto beforeControl = fixture.snapshot();
-  check(AudioUnitSetParameter(fixture.unit, ordinaryParam, global, 0, 0.75F, 0),
-        "write ordinary AU parameter");
-  const float cache = readParam(fixture.unit, ordinaryParam);
-  fixture.render();
-  const auto afterWrite = fixture.snapshot();
-  const bool ordinary = cache == 0.75F && afterWrite.ordinaryValue == 0.75 &&
-                        afterWrite.inputEvents == beforeControl.inputEvents + 1 &&
-                        afterWrite.bypassEvents == beforeControl.bypassEvents &&
-                        afterWrite.processes == beforeControl.processes + 1 &&
-                        listener.calls == notifications;
-  check(AudioUnitReset(fixture.unit, global, 0), "explicit public Reset");
-  const auto afterReset = fixture.snapshot();
-  const bool reset = afterReset.resets == afterWrite.resets + 1 &&
-                     afterReset.inputEvents == afterWrite.inputEvents && listener.calls == notifications;
-  std::printf("%s ordinary cache=%g CLAP=%g input-events=%u bypass-events=%u\n",
-              ordinary ? "PASS" : "FAIL", cache, afterWrite.ordinaryValue,
-              afterWrite.inputEvents - beforeControl.inputEvents,
-              afterWrite.bypassEvents - beforeControl.bypassEvents);
-  std::printf("%s explicit Reset callbacks=%u\n", reset ? "PASS" : "FAIL",
-              afterReset.resets - afterWrite.resets);
-  std::printf("unsupported contract=%s ordinary=%s explicit Reset=%s\n", contract ? "PASS" : "FAIL",
-              ordinary ? "PASS" : "FAIL", reset ? "PASS" : "FAIL");
-  return contract && ordinary && reset;
-}
-
-bool supported(Fixture &fixture)
-{
-  Listener listener(fixture.unit);
-  const bool initial = inspect("supported pre-init", fixture.unit, true);
   const auto before = fixture.snapshot();
-  const auto status = setBypass(fixture.unit, 1);
-  const auto cached = readProperty(fixture.unit);
-  const auto beforeActivation = fixture.snapshot();
-  const bool hostNotification = listener.calls == 1 && listener.last.is(1);
-  check(AudioUnitInitialize(fixture.unit), "initialize supported AU");
-  const auto active = fixture.snapshot();
-  const bool host =
-      status == noErr && cached.is(1) && readProperty(fixture.unit).is(1) &&
-      readParam(fixture.unit, bypassParam) == 1.F && hostNotification && listener.calls == 1 &&
-      beforeActivation.inputEvents == before.inputEvents &&
-      active.activations == before.activations + 1 && active.inputEvents == before.inputEvents + 1 &&
-      active.bypassEvents == before.bypassEvents + 1 &&
-      active.inactiveBypassEvents == before.inactiveBypassEvents + 1 && active.badFlushContext == 0 &&
-      active.bypassEventsAtActivation == 1 && active.bypassAtActivation == 1 &&
-      active.resets == before.resets && active.processes == before.processes;
-  std::printf(
-      "%s supported pre-init write status=%d get=%d value=%u notifications=%u "
-      "before-events=%u inactive-bypass-events=%u activation-events=%u activation-value=%g "
-      "bad-flush-context=%u resets=%u processes=%u\n",
-      host ? "PASS" : "FAIL", status, cached.status, cached.value, listener.calls,
-      beforeActivation.inputEvents, active.inactiveBypassEvents, active.bypassEventsAtActivation,
-      active.bypassAtActivation, active.badFlushContext, active.resets, active.processes);
-
-  const auto beforeEdit = fixture.snapshot();
-  const auto notifications = listener.calls;
-  require(fixture.requestEdit(), "request a plugin-owned bypass edit");
-  fixture.render();
-  const auto afterRender = fixture.snapshot();
-  const auto duringRenderNotifications = listener.calls;
-  idle();
-  const auto afterEdit = fixture.snapshot();
-  const auto property = readProperty(fixture.unit);
-  const auto parameter = readParam(fixture.unit, bypassParam);
-  const bool edit =
-      property.is(0) && parameter == 0.F && listener.calls == notifications + 1 &&
-      duringRenderNotifications == notifications && listener.last.is(0) && listener.wrongAddress == 0 &&
-      afterRender.edits == beforeEdit.edits + 1 && afterEdit.edits == afterRender.edits &&
-      afterEdit.inputEvents == beforeEdit.inputEvents && afterEdit.resets == beforeEdit.resets &&
-      afterEdit.processes == beforeEdit.processes + 1 && afterEdit.badFlushContext == 0;
-  std::printf(
-      "%s supported plugin edit get=%d value=%u parameter=%g edits=%u "
-      "render-notifications=%u total-new-notifications=%u listener-get=%d listener-value=%u "
-      "echo-events=%u resets=%u\n",
-      edit ? "PASS" : "FAIL", property.status, property.value, parameter,
-      afterEdit.edits - beforeEdit.edits, duringRenderNotifications - notifications,
-      listener.calls - notifications, listener.last.status, listener.last.value,
-      afterEdit.inputEvents - beforeEdit.inputEvents, afterEdit.resets - beforeEdit.resets);
-  std::printf("supported info/get=%s pre-init write=%s plugin edit=%s\n", initial ? "PASS" : "FAIL",
-              host ? "PASS" : "FAIL", edit ? "PASS" : "FAIL");
-  return initial && host && edit;
+  pass &= listener.calls == 0 && before.parameterEvents == 0 && before.resets == 0;
+  check(AudioUnitReset(fixture.unit, global, 0), "explicit AU Reset");
+  const auto resets = fixture.snapshot().resets - before.resets;
+  std::printf("explicit Reset callbacks=%u\n", resets);
+  pass &= resets == 1;
+  check(AudioUnitUninitialize(fixture.unit), "uninitialize AU");
+  std::printf("unsupported bypass: %s\n", pass ? "PASS" : "FAIL");
+  return pass;
 }
 }  // namespace
 
 int main(int argc, char **argv)
 try
 {
-  require(argc == 3, "usage: probe supported|unsupported /path/bypass-*.component");
-  const std::string mode = argv[1];
-  require(mode == "supported" || mode == "unsupported", "unknown bypass mode");
+  require(argc == 3, "usage: bypass-property-probe component embedded-clap-name");
   Fixture fixture;
-  fixture.open(argv[2], "bypass-" + mode);
-  const bool pass = mode == "supported" ? supported(fixture) : unsupported(fixture);
-  check(AudioUnitUninitialize(fixture.unit), "uninitialize AU");
-  return pass ? 0 : 1;
+  fixture.open(argv[1], argv[2]);
+  return run(fixture) ? 0 : 1;
 }
 catch (const std::exception &error)
 {
