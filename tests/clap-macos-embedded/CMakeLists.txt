@@ -5,6 +5,8 @@
 
 project(clap-macos-embedded VERSION 0.9.0)
 
+add_subdirectory(bypass-property)
+
 set(PRODUCT_NAME "Clap Macos Embedded")
 
 add_library(${PROJECT_NAME}_clap MODULE

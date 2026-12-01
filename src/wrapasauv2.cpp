@@ -1335,6 +1335,8 @@ OSStatus WrapAsAUV2::SetProperty(AudioUnitPropertyID inID, AudioUnitScope inScop
           return kAudioUnitErr_InvalidPropertyValue;
         }
 
+        if (_bypassParamID == CLAP_INVALID_ID) return kAudioUnitErr_InvalidProperty;
+
         const bool tempNewSetting = *static_cast<const UInt32 *>(inData) != 0;
         LOGDETAIL("[clap-wrapper] auv2: host set BypassEffect={} (was {})", tempNewSetting ? 1 : 0,
                   IsBypassEffect() ? 1 : 0);
