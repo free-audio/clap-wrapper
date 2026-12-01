@@ -562,9 +562,10 @@ class WrapAsAUV2 : public ausdk::AUBase,
 
     const int16_t channel = static_cast<int16_t>(inGroupID & 0x0F);
     const int32_t key = static_cast<int32_t>(inParams.mPitch + 0.5f) & 0x7F;  // nearest MIDI key
-    // Hand back a unique instance id that also embeds the key in its low 7 bits
-    // so StopNote (which only receives the id) can recover it without a table.
-    const int32_t note_id = ((_noteInstanceCounter++ & 0x7FFF) << 7) | key;
+    // AU reserves zero as a note token. Use a positive serial even for key zero.
+    // ProcessAdapter::stopNote recovers the key from the low 7 bits.
+    const int32_t serial = (_noteInstanceCounter++ & 0x7FFF) + 1;
+    const int32_t note_id = (serial << 7) | key;
     *outNoteInstanceID = note_id;
 
     _processAdapter->startNote(note_id, channel, inParams.mPitch, inParams.mVelocity,
