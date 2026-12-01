@@ -561,25 +561,6 @@ static bool showingAudioError{false};
   std::string pid{PLUGIN_ID};
   int pindex{PLUGIN_INDEX};
 
-#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 101400
-  switch ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio])
-  {
-    case AVAuthorizationStatusNotDetermined:
-    {
-      // The app hasn't yet asked the user for camera access.
-      [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
-                               completionHandler:^(BOOL granted) {
-                                 if (granted)
-                                 {
-                                 }
-                               }];
-      break;
-    }
-    default:
-      break;
-  }
-#endif
-
   // before the plugin is created: a plugin asks supports_audio_midi_configuration_screen
   // from init() or from its GUI's create(), and both run inside mainCreatePlugin and the
   // block below it
@@ -603,6 +584,23 @@ static bool showingAudioError{false};
     [self showWindow];
     return;
   }
+
+#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 101400
+  // microphone access only for a plugin with audio inputs, which initialize() has counted
+  // by now: an instrument never opens an input, and asking anyway puts a permission dialog
+  // in front of every first launch of it. while that dialog is unanswered, opening a device
+  // that has inputs as well as outputs blocks for every app on the machine. never without a
+  // microphone usage text in the Info.plist (NO_MICROPHONE): macOS ends an app that asks then
+  if (freeaudio::clap_wrapper::standalone::getStandaloneHost()->numAudioInputs > 0 &&
+      [[NSBundle mainBundle] objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"] &&
+      [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] ==
+          AVAuthorizationStatusNotDetermined)
+  {
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
+                             completionHandler:^(BOOL){
+                             }];
+  }
+#endif
 
   // the urls the standalone was opened with go to the plugin once this is done, whichever
   // way it ends: with the gui shown, with none, or with one that could not be

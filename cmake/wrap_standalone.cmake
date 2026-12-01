@@ -19,6 +19,17 @@ option(CLAP_WRAPPER_STANDALONE_X11_HIDE_STRIP
        "Standalone on Linux: no strip above the plugin (the Audio/MIDI settings button and the audio's status)"
        ON)
 
+# On macOS the standalone's Info.plist declares a microphone usage text, which a plugin with
+# audio inputs needs: macOS ends an app that asks for the microphone without one. With the text
+# there, CoreAudio asks for microphone access on the app's first launch whatever the plugin does,
+# so a plugin without audio inputs (an instrument) shows a permission dialog it has no use for,
+# and while it is unanswered a device with inputs as well as outputs does not start. This switch
+# leaves the text out of every standalone, as NO_MICROPHONE of target_add_standalone_wrapper does
+# for one; the standalone then never asks for the microphone. Only for plugins without audio inputs.
+option(CLAP_WRAPPER_STANDALONE_NO_MICROPHONE
+       "Standalone on macOS: no microphone usage text in the Info.plist (plugins without audio inputs)"
+       OFF)
+
 function(target_add_standalone_wrapper)
     set(oneValueArgs
             TARGET
@@ -47,7 +58,10 @@ function(target_add_standalone_wrapper)
     set(multiValueArgs
             URL_SCHEMES  # schemes a link opens the standalone with; the plugin gets the url
             )
-    cmake_parse_arguments(SA "" "${oneValueArgs}" "${multiValueArgs}" ${ARGN} )
+    set(options
+            NO_MICROPHONE  # macOS: no microphone usage text (CLAP_WRAPPER_STANDALONE_NO_MICROPHONE)
+            )
+    cmake_parse_arguments(SA "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN} )
 
     if (NOT DEFINED SA_TARGET)
         message(FATAL_ERROR "clap-wrapper: target_add_standalone_wrapper requires a target")
@@ -332,9 +346,18 @@ function(target_add_standalone_wrapper)
                     "\t\t</dict>\n"
                     "\t</array>")
         endif()
+        # the microphone usage text, unless the standalone is to have none. ${} is left for
+        # cmake, which fills it in when it makes the bundle
+        set(sa_microphone_usage "")
+        if (NOT SA_NO_MICROPHONE AND NOT CLAP_WRAPPER_STANDALONE_NO_MICROPHONE)
+            string(CONCAT sa_microphone_usage
+                    "<key>NSMicrophoneUsageDescription</key>\n"
+                    "\t<string>\${MACOSX_BUNDLE_BUNDLE_NAME} would like microphone access.</string>")
+        endif()
         file(READ "${MAIN_PLIST}" sa_plist)
         string(REPLACE "<!-- clap-wrapper: url types -->" "${sa_url_types}" sa_plist "${sa_plist}")
         string(REPLACE "<!-- clap-wrapper: app category -->" "${sa_app_category}" sa_plist "${sa_plist}")
+        string(REPLACE "<!-- clap-wrapper: microphone usage -->" "${sa_microphone_usage}" sa_plist "${sa_plist}")
         # written only when it changed, so that the bundle is not remade on every configure
         file(WRITE "${GEN_PLIST}.tmp" "${sa_plist}")
         configure_file("${GEN_PLIST}.tmp" "${GEN_PLIST}" COPYONLY)
