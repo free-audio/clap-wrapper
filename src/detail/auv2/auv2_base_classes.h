@@ -17,7 +17,9 @@
 #include <AudioUnitSDK/AUBase.h>
 #include <CoreMIDI/CoreMIDI.h>
 #include "auv2_shared.h"
+#include <array>
 #include <atomic>
+#include <os/object.h>
 #include <chrono>
 #include <iostream>
 #include <memory>
@@ -741,6 +743,15 @@ class WrapAsAUV2 : public ausdk::AUBase,
     return _underlying_hostname.empty() ? nullptr : _underlying_hostname.c_str();
   }
 
+  bool offers_audio_workgroup() const override
+  {
+    return true;
+  }
+  void *audio_workgroup() override
+  {
+    return _renderWorkgroup.load(std::memory_order_acquire);
+  }
+
   const char *host_get_name() override
   {
     char text[65];
@@ -1032,6 +1043,18 @@ class WrapAsAUV2 : public ausdk::AUBase,
   std::vector<AUMIDIEventListBlock> _retiredEventListBlocks;
   MIDIProtocolID _host_midi_protocol = kMIDIProtocol_1_0;
 #endif
+
+  // ------------- for the render context (kAudioUnitProperty_RenderContextObserver)
+  // The system calls the observer on the render thread whenever the thread's
+  // workgroup changes, and the plugin reads the latest one through
+  // CLAP_WRAPPER_HOST_AUDIO_WORKGROUP. Every workgroup reported is retained until
+  // the instance is destroyed: releasing one on the render thread could free it
+  // there, and a plugin thread may still be joined to it.
+  void observeRenderContext(void *workgroup);
+  AURenderContextObserver _renderContextObserver = nullptr;  // created on first request
+  std::atomic<void *> _renderWorkgroup{nullptr};
+  std::array<void *, 8> _heldWorkgroups{};  // render thread only, until destruction
+  size_t _heldWorkgroupCount = 0;
 
   // ARA: the instance may be bound to a document controller only once
   bool _araBound = false;
