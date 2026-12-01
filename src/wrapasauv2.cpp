@@ -2494,7 +2494,8 @@ OSStatus WrapAsAUV2::RestoreState(CFPropertyListRef plist)
       UInt8 *streamData = (UInt8 *)(CFDataGetBytePtr(juceData));
 
       chunk.setData(streamData, numBytes);
-      _plugin->_ext._state->load(_plugin->_plugin, chunk);
+      if (!_plugin->_ext._state->load(_plugin->_plugin, chunk))
+        return kAudioUnitErr_InvalidPropertyValue;
     }
     return noErr;
   }
@@ -2511,7 +2512,8 @@ OSStatus WrapAsAUV2::RestoreState(CFPropertyListRef plist)
     {
       Clap::StateMemento chunk;
       chunk.setData(pData, lLen);
-      _plugin->_ext._state->load(_plugin->_plugin, chunk);
+      if (!_plugin->_ext._state->load(_plugin->_plugin, chunk))
+        return kAudioUnitErr_InvalidPropertyValue;
     }
   }
   return noErr;
