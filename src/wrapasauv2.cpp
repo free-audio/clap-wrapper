@@ -862,7 +862,8 @@ OSStatus WrapAsAUV2::SetParameter(AudioUnitParameterID inID, AudioUnitScope inSc
       // render, so without this the queue would have two writers.
       ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
       auto &param = p->second.get()->info();
-      if (param.flags & CLAP_PARAM_IS_STEPPED) inValue = std::round(inValue);
+      if (param.flags & CLAP_PARAM_IS_STEPPED)
+        inValue = std::clamp<double>(std::trunc(inValue), param.min_value, param.max_value);
       if (_processAdapter)
       {
         _processAdapter->addParameterEvent(param, inValue, inBufferOffsetInFrames);
