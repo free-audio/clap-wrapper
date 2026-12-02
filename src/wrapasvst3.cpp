@@ -231,14 +231,11 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
     // the freshly created ProcessAdapter needs the current bus activation states
     updateAudioBusses();
 
-    if (_missedLatencyRequest)
-    {
-      // cleared here, not just in getLatencySamples(): a host that does not answer
-      // the restart by re-querying the latency would otherwise leave the flag set
-      // and get a fresh kLatencyChanged out of every later setActive(true).
-      _missedLatencyRequest = false;
-      latency_changed();
-    }
+    // Notify the VST3 host if the latency it got while inactive has changed.
+    const auto reportedLatency = _lastKnownLatency;
+    const bool hadInactiveLatencyQuery = _missedLatencyRequest;
+    const auto currentLatency = getLatencySamples();
+    if (hadInactiveLatencyQuery && currentLatency != reportedLatency) latency_changed();
 
     _os_attached.on();
   }
@@ -420,11 +417,12 @@ uint32 PLUGIN_API ClapAsVst3::getLatencySamples()
   if (!_active)
   {
     _missedLatencyRequest = true;
-    return 0;
+    return _lastKnownLatency;
   }
 
   _missedLatencyRequest = false;
-  return _plugin->_ext._latency->get(_plugin->_plugin);
+  _lastKnownLatency = _plugin->_ext._latency->get(_plugin->_plugin);
+  return _lastKnownLatency;
 }
 
 uint32 PLUGIN_API ClapAsVst3::getTailSamples()
