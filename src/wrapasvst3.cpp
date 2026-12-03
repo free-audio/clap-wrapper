@@ -215,7 +215,15 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
       _plugin->setBusActivation(false, i, audioOutputs[i]->isActive());
     }
 
-    if (!_plugin->activate()) return kResultFalse;
+    // Save any latency update the plug-in asks for during activate().
+    _activating = true;
+    const bool activated = _plugin->activate();
+    _activating = false;
+
+    // Clear the flag for next time, even if activation failed.
+    const bool pluginRequestedLatencyUpdate = _latencyUpdateRequested;
+    _latencyUpdateRequested = false;
+    if (!activated) return kResultFalse;
 
     _gesturedparameters.reserve(8192);
 
@@ -231,13 +239,13 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
     // the freshly created ProcessAdapter needs the current bus activation states
     updateAudioBusses();
 
-    // Notify the VST3 host if the latency it got while inactive has changed.
-    const auto reportedLatency = _lastKnownLatency;
-    const bool hadInactiveLatencyQuery = _missedLatencyRequest;
+    const auto previousLatency = _lastKnownLatency;
+    const bool checkLatency = _missedLatencyRequest || pluginRequestedLatencyUpdate;
     const auto currentLatency = getLatencySamples();
-    if (hadInactiveLatencyQuery && currentLatency != reportedLatency) latency_changed();
 
     _os_attached.on();
+    // Only report latency change if value actually changed to avoid infinite restart loops in old Cubase
+    if (checkLatency && currentLatency != previousLatency) latency_changed();
   }
   if (!state)
   {
@@ -1847,17 +1855,21 @@ bool ClapAsVst3::gui_request_hide()
 
 void ClapAsVst3::latency_changed()
 {
+  if (_activating)
+  {
+    _latencyUpdateRequested = true;
+    return;
+  }
+
+  // The plug-in can call back before the host sets the component handler.
   if (this->componentHandler)
     this->componentHandler->restartComponent(Vst::RestartFlags::kLatencyChanged);
 }
 
 void ClapAsVst3::tail_changed()
 {
-  // TODO: this could also be kIoChanged, we have to check this
-  // a plugin can report a tail change from within state load(), which a host may
-  // call before it hands us the component handler - as param_rescan guards for
-  if (this->componentHandler)
-    this->componentHandler->restartComponent(Vst::RestartFlags::kLatencyChanged);
+  // Tail changes use the same restart flag and activation check.
+  latency_changed();
 }
 
 void ClapAsVst3::mark_dirty()
