@@ -21,7 +21,7 @@
 #pragma GCC diagnostic pop
 #endif
 
-#ifdef CLAP_WRAPPER_STANDALONE_ASIO
+#ifdef CLAP_WRAPPER_STANDALONE_ASIO_RTAUDIO
 // from the asio sdk's asio.h, which rtaudio keeps private; asio.cpp is compiled into it
 long ASIOControlPanel(void);
 #endif
@@ -29,7 +29,8 @@ long ASIOControlPanel(void);
 /*
  * RtAudio behind the AudioBackend interface: every api with
  * CLAP_WRAPPER_STANDALONE_RTAUDIO, which is what Linux always builds, and ASIO next to
- * the native WASAPI on Windows built with it. A device's id is RtAudio's name for it,
+ * the native WASAPI on Windows built with CLAP_WRAPPER_STANDALONE_ASIO_RTAUDIO, in place of
+ * the native ASIO backend. A device's id is RtAudio's name for it,
  * which is also what settings files from before the native backends hold.
  */
 
@@ -337,7 +338,7 @@ class RtAudioBackend final : public AudioBackend
 
   bool sharesOneDevice() const override
   {
-#ifdef CLAP_WRAPPER_STANDALONE_ASIO
+#ifdef CLAP_WRAPPER_STANDALONE_ASIO_RTAUDIO
     return api == RtAudio::Api::WINDOWS_ASIO;
 #else
     return false;
@@ -346,7 +347,7 @@ class RtAudioBackend final : public AudioBackend
 
   bool hasControlPanel() const override
   {
-#ifdef CLAP_WRAPPER_STANDALONE_ASIO
+#ifdef CLAP_WRAPPER_STANDALONE_ASIO_RTAUDIO
     return api == RtAudio::Api::WINDOWS_ASIO;
 #else
     return false;
@@ -355,7 +356,7 @@ class RtAudioBackend final : public AudioBackend
 
   bool showControlPanel() override
   {
-#ifdef CLAP_WRAPPER_STANDALONE_ASIO
+#ifdef CLAP_WRAPPER_STANDALONE_ASIO_RTAUDIO
     // the driver is loaded only while rtaudio has a stream open on it
     if (api != RtAudio::Api::WINDOWS_ASIO || !dac->isStreamOpen()) return false;
     return ASIOControlPanel() == 0;  // ASE_OK

@@ -413,6 +413,70 @@ function(guarantee_aaxsdk)
 
 endfunction(guarantee_aaxsdk)
 
+# The ASIO SDK's interface headers (asio.h, asiosys.h, iasiodrv.h), for the standalone's
+# own ASIO backend, which uses none of the SDK's host sources. From CLAP_WRAPPER_ASIO_SDK_ROOT
+# (the SDK as downloaded, the headers in common/), else from the copy in RtAudio's
+# include/, whose sources are fetched for it and not built. Nothing of the SDK is copied into
+# this repository.
+set(CLAP_WRAPPER_ASIO_SDK_ROOT "" CACHE PATH "The ASIO SDK, for the standalone's ASIO backend; RtAudio's copy of its headers if empty")
+function(guarantee_asio_sdk)
+    if (TARGET base-sdk-asio)
+        return()
+    endif()
+
+    set(asio_roots "")
+    if (NOT "${CLAP_WRAPPER_ASIO_SDK_ROOT}" STREQUAL "")
+        cmake_path(CONVERT "${CLAP_WRAPPER_ASIO_SDK_ROOT}" TO_CMAKE_PATH_LIST asio_root)
+        list(APPEND asio_roots "${asio_root}" "${asio_root}/common" "${asio_root}/include")
+    else()
+        guarantee_rtaudio_source()
+        list(APPEND asio_roots "${RTAUDIO_SDK_ROOT}/include")
+    endif()
+
+    set(asio_include "")
+    foreach(candidate IN LISTS asio_roots)
+        if (EXISTS "${candidate}/iasiodrv.h" AND EXISTS "${candidate}/asio.h" AND EXISTS "${candidate}/asiosys.h")
+            set(asio_include "${candidate}")
+            break()
+        endif()
+    endforeach()
+    if ("${asio_include}" STREQUAL "")
+        message(FATAL_ERROR "clap-wrapper: no ASIO SDK headers (iasiodrv.h, asio.h, asiosys.h) in ${asio_roots}. Set CLAP_WRAPPER_ASIO_SDK_ROOT to the ASIO SDK")
+    endif()
+    message(STATUS "clap-wrapper: ASIO SDK headers from ${asio_include}")
+
+    add_library(base-sdk-asio INTERFACE)
+    target_include_directories(base-sdk-asio SYSTEM INTERFACE "${asio_include}")
+endfunction(guarantee_asio_sdk)
+
+# RtAudio's sources, found or fetched, without building them: RTAUDIO_SDK_ROOT in the
+# caller's scope
+macro(guarantee_rtaudio_source)
+    if ("${RTAUDIO_SDK_ROOT}" STREQUAL "")
+        if (${CLAP_WRAPPER_DOWNLOAD_DEPENDENCIES})
+            guarantee_cpm()
+            # Past 6.0.1, the last release, for thestk/rtaudio#486: ASIO left
+            # bufferSwitchTimeInfo NULL, and a driver that calls it anyway
+            # took the process down on ASIOStart().
+            CPMAddPackage(
+                    NAME "rtaudio"
+                    GITHUB_REPOSITORY "thestk/rtaudio"
+                    GIT_TAG "521fcaba5ed96376714718c3c23c79783d211c2b"
+                    EXCLUDE_FROM_ALL TRUE
+                    SOURCE_DIR cpm/rtaudio
+                    DOWNLOAD_ONLY TRUE
+            )
+            set(RTAUDIO_SDK_ROOT "${CMAKE_CURRENT_BINARY_DIR}/cpm/rtaudio")
+        else()
+            search_for_sdk_source(SDKDIR rtaudio RESULT RTAUDIO_SDK_ROOT)
+        endif()
+    endif()
+    cmake_path(CONVERT "${RTAUDIO_SDK_ROOT}" TO_CMAKE_PATH_LIST RTAUDIO_SDK_ROOT)
+    if(NOT EXISTS "${RTAUDIO_SDK_ROOT}/RtAudio.h")
+        message(FATAL_ERROR "There is no rtaudio at ${RTAUDIO_SDK_ROOT}. Please set RTAUDIO_SDK_ROOT appropriately ")
+    endif()
+endmacro()
+
 function(guarantee_rtaudio)
     if (TARGET base-sdk-rtaudio)
         return()
@@ -433,30 +497,7 @@ function(guarantee_rtaudio)
         set(RTAUDIO_API_JACK FALSE CACHE STRING "No jack by default on macos")
     endif()
 
-    if (NOT "${RTAUDIO_SDK_ROOT}" STREQUAL "")
-        # Use the provided root
-    elseif (${CLAP_WRAPPER_DOWNLOAD_DEPENDENCIES})
-        guarantee_cpm()
-        # Past 6.0.1, the last release, for thestk/rtaudio#486: ASIO left
-        # bufferSwitchTimeInfo NULL, and a driver that calls it anyway (Steinberg's
-        # Generic Low Latency ASIO driver) took the process down on ASIOStart().
-        CPMAddPackage(
-                NAME "rtaudio"
-                GITHUB_REPOSITORY "thestk/rtaudio"
-                GIT_TAG "521fcaba5ed96376714718c3c23c79783d211c2b"
-                EXCLUDE_FROM_ALL TRUE
-                SOURCE_DIR cpm/rtaudio
-                DOWNLOAD_ONLY TRUE
-        )
-        set(RTAUDIO_SDK_ROOT "${CMAKE_CURRENT_BINARY_DIR}/cpm/rtaudio")
-    else()
-        search_for_sdk_source(SDKDIR rtaudio RESULT RTAUDIO_SDK_ROOT)
-    endif()
-
-    cmake_path(CONVERT "${RTAUDIO_SDK_ROOT}" TO_CMAKE_PATH_LIST RTAUDIO_SDK_ROOT)
-    if(NOT EXISTS "${RTAUDIO_SDK_ROOT}/RtAudio.h")
-        message(FATAL_ERROR "There is no rtaudio at ${RTAUDIO_SDK_ROOT}. Please set RTAUDIO_SDK_ROOT appropriately ")
-    endif()
+    guarantee_rtaudio_source()
 
     add_subdirectory(${RTAUDIO_SDK_ROOT} base-sdk-rtaudio EXCLUDE_FROM_ALL)
     add_library(base-sdk-rtaudio INTERFACE)
