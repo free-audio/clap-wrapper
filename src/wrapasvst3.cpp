@@ -243,6 +243,9 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
     const bool checkLatency = _missedLatencyRequest || pluginRequestedLatencyUpdate;
     const auto currentLatency = getLatencySamples();
 
+    // Keep the last tail across restarts so we only report each change once.
+    if (!_lastNotifiedTailSamples) _lastNotifiedTailSamples = getTailSamples();
+
     _os_attached.on();
     // Only report latency change if value actually changed to avoid infinite restart loops in old Cubase
     if (checkLatency && currentLatency != previousLatency) latency_changed();
@@ -256,6 +259,8 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
       _plugin->deactivate();
     }
     _active = false;
+    // Drop tail requests from the activation that just ended.
+    _tailUpdateRequested = false;
     delete _processAdapter;
     _processAdapter = nullptr;
 
@@ -1868,8 +1873,15 @@ void ClapAsVst3::latency_changed()
 
 void ClapAsVst3::tail_changed()
 {
-  // Tail changes use the same restart flag and activation check.
-  latency_changed();
+  // Callbacks inside activate() go through the latency check there.
+  if (_activating)
+  {
+    latency_changed();
+    return;
+  }
+
+  // Check for a tail change on the UI thread.
+  _tailUpdateRequested = true;
 }
 
 void ClapAsVst3::mark_dirty()
@@ -2008,6 +2020,10 @@ void ClapAsVst3::onIdle()
   std::unique_lock<std::recursive_mutex> mainThreadGuard(_mainThreadLock, std::try_to_lock);
   if (!mainThreadGuard.owns_lock()) return;
 
+#if LIN
+  // Check the real thread before setting the CLAP thread override.
+  const bool onHostThread = _plugin->is_main_thread();
+#endif
   // Makes clap_host_thread_check::is_main_thread() answer true for the
   // duration. The lock above is what earns that answer rather than merely
   // asserting it: while it is held, the thread the host calls the main thread
@@ -2179,6 +2195,23 @@ void ClapAsVst3::onIdle()
         to.nexttick = now + to.period;
         this->_plugin->_ext._timer->on_timer(_plugin->_plugin, to.timer_id);
       }
+    }
+  }
+
+#if LIN
+  // Only the host's run loop can send this notification on the UI thread.
+  if (!onHostThread) return;
+#endif
+  if (_active && componentHandler && _tailUpdateRequested.exchange(false))
+  {
+    const auto tailSamples = getTailSamples();
+    if (tailSamples != _lastNotifiedTailSamples)
+    {
+      // Remember the tail before the host can restart the plug-in.
+      _lastNotifiedTailSamples = tailSamples;
+      auto handler = componentHandler;
+      mainThreadGuard.unlock();
+      handler->restartComponent(Vst::RestartFlags::kLatencyChanged);
     }
   }
 }
