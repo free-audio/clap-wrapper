@@ -277,6 +277,26 @@ constexpr ::UINT WM_SETTINGS_CLOSED{WM_APP + 2};
 // Posted by the url receiver to itself, to hand on what a WM_COPYDATA brought from the main
 // loop rather than from inside the sending launch's call, which waits for the answer.
 constexpr ::UINT WM_OPEN_RECEIVED_URLS{WM_APP + 3};
+// Posted to the plugin window to put an ASIO driver's trouble in front of the user from the
+// main loop: what the previous session's crash journal says (wparam 0), or a driver that
+// crashed or hung in this one (wparam 1). Built with the native ASIO backend only.
+constexpr ::UINT WM_ASIO_NOTICE{WM_APP + 4};
+
+// the plugin's name, for window titles and messages; the standalone's own where it has none
+std::string pluginDisplayName(const clap_plugin_t *plugin);
+
+// with the native ASIO backend, in wWinMain: started in safe audio mode (--safe-audio, or
+// Shift held while it starts), and the crash journal opened in the settings folder, before
+// any audio backend is made
+void startAsioGuard(const std::vector<std::string> &args);
+// the session ended: the journal says so, and a restart asked for is made. a driver that
+// was abandoned may have left a thread stuck in it, so the process then ends at once, and
+// not by unloading the driver's DLL. returns exitCode
+int finishAsioSession(int exitCode);
+// a driver crashed or hung in this session, and the user has not been told yet
+bool asioFailurePending();
+// the window a driver's own windows (its control panel) are owned by
+void setAsioOwnerWindow(::HWND hwnd);
 
 // What the standalone features extension calls to show the settings window, installed
 // before the plugin is created. False until the plugin window exists.
@@ -354,6 +374,7 @@ struct Plugin final : public Window
       AudioOutputChannels,
       AudioInputChannels,
       DriverControlPanel,
+      DriverList,
       Static
     };
 
@@ -370,6 +391,9 @@ struct Plugin final : public Window
     ComboBox bufferSize;
     Control resetToDefault;
     Control driverPanel;  // the asio driver's control panel
+    Control driverList;   // the asio drivers and their state (native asio only)
+    // under the driver menu: the driver being tested, or started in safe audio mode
+    Control asioNote;
     Control noRateNote;
     // beside the buffer size: what the running stream's device adds, while the window
     // shows what runs
@@ -510,6 +534,28 @@ struct Plugin final : public Window
   void showSettings();
   void hideSettings();
   bool settingsApplied{false};
+
+  // ASIO drivers, in windows_standalone_asio.cpp; with the native backend only, and doing
+  // nothing without it.
+  // the saved setup's api is ASIO, and this launch keeps off it: safe audio mode, the
+  // previous session ended in a driver, or the saved driver is isolated. the reason is
+  // kept for the window, which says it once it can
+  bool keepOffAsio();
+  // what the journal said, and the trouble of a driver in this session, in front of the user
+  void showAsioNotice(bool thisSession);
+  // a driver chosen in the menu, described before the menus are made of it: tested first
+  // where it has to be, with the note saying so. report: the failure is shown, with the
+  // choice to use a driver that crashed in its test anyway. false if it cannot be used
+  bool describeShownDriver(const std::string &id, bool report);
+  // the drivers, their state, and Test, Isolate and Allow
+  void showAsioDrivers();
+  void refreshAsioNote();
+  std::string asioLaunchMessage;
+  bool asioLaunchNotice{false};
+  // this launch kept off the saved asio setup: what is saved keeps naming it until the user
+  // chooses otherwise
+  bool asioKeptOff{false};
+  bool showingAsioNotice{false};
 
   freeaudio::clap_wrapper::standalone::StandaloneHost *sah{
       freeaudio::clap_wrapper::standalone::getStandaloneHost()};
