@@ -53,8 +53,15 @@ bool StandaloneHost::takeDriverReset()
 {
   if (!driverResetRequested) return false;
 
-  // the backend closes it from its own thread, which may not have got there yet
-  if (audioBackend && audioBackend->isOpen()) return false;
+  if (audioBackend && audioBackend->isOpen())
+  {
+    // a backend that closes it from its own thread (RtAudio) may not have got there yet
+    if (audioBackend->closesStreamOnReset()) return false;
+
+    // the others leave it to this, here on the main thread
+    stopAudioThread();
+    deactivatePlugin();
+  }
 
   driverResetRequested = false;
   return true;
@@ -312,6 +319,11 @@ uint32_t StandaloneHost::mainBusChannels(bool input) const
 std::vector<AudioChannelChoice> StandaloneHost::getChannelChoices(const std::string &deviceId,
                                                                   bool input)
 {
+  // its channels are what the choices are made of. quietly: a device that cannot be
+  // described has none to offer, and opening it says why
+  std::string error;
+  describeAudioDevice(deviceId, error);
+
   const auto *device{findDevice(deviceId)};
   if (!device) return {};
   return channelChoices(*device, input, mainBusChannels(input));
@@ -479,12 +491,31 @@ std::string StandaloneHost::deviceName(const std::string &id)
   return device ? device->name : std::string{};
 }
 
+bool StandaloneHost::describeAudioDevice(const std::string &id, std::string &error)
+{
+  const auto *device{findDevice(id)};
+  if (!device)
+  {
+    error = "The audio device '" + id + "' is not present";
+    return false;
+  }
+  if (device->described) return true;
+  if (!device->unavailableReason.empty())
+  {
+    error = device->name + " cannot be used: " + device->unavailableReason;
+    return false;
+  }
+  return audioBackend->describeDevice(id, error);
+}
+
 std::vector<AudioDevice> StandaloneHost::getInputAudioDevices()
 {
   std::vector<AudioDevice> res;
+  // with those not described yet, which may have inputs, and those that cannot be chosen,
+  // which a menu shows with the reason
   for (const auto &device : deviceList())
   {
-    if (device.inputChannels > 0) res.push_back(device);
+    if (device.inputChannels > 0 || !device.described) res.push_back(device);
   }
   return res;
 }
@@ -494,7 +525,7 @@ std::vector<AudioDevice> StandaloneHost::getOutputAudioDevices()
   std::vector<AudioDevice> res;
   for (const auto &device : deviceList())
   {
-    if (device.outputChannels > 0) res.push_back(device);
+    if (device.outputChannels > 0 || !device.described) res.push_back(device);
   }
   return res;
 }
@@ -608,6 +639,19 @@ void StandaloneHost::startAudioThreadOnImpl(const std::string &inputDevice, uint
   audioInputUsed = useInput;
   audioOutputDevice = outputDevice;
   audioOutputUsed = useOutput;
+
+  // a device listed without its channels and rates (an ASIO driver) is asked for them
+  // first: what follows is made of them. one that cannot be is an error, not a fallback
+  for (const auto &[id, used] : {std::pair{outputDevice, useOutput}, std::pair{inputDevice, useInput}})
+  {
+    std::string error;
+    if (used && isKnownDevice(id) && !describeAudioDevice(id, error))
+    {
+      LOGINFO("[ERROR] '{}'", error);
+      lastAudioError = error;
+      return;
+    }
+  }
 
   // Drop the side we cannot open rather than failing the whole stream: a box with no
   // capture device at all is an entirely ordinary machine.

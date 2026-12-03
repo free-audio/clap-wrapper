@@ -202,6 +202,11 @@ struct StandaloneHost : Clap::IHost, AudioStreamCallback
   }
   std::string deviceName(const std::string &id);
 
+  // a device the backend listed without describing it (AudioDevice::described), described
+  // now: an ASIO driver, which this may load. true for one that is described already; false,
+  // with error set, for one that cannot be, or is not in the list
+  bool describeAudioDevice(const std::string &id, std::string &error);
+
  public:
   uint32_t numAudioInputs{0}, numAudioOutputs{0};
   std::vector<uint32_t> inputChannelByBus;
@@ -486,8 +491,9 @@ struct StandaloneHost : Clap::IHost, AudioStreamCallback
   bool showDriverControlPanel();
 
   // an asio driver asks for a reset when its own panel changed the buffer size or the
-  // rate, and the backend closes the stream for it, from a thread of its own. true, once,
-  // when that stream is closed: the frontend then opens it again, on the main thread
+  // rate. RtAudio's backend closes the stream for it, from a thread of its own; the native
+  // one leaves that to this. true, once, when that stream is closed: the frontend then
+  // opens it again, on the main thread
   bool takeDriverReset();
   std::atomic<bool> driverResetRequested{false};
 
