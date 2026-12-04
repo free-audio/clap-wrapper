@@ -3085,6 +3085,7 @@ void Plugin::selectApiInSettings()
 {
   auto index{settings.api.selection(settings.apisShown.size())};
   if (!index || settings.apisShown[*index].id == sah->audioApiName) return;
+  const auto rateBefore{shownSampleRate()};
 
   // another api's devices can only be listed by switching to it, which stops the stream:
   // the one thing the window does before OK. OK opens a stream on it, and Cancel goes
@@ -3102,6 +3103,14 @@ void Plugin::selectApiInSettings()
   {
     describeShownDriver(output, false);
     std::tie(input, output, rate) = sah->getDefaultAudioInOutSampleRate();
+
+    // the rate that ran before, where the driver offers it (its rates are those
+    // canSampleRate took); else the one it runs at
+    const auto *device{sah->findDevice(output)};
+    if (device && rateBefore > 0 &&
+        std::find(device->sampleRates.begin(), device->sampleRates.end(),
+                  static_cast<uint32_t>(rateBefore)) != device->sampleRates.end())
+      rate = rateBefore;
   }
   refreshDevices(output, openable, shownInput().has_value() && !openable.empty());
   refreshChannelChoices(0, 0);
