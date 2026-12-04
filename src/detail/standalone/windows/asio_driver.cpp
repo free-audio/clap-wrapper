@@ -834,11 +834,15 @@ bool Driver::prepare(const PrepareRequest &request, Prepared &result, std::strin
   refreshLatencies();
   result.inputLatency = latencyIn.load();
   result.outputLatency = latencyOut.load();
+  result.latenciesKnown = latencyKnown.load();
   return !abandoned();
 }
 
 void Driver::refreshLatencies()
 {
+  latencyIn = 0;
+  latencyOut = 0;
+  latencyKnown = false;
   if (!stream) return;
   struct Latencies
   {
@@ -857,6 +861,7 @@ void Driver::refreshLatencies()
   const auto frames{static_cast<long>(stream->frames)};
   latencyIn = static_cast<uint32_t>(std::max<long>(latencies->in - frames, 0));
   latencyOut = static_cast<uint32_t>(std::max<long>(latencies->out - frames, 0));
+  latencyKnown = true;
 }
 
 bool Driver::start(AudioStreamCallback *cb, std::string &error)
@@ -1039,6 +1044,7 @@ long Driver::message(long selector, long value)
                 const auto frames{static_cast<long>(stream->frames)};
                 latencyIn = static_cast<uint32_t>(std::max<long>(latencies.in - frames, 0));
                 latencyOut = static_cast<uint32_t>(std::max<long>(latencies.out - frames, 0));
+                latencyKnown = true;
               }
               return 0;
             });

@@ -79,6 +79,7 @@ struct Prepared
   uint32_t sampleRate{0};
   uint32_t bufferFrames{0};
   uint32_t inputLatency{0}, outputLatency{0};  // without the buffer
+  bool latenciesKnown{false};                  // getLatencies answered: a 0 above is a known 0
   bool rateSettable{true};
   long preferredBuffer{0};
 };
@@ -204,6 +205,7 @@ class Driver
   std::atomic<int64_t> lastCallback{0};
   std::atomic<uint32_t> overloads{0};
   std::atomic<uint32_t> latencyIn{0}, latencyOut{0};
+  std::atomic<bool> latencyKnown{false};
   std::atomic<uint32_t> streamRate{0};
 };
 }  // namespace freeaudio::clap_wrapper::standalone::asio

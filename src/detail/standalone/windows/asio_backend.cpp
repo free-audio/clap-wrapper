@@ -281,6 +281,9 @@ class AsioBackend final : public AudioBackend
     granted.outputChannels = prepare.outputCount;
     granted.inputLatency = prepared.inputLatency;
     granted.outputLatency = prepared.outputLatency;
+    // a driver's figure that is the buffer alone leaves 0, which is then a known 0
+    granted.inputLatencyKnown = prepared.latenciesKnown;
+    granted.outputLatencyKnown = prepared.latenciesKnown;
     streamOpen = true;
     return true;
   }

@@ -186,6 +186,9 @@ struct AudioStreamInfo
 
   // in frames, from the signal at the device to the buffer and back; 0 if unknown
   uint32_t inputLatency{0}, outputLatency{0};
+  // the backend was told the latency, so that a 0 above is a known 0 (an ASIO driver whose
+  // figure is the buffer alone); false keeps 0 meaning unknown
+  bool inputLatencyKnown{false}, outputLatencyKnown{false};
 };
 
 // the latency the settings windows show beside the buffer size, in frames: what a sound
@@ -194,8 +197,8 @@ struct AudioStreamInfo
 // (the standalone features' audio status keeps them so); here they are added back, one
 // block to fill on the way in and one to play out on the way out, so that the total
 // follows the buffer size as well as the devices. a device latency the backend could not
-// tell (0) is left out, and the total is then the least it can be: shown as such, never
-// hidden
+// tell (0, and not known) is left out, and the total is then the least it can be: shown as
+// such, never hidden
 struct AudioLatencyReadout
 {
   uint32_t input{0};    // the input device's and its driver's, as the stream reports it
@@ -218,8 +221,8 @@ inline AudioLatencyReadout latencyReadoutOf(const AudioStreamInfo &stream)
   readout.roundTrip = stream.inputChannels > 0;
   readout.input = readout.roundTrip ? stream.inputLatency : 0;
   readout.output = stream.outputChannels > 0 ? stream.outputLatency : 0;
-  readout.inputUnknown = readout.roundTrip && readout.input == 0;
-  readout.outputUnknown = stream.outputChannels > 0 && readout.output == 0;
+  readout.inputUnknown = readout.roundTrip && readout.input == 0 && !stream.inputLatencyKnown;
+  readout.outputUnknown = stream.outputChannels > 0 && readout.output == 0 && !stream.outputLatencyKnown;
   readout.buffers = stream.bufferFrames * (readout.roundTrip ? 2u : 1u);
   readout.total = readout.input + readout.buffers + readout.output;
   return readout;

@@ -169,6 +169,40 @@ void testBufferSizes()
   CHECK(chooseBufferSize(32, 2048, 256, -1, 0) == 256);
 }
 
+void testLatencyReadout()
+{
+  AudioStreamInfo stream;
+  stream.sampleRate = 48000;
+  stream.bufferFrames = 480;
+  stream.inputChannels = 1;
+  stream.outputChannels = 2;
+
+  // a 0 nobody vouches for is unknown, and the total a lower bound
+  auto readout{latencyReadoutOf(stream)};
+  CHECK(readout.roundTrip);
+  CHECK(readout.total == 960);
+  CHECK(readout.inputUnknown && readout.outputUnknown && readout.atLeast());
+
+  // a driver whose figure is its buffer alone: a known 0
+  stream.outputLatency = 480;
+  stream.inputLatencyKnown = true;
+  stream.outputLatencyKnown = true;
+  readout = latencyReadoutOf(stream);
+  CHECK(!readout.inputUnknown && !readout.outputUnknown && !readout.atLeast());
+  CHECK(readout.total == 1440);
+
+  // only the direction with no figure is unknown
+  stream.inputLatencyKnown = false;
+  readout = latencyReadoutOf(stream);
+  CHECK(readout.inputUnknown && !readout.outputUnknown && readout.atLeast());
+
+  // no input open: its latency is not part of it, known or not
+  stream.inputChannels = 0;
+  readout = latencyReadoutOf(stream);
+  CHECK(!readout.roundTrip && !readout.atLeast());
+  CHECK(readout.total == 960);
+}
+
 void testNames()
 {
   CHECK(legacyDriverName("Some Driver v2") == "Some Driver v2");
@@ -593,6 +627,7 @@ int main()
 {
   testFormats();
   testBufferSizes();
+  testLatencyReadout();
   testNames();
   testMachines();
   testJson();
