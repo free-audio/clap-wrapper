@@ -563,16 +563,18 @@ bool Plugin::showAsioTrouble(const std::string &text)
 
   const auto name{pluginDisplayName(plugin.plugin)};
   const auto &driver{trouble->driver.name};
-  const bool storm{trouble->kind == asio::DriverTrouble::Kind::ResetStorm};
+  const bool storm{trouble->kind != asio::DriverTrouble::Kind::NoAudio};
+  const bool stopping{trouble->kind == asio::DriverTrouble::Kind::KeepsStopping};
 
   int pressed{IDCLOSE};
   if (storm)
   {
     // the backend has given the stream up; it stays closed unless the user says
-    pressed =
-        taskDialog(hwnd.get(), name, "The ASIO driver " + driver + " keeps asking to be restarted.",
-                   name + " has stopped using it for now.", {},
-                   {{100, "Isolate " + driver}, {101, "Try again"}}, 101, TD_WARNING_ICON);
+    pressed = taskDialog(
+        hwnd.get(), name,
+        "The ASIO driver " + driver + (stopping ? " keeps stopping." : " keeps asking to be restarted."),
+        name + " has stopped using it for now.", {}, {{100, "Isolate " + driver}, {101, "Try again"}},
+        101, TD_WARNING_ICON);
   }
   else
   {
@@ -595,7 +597,10 @@ bool Plugin::showAsioTrouble(const std::string &text)
     sah->deactivatePlugin();
     sah->reopenPending = false;
     sah->audioBackend->setDriverIsolated(driver, true);
-    asio::guard().isolate(trouble->driver, storm ? "kept asking to be restarted" : "delivered no audio",
+    asio::guard().isolate(trouble->driver,
+                          stopping ? "kept stopping"
+                          : storm  ? "kept asking to be restarted"
+                                   : "delivered no audio",
                           0, asio::Operation::Streaming, {});
     sah->refreshDeviceList();
     if (sah->audioApiName == "asio")

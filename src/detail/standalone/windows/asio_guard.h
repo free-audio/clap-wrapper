@@ -238,12 +238,14 @@ struct DriverFailure
 };
 
 // a driver that misbehaves without crashing, for the window to offer isolating it: it keeps
-// asking to be restarted (the backend has given its stream up), or it delivers no audio
+// asking to be restarted, or keeps stopping (the backend has given its stream up in both), or
+// it delivers no audio
 struct DriverTrouble
 {
   enum class Kind
   {
     ResetStorm,
+    KeepsStopping,  // the reset storm, of restarts after its callbacks stopped
     NoAudio,
   };
   DriverIdentity driver;

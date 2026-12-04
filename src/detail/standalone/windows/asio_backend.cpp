@@ -661,6 +661,8 @@ class AsioBackend final : public AudioBackend
     switch (event)
     {
       case DriverEvent::ResetRequested:
+      {
+        const bool stalled{restartForStall.exchange(false)};
         // once per open: a driver may ask several times in a row
         if (!resetPending.exchange(true))
         {
@@ -676,9 +678,13 @@ class AsioBackend final : public AudioBackend
             // misbehaviour, not a crash: the stream stays closed until the user says, and
             // the driver is isolated only if the user says so. resetPending stays set, which
             // keeps the watchdog quiet and the next requests unanswered
-            const std::string message{"The ASIO driver " + name + " keeps asking to be restarted"};
+            const std::string message{"The ASIO driver " + name +
+                                      (stalled ? " keeps stopping" : " keeps asking to be restarted")};
             LOGINFO("[ERROR] {}", message);
-            guard().troubled({identity, DriverTrouble::Kind::ResetStorm, message});
+            guard().troubled(
+                {identity,
+                 stalled ? DriverTrouble::Kind::KeepsStopping : DriverTrouble::Kind::ResetStorm,
+                 message});
             onEvent(AudioBackendEvent::StreamGivenUp, message);
             break;
           }
@@ -686,6 +692,7 @@ class AsioBackend final : public AudioBackend
           onEvent(AudioBackendEvent::ResetRequested, "The ASIO driver " + name + " asked for a reset");
         }
         break;
+      }
       case DriverEvent::RateChanged:
         rateFromDriver = value;
         onEvent(AudioBackendEvent::RateChanged,
@@ -739,6 +746,7 @@ class AsioBackend final : public AudioBackend
               // a device reconfigured from its own panel (on a rate change, for one) may stop
               // without a word: opened again as if it had asked, the reset storm limiting
               // how often. one that is gone or stays quiet then fails that open
+              restartForStall = true;
               driverEvent(watched->identity(), DriverEvent::ResetRequested, 0);
               continue;
             }
@@ -785,6 +793,8 @@ class AsioBackend final : public AudioBackend
   bool streamOpen{false};
   bool stopAfterPanel{false};
   std::atomic<bool> resetPending{false}, resetSinceOpen{false};
+  // the reset is the watchdog's, for a driver whose callbacks stopped, not one it asked for
+  std::atomic<bool> restartForStall{false};
   long preferredAtOpen{0};  // the driver's preferred buffer size when the stream opened
   // the driver's rate was changed, or it was loaded again after a reset: its device may
   // take seconds to deliver
