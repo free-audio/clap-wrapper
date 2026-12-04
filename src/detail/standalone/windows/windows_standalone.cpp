@@ -3363,7 +3363,7 @@ bool Plugin::saveSettings()
 
   sah->captureAudioSettings();
   // a launch that kept off asio ran on the defaults for itself, not for the next launch
-  if (asioKeptOff) sah->settings.audioApiName = "asio";
+  if (asioKeptOff) restoreKeptOffAudio();
 
   // Only offer a geometry back to the next launch once we have a real one.
   sah->settings.hasWindowPosition = (position.width != 0 && position.height != 0);
@@ -3435,12 +3435,30 @@ void Plugin::applyLoadedAudio()
   // mode: the defaults, for this run only
   if (keepOffAsio())
   {
+    asioKeptOffAudio = sah->settings;
     applyDefaultAudio();
     return;
   }
 
   // the devices and their channels as saved (StandaloneHost::applyAudioSettings)
   sah->applyAudioSettings();
+}
+
+void Plugin::restoreKeptOffAudio()
+{
+  auto &saving{sah->settings};
+  const auto &saved{asioKeptOffAudio};
+  saving.audioApiName = saved.audioApiName;
+  saving.inputDeviceId = saved.inputDeviceId;
+  saving.inputDeviceName = saved.inputDeviceName;
+  saving.outputDeviceId = saved.outputDeviceId;
+  saving.outputDeviceName = saved.outputDeviceName;
+  saving.audioInputUsed = saved.audioInputUsed;
+  saving.audioOutputUsed = saved.audioOutputUsed;
+  saving.sampleRate = saved.sampleRate;
+  saving.inputFirstChannel = saved.inputFirstChannel;
+  saving.outputFirstChannel = saved.outputFirstChannel;
+  saving.bufferSize = saved.bufferSize;
 }
 
 void Plugin::applyDefaultAudio()

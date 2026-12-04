@@ -555,6 +555,11 @@ struct Plugin final : public Window
   // this launch kept off the saved asio setup: what is saved keeps naming it until the user
   // chooses otherwise
   bool asioKeptOff{false};
+  // that saved setup, as loaded: the defaults this launch runs on clear the devices in
+  // sah->settings, and an empty asio device would be the first driver in the list
+  freeaudio::clap_wrapper::standalone::StandaloneSettings asioKeptOffAudio;
+  // puts the audio part of asioKeptOffAudio back into sah->settings
+  void restoreKeptOffAudio();
   bool showingAsioNotice{false};
 
   freeaudio::clap_wrapper::standalone::StandaloneHost *sah{

@@ -504,6 +504,7 @@ void Plugin::showAsioNotice(bool thisSession)
       else if (pressed == 101 && asioKeptOff)
       {
         // the saved setup after all, now
+        restoreKeptOffAudio();
         asioKeptOff = false;
         sah->applyAudioSettings();
         startAudio();
