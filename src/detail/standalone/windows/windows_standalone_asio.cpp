@@ -399,8 +399,10 @@ bool Plugin::keepOffAsio()
     return true;
   }
 
-  // the driver that took the previous session down: not loaded again before the user says
-  if (verdict.kind == asio::LaunchVerdict::Kind::DriverFault)
+  // the driver that took the previous session down, or that was in use when it closed
+  // unexpectedly twice in a row: not loaded again before the user says
+  if (verdict.kind == asio::LaunchVerdict::Kind::DriverFault ||
+      verdict.kind == asio::LaunchVerdict::Kind::RepeatedUnexplained)
   {
     asioKeptOff = true;
     return true;
@@ -512,12 +514,39 @@ void Plugin::showAsioNotice(bool thisSession)
     }
     sah->refreshDeviceList();
   }
+  else if (verdict.kind == asio::LaunchVerdict::Kind::RepeatedUnexplained)
+  {
+    // nothing points at the driver itself: the user may know what closed it
+    const auto pressed{taskDialog(hwnd.get(), name,
+                                  name + " closed unexpectedly twice while using the ASIO driver " +
+                                      described(verdict.driver) + ".",
+                                  "Audio uses the system's default devices for now.", details,
+                                  {{100, "Isolate " + driver}, {101, "Keep using " + driver}}, 101,
+                                  TD_WARNING_ICON)};
+    if (pressed == 100)
+    {
+      guard.isolate(verdict.driver, "closed the standalone twice in a row", verdict.code,
+                    verdict.operation, verdict.module);
+    }
+    else if (pressed == 101)
+    {
+      guard.keepUsing(driver);
+      if (asioKeptOff)
+      {
+        restoreKeptOffAudio();
+        asioKeptOff = false;
+        sah->applyAudioSettings();
+        startAudio();
+      }
+    }
+    sah->refreshDeviceList();
+  }
   else if (verdict.kind == asio::LaunchVerdict::Kind::MaybeDriver)
   {
     taskDialog(hwnd.get(), name,
                name + " closed unexpectedly while using the ASIO driver " + driver + ".",
-               "If this happens again, " + driver + " will be isolated.", details, {{IDOK, "OK"}}, IDOK,
-               TD_INFORMATION_ICON);
+               "If it happens again, " + name + " asks before it uses " + driver + " again.", details,
+               {{IDOK, "OK"}}, IDOK, TD_INFORMATION_ICON);
   }
 
   showingAsioNotice = false;

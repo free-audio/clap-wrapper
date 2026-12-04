@@ -23,9 +23,14 @@
  * | caught a driver's crash or timeout                      | the driver; keep off it      |
  * | ended during a driver operation                         | the driver; keep off it      |
  * | ended while streaming, in the driver's DLL              | the driver; keep off it      |
+ * | either of the two above, the second time with the driver| the driver, isolated at once |
  * | ended while streaming, elsewhere or unknown             | maybe the driver; say so once|
- * | the second of two in a row with the same driver         | the driver, isolated at once |
+ * | that, the second time in a row with the driver          | maybe; keep off it and ask   |
  * | ended with no driver in flight or streaming             | nothing to do with asio      |
+ *
+ * An exit without the driver's evidence (no call in flight, no fault in its DLL) may be
+ * anything in the process, the user ending it among them: it never counts towards isolating
+ * the driver, and two in a row only ask.
  *
  * Everything but the filter has no platform api in it and is tested everywhere. Nothing in
  * here throws.
@@ -111,9 +116,11 @@ struct JournalRecord
   std::string dumpPath;
 
   // the dirty exits in a row, up to this session, that had this driver in flight or
-  // streaming
+  // streaming: those with its evidence (a call in flight, a fault in its DLL), which isolate
+  // it the second time, and those without since the last of them, which only ask
   std::string dirtyDriver;
-  int dirtyCount{0};
+  int faultCount{0};
+  int unexplainedCount{0};
 
   Json toJson() const;
   static JournalRecord fromJson(const Json &json);
@@ -127,10 +134,13 @@ struct LaunchVerdict
     Nothing,
     DriverFault,  // the driver, certain enough: keep off it this launch, and ask (dialog A)
     MaybeDriver,  // ended while the driver streamed, cause unknown: say so once (dialog B)
+    // that, twice in a row with the driver: keep off it this launch, and ask whether to
+    // isolate it or keep using it
+    RepeatedUnexplained,
   };
   Kind kind{Kind::Nothing};
 
-  // the second dirty exit in a row with this driver: it is isolated already
+  // the second dirty exit in a row with this driver's evidence: it is isolated already
   bool isolated{false};
 
   DriverIdentity driver;
@@ -142,7 +152,7 @@ struct LaunchVerdict
   std::string dumpPath;
 };
 
-// the table above. previous.dirtyCount counts the previous session already (Journal does)
+// the table above. previous's counts count the previous session already (Guard::open does)
 LaunchVerdict attribute(const JournalRecord &previous);
 
 // the record a new session starts with, from the previous one: the dirty exits in a row
@@ -276,6 +286,8 @@ class Guard
               const std::string &module, const std::string &message);
   void forgetCaught();
   void endSession();
+  // the user keeps using the driver the dirty exits were with: they are counted afresh
+  void keepUsing(const std::string &name);
 
   // the driver list, saved on every change
   DriverList::Standing standing(const std::string &name, const Fingerprint &fingerprint);

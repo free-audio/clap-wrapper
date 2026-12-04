@@ -336,7 +336,7 @@ void testAttribution()
   during.inFlight = Operation::CreateBuffers;
   during.driver = identity("A");
   during.dirtyDriver = "A";
-  during.dirtyCount = 1;
+  during.faultCount = 1;
   auto verdict{attribute(during)};
   CHECK(verdict.kind == LaunchVerdict::Kind::DriverFault);
   CHECK(verdict.operation == Operation::CreateBuffers);
@@ -352,13 +352,29 @@ void testAttribution()
   auto inDll{streaming};
   inDll.faultInDriver = true;
   CHECK(attribute(inDll).kind == LaunchVerdict::Kind::DriverFault);
+  CHECK(!attribute(inDll).isolated);
 
-  // ... the second time in a row with it: the driver, isolated
-  auto twice{streaming};
-  twice.dirtyCount = 2;
-  verdict = attribute(twice);
+  // ... the second time in a row with its evidence: the driver, isolated
+  auto twiceInDll{inDll};
+  twiceInDll.faultCount = 2;
+  verdict = attribute(twiceInDll);
   CHECK(verdict.kind == LaunchVerdict::Kind::DriverFault);
   CHECK(verdict.isolated);
+  auto twiceDuring{during};
+  twiceDuring.faultCount = 2;
+  CHECK(attribute(twiceDuring).isolated);
+
+  // ... twice in a row without any: never isolated, but asked
+  auto twice{streaming};
+  twice.faultCount = 0;
+  twice.unexplainedCount = 2;
+  verdict = attribute(twice);
+  CHECK(verdict.kind == LaunchVerdict::Kind::RepeatedUnexplained);
+  CHECK(!verdict.isolated);
+  // with another driver before: the first time
+  auto other{twice};
+  other.dirtyDriver = "B";
+  CHECK(attribute(other).kind == LaunchVerdict::Kind::MaybeDriver);
 
   // a caught crash, even in a session that then ended cleanly
   JournalRecord caught;
@@ -374,7 +390,8 @@ void testAttribution()
   // the journal's own text round trip
   const auto back{JournalRecord::fromJson(Json::parse(twice.toJson().dump()))};
   CHECK(!back.clean && back.inFlight == Operation::Streaming && back.driver.name == "A" &&
-        back.dirtyCount == 2 && back.driver.fingerprint == twice.driver.fingerprint);
+        back.unexplainedCount == 2 && back.faultCount == 0 &&
+        back.driver.fingerprint == twice.driver.fingerprint);
   CHECK(JournalRecord::fromJson(Json{}).clean);
 
   // what the filter writes
@@ -473,7 +490,39 @@ void testJournalAcrossLaunches()
     CHECK(g.verdict().driver.name == "A");
     g.streaming(identity("A"));
   }
-  // and again: A, isolated
+  // and again: asked, not isolated (the user ending it from the task manager looks the same)
+  {
+    Guard g;
+    g.open(folder);
+    CHECK(g.verdict().kind == LaunchVerdict::Kind::RepeatedUnexplained);
+    CHECK(!g.verdict().isolated);
+    CHECK(g.standing("A", identity("A").fingerprint) != DriverList::Standing::Isolated);
+    // kept: the count starts again, and the next such exit is the first
+    g.keepUsing("A");
+    g.streaming(identity("A"));
+  }
+  {
+    Guard g;
+    g.open(folder);
+    CHECK(g.verdict().kind == LaunchVerdict::Kind::MaybeDriver);
+    g.begin(Operation::Start, identity("A"));
+  }
+  // in a call into A, after an exit without evidence: the first with it, not isolated
+  {
+    Guard g;
+    g.open(folder);
+    CHECK(g.verdict().kind == LaunchVerdict::Kind::DriverFault);
+    CHECK(!g.verdict().isolated);
+    g.streaming(identity("A"));
+  }
+  // one without in between neither counts nor breaks the run
+  {
+    Guard g;
+    g.open(folder);
+    CHECK(g.verdict().kind == LaunchVerdict::Kind::MaybeDriver);
+    g.begin(Operation::Stop, identity("A"));
+  }
+  // the second with evidence: A, isolated
   {
     Guard g;
     g.open(folder);

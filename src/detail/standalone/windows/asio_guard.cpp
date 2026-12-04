@@ -197,7 +197,8 @@ Json JournalRecord::toJson() const
   {
     auto d{Json::object()};
     d.set("driver", dirtyDriver);
-    d.set("count", dirtyCount);
+    d.set("faults", faultCount);
+    d.set("unexplained", unexplainedCount);
     res.set("dirtyExits", d);
   }
   return res;
@@ -230,7 +231,8 @@ JournalRecord JournalRecord::fromJson(const Json &json)
     res.dumpPath = f["dump"].asString();
   }
   res.dirtyDriver = json["dirtyExits"]["driver"].asString();
-  res.dirtyCount = static_cast<int>(json["dirtyExits"]["count"].asInt());
+  res.faultCount = static_cast<int>(json["dirtyExits"]["faults"].asInt());
+  res.unexplainedCount = static_cast<int>(json["dirtyExits"]["unexplained"].asInt());
   return res;
 }
 
@@ -260,12 +262,17 @@ LaunchVerdict attribute(const JournalRecord &previous)
   res.module = previous.faultModule;
   res.dumpPath = previous.dumpPath;
 
-  const bool twice{previous.dirtyCount >= 2 && previous.dirtyDriver == previous.driver.name};
-  if (previous.inFlight != Operation::Streaming || previous.faultInDriver || twice)
+  const bool same{previous.dirtyDriver == previous.driver.name};
+  if (previous.inFlight != Operation::Streaming || previous.faultInDriver)
   {
-    // inside a call into the driver, or in its DLL, or twice in a row with it
+    // inside a call into the driver, or in its DLL; the second time, isolated
     res.kind = LaunchVerdict::Kind::DriverFault;
-    res.isolated = twice;
+    res.isolated = same && previous.faultCount >= 2;
+  }
+  else if (same && previous.unexplainedCount >= 2)
+  {
+    // while it streamed, nobody knows where, twice in a row: the user decides
+    res.kind = LaunchVerdict::Kind::RepeatedUnexplained;
   }
   else
   {
@@ -280,7 +287,8 @@ JournalRecord nextSessionRecord(const JournalRecord &previous)
   JournalRecord res;
   res.clean = false;
   res.dirtyDriver = previous.dirtyDriver;
-  res.dirtyCount = previous.dirtyCount;
+  res.faultCount = previous.faultCount;
+  res.unexplainedCount = previous.unexplainedCount;
   return res;
 }
 
@@ -580,20 +588,31 @@ void Guard::open(const std::string &folder)
 #endif
 
   // the dirty exits in a row with one driver, the previous session's counted in
-  if (previous.clean)
+  if (!previous.clean && previous.inFlight != Operation::None && !previous.driver.empty())
   {
-    previous.dirtyDriver.clear();
-    previous.dirtyCount = 0;
-  }
-  else if (previous.inFlight != Operation::None && !previous.driver.empty())
-  {
-    previous.dirtyCount = previous.dirtyDriver == previous.driver.name ? previous.dirtyCount + 1 : 1;
+    if (previous.dirtyDriver != previous.driver.name)
+    {
+      previous.faultCount = 0;
+      previous.unexplainedCount = 0;
+    }
     previous.dirtyDriver = previous.driver.name;
+    // the driver's evidence counts towards isolating it; an exit without only asks, and
+    // neither counts nor breaks the run of those with
+    if (previous.inFlight != Operation::Streaming || previous.faultInDriver)
+    {
+      ++previous.faultCount;
+      previous.unexplainedCount = 0;
+    }
+    else
+    {
+      ++previous.unexplainedCount;
+    }
   }
   else
   {
     previous.dirtyDriver.clear();
-    previous.dirtyCount = 0;
+    previous.faultCount = 0;
+    previous.unexplainedCount = 0;
   }
 
   list.fromJson(Json::parse(readFile(joinPath(base, "asio-drivers.json"))));
@@ -670,6 +689,16 @@ void Guard::forgetCaught()
   std::lock_guard<std::mutex> guard(lock);
   current.caught = false;
   current.caughtDriver = {};
+  writeJournal();
+}
+
+void Guard::keepUsing(const std::string &name)
+{
+  std::lock_guard<std::mutex> guard(lock);
+  if (current.dirtyDriver != name) return;
+  current.dirtyDriver.clear();
+  current.faultCount = 0;
+  current.unexplainedCount = 0;
   writeJournal();
 }
 
