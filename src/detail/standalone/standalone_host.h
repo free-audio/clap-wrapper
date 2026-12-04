@@ -496,6 +496,9 @@ struct StandaloneHost : Clap::IHost, AudioStreamCallback
   // opens it again, on the main thread
   bool takeDriverReset();
   std::atomic<bool> driverResetRequested{false};
+  // the stream did not open again after that: tried again like one that stopped on its
+  // own, when devices change (one plugged back in) and after a while
+  void reopenLater();
 
   // [main-thread] what the backends reported from their threads since the last call: a
   // stream that stopped on its own is reported, and opened again once its devices are
@@ -612,6 +615,7 @@ struct StandaloneHost : Clap::IHost, AudioStreamCallback
 
   ClapWrapper::detail::shared::SpinLock processLock;
   std::atomic<bool> running{true}, finishedRunning{false};
+  std::atomic<uint64_t> processCalls{0};  // for quiesceProcessing to tell a stream that stopped
 
   // We need to have play buffers for the clap. For now lets assume
   // (1) the standalone is never more than 64 total ins and outs and

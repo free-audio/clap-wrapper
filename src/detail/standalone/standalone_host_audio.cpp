@@ -67,6 +67,13 @@ bool StandaloneHost::takeDriverReset()
   return true;
 }
 
+void StandaloneHost::reopenLater()
+{
+  reopenPending = true;
+  reopenTries = 0;
+  nextReopen = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+}
+
 void StandaloneHost::guaranteeAudioBackend()
 {
   if (!audioBackend)
@@ -168,6 +175,8 @@ bool StandaloneHost::reopenStream(int32_t sampleRate)
                        audioOutputDevice, deviceOutputChannels, audioOutputUsed && numAudioOutputs > 0,
                        sampleRate);
   }
+  // startAudioThreadOn cleared it: a stream that did not open is still to be opened
+  if (!isAudioRunning()) reopenPending = true;
   return isAudioRunning();
 }
 
@@ -226,7 +235,16 @@ void StandaloneHost::pollAudioEvents()
   if (reopenPending && !isAudioRunning() &&
       (devicesChanged || (reopenTries < 5 && std::chrono::steady_clock::now() >= nextReopen)))
   {
-    if (!devicesChanged) ++reopenTries;
+    // a device just plugged in may take a while to deliver: tried again as often as at first
+    if (devicesChanged)
+      reopenTries = 0;
+    else
+    {
+      ++reopenTries;
+      // what a device reported may have changed since without a word (one that came back
+      // with no channels at first): listed again for each try
+      refreshDeviceList();
+    }
     nextReopen = std::chrono::steady_clock::now() + std::chrono::seconds(1 << std::min(reopenTries, 4));
     if (reopenStream(currentSampleRate))
     {
@@ -812,11 +830,23 @@ bool StandaloneHost::quiesceProcessing()
   }
 
   // Wait for the callback to tell us it has seen the flag. A block can legitimately
-  // take a while at large buffer sizes, but two seconds means it is never coming.
-  using namespace std::chrono_literals;
-  for (auto i = 0; i < 2000 && !finishedRunning; ++i)
+  // take a while at large buffer sizes, but two seconds means it is never coming, and
+  // no callback for a quarter of one means the stream stopped (a driver that asked for
+  // a reset). Against the clock: a 1 ms sleep can last a scheduler tick (15.6 ms on Windows).
+  using namespace std::chrono;
+  const auto deadline{steady_clock::now() + 2s};
+  auto calls{processCalls.load()};
+  auto lastCall{steady_clock::now()};
+  while (!finishedRunning)
   {
+    const auto now{steady_clock::now()};
+    if (now >= deadline || now - lastCall > 250ms) break;
     std::this_thread::sleep_for(1ms);
+    if (processCalls.load() != calls)
+    {
+      calls = processCalls.load();
+      lastCall = steady_clock::now();
+    }
   }
 
   return finishedRunning;
