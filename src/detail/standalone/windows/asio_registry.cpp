@@ -1,5 +1,7 @@
 #include "asio_registry.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 
@@ -282,7 +284,10 @@ Fingerprint fingerprintOf(const std::wstring &path)
   return res;
 }
 
-std::vector<DriverEntry> listDrivers(void *asioRoot, const std::wstring &asioPath, void *clsidRoot,
+namespace
+{
+// the drivers under asioPath, their names as the registry has them
+std::vector<DriverEntry> readDrivers(void *asioRoot, const std::wstring &asioPath, void *clsidRoot,
                                      const std::wstring &clsidPath)
 {
   std::vector<DriverEntry> res;
@@ -354,14 +359,51 @@ std::vector<DriverEntry> listDrivers(void *asioRoot, const std::wstring &asioPat
     res.push_back(std::move(entry));
   }
   ::RegCloseKey(asio);
+  return res;
+}
 
+// registry key names compare without case
+bool sameKeyName(const std::string &a, const std::string &b)
+{
+  return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
+                                            [](char x, char y)
+                                            {
+                                              return std::tolower(static_cast<unsigned char>(x)) ==
+                                                     std::tolower(static_cast<unsigned char>(y));
+                                            });
+}
+}  // namespace
+
+std::vector<DriverEntry> listDrivers(void *asioRoot, const std::wstring &asioPath, void *clsidRoot,
+                                     const std::wstring &clsidPath)
+{
+  auto res{readDrivers(asioRoot, asioPath, clsidRoot, clsidPath)};
+  makeNamesUnique(res);
+  return res;
+}
+
+std::vector<DriverEntry> listDrivers(void *machineRoot, const std::wstring &machinePath, void *userRoot,
+                                     const std::wstring &userPath, void *clsidRoot,
+                                     const std::wstring &clsidPath)
+{
+  auto res{readDrivers(machineRoot, machinePath, clsidRoot, clsidPath)};
+  const auto machineCount{res.size()};
+  for (auto &entry : readDrivers(userRoot, userPath, clsidRoot, clsidPath))
+  {
+    const auto machineEnd{res.begin() + static_cast<std::ptrdiff_t>(machineCount)};
+    if (std::none_of(res.begin(), machineEnd,
+                     [&](const DriverEntry &m) { return sameKeyName(m.keyName, entry.keyName); }))
+      res.push_back(std::move(entry));
+  }
   makeNamesUnique(res);
   return res;
 }
 
 std::vector<DriverEntry> listDrivers()
 {
-  return listDrivers(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ASIO", HKEY_CLASSES_ROOT, L"CLSID");
+  // per-user drivers too, so that a driver can be installed without administrator rights
+  return listDrivers(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ASIO", HKEY_CURRENT_USER, L"Software\\ASIO",
+                     HKEY_CLASSES_ROOT, L"CLSID");
 }
 
 struct RegistryWatch::State
@@ -384,30 +426,68 @@ void RegistryWatch::start(std::function<void()> changed)
   state->thread = std::thread(
       [stopEvent, changed = std::move(changed)]
       {
-        HKEY key{nullptr};
-        if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ASIO", 0, KEY_NOTIFY | KEY_READ, &key) !=
-            ERROR_SUCCESS)
-          return;  // no driver installed at all; one installed now shows after a restart
+        // the machine's driver list and the user's. a list that is not there yet is watched
+        // through its parent, for the first driver installed creating it
+        struct Watched
+        {
+          HKEY root;
+          const wchar_t *path;
+          const wchar_t *parent;
+        };
+        const Watched watched[2]{{HKEY_LOCAL_MACHINE, L"SOFTWARE\\ASIO", L"SOFTWARE"},
+                                 {HKEY_CURRENT_USER, L"Software\\ASIO", L"Software"}};
         HANDLE changeEvent{::CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+        bool pending{false};
         while (true)
         {
-          // asynchronous: the event is set on a change, and the registration ends with
-          // this thread
-          if (::RegNotifyChangeKeyValue(key, TRUE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
-                                        changeEvent, TRUE) != ERROR_SUCCESS)
-            break;
-          HANDLE events[2]{stopEvent, changeEvent};
-          if (::WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) break;
-
-          // an installer writes several values one after the other: once it is quiet
-          while (::WaitForSingleObject(changeEvent, 0) == WAIT_OBJECT_0)
+          // opened again each time, so that a list created meanwhile is watched itself.
+          // asynchronous: the event is set on a change, and a registration ends with its key
+          HKEY keys[2]{nullptr, nullptr};
+          bool any{false};
+          for (int i = 0; i < 2; ++i)
           {
+            bool subtree{true};
+            if (::RegOpenKeyExW(watched[i].root, watched[i].path, 0, KEY_NOTIFY | KEY_READ, &keys[i]) !=
+                ERROR_SUCCESS)
+            {
+              subtree = false;
+              if (::RegOpenKeyExW(watched[i].root, watched[i].parent, 0, KEY_NOTIFY, &keys[i]) !=
+                  ERROR_SUCCESS)
+              {
+                keys[i] = nullptr;
+                continue;
+              }
+            }
+            const DWORD filter{subtree ? DWORD{REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET}
+                                       : DWORD{REG_NOTIFY_CHANGE_NAME}};
+            if (::RegNotifyChangeKeyValue(keys[i], subtree, filter, changeEvent, TRUE) == ERROR_SUCCESS)
+              any = true;
           }
-          if (::WaitForSingleObject(stopEvent, 300) == WAIT_OBJECT_0) break;
-          if (changed) changed();
+
+          // told only now, so that a change while the list is read is seen again
+          if (pending && changed) changed();
+          pending = false;
+
+          bool stop{!any};
+          if (!stop)
+          {
+            HANDLE events[2]{stopEvent, changeEvent};
+            stop = ::WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1;
+          }
+          if (!stop)
+          {
+            // an installer writes several values one after the other: once it is quiet
+            while (::WaitForSingleObject(changeEvent, 0) == WAIT_OBJECT_0)
+            {
+            }
+            stop = ::WaitForSingleObject(stopEvent, 300) == WAIT_OBJECT_0;
+          }
+          for (auto key : keys)
+            if (key) ::RegCloseKey(key);
+          if (stop) break;
+          pending = true;
         }
         ::CloseHandle(changeEvent);
-        ::RegCloseKey(key);
       });
 }
 

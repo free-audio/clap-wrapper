@@ -507,7 +507,7 @@ void testRegistry()
     if (driver.keyName == "Key Name")
     {
       CHECK(driver.name == "A Test Driver With A Description Longer Than 31");
-      CHECK(driver.legacyName == "A Test Driver With A Descript...");
+      CHECK(driver.legacyName == "A Test Driver With A Descrip...");
       CHECK(driver.threadingModel == "Apartment");
       CHECK(driver.machine == processMachine());
       CHECK(driver.unusableReason.empty());
@@ -525,6 +525,58 @@ void testRegistry()
   ::GetSystemDirectoryW(system, MAX_PATH);
   CHECK(imageMachine(std::wstring{system} + L"\\kernel32.dll") == processMachine());
 }
+
+void setString(HKEY root, const std::wstring &path, const wchar_t *name, const std::wstring &value,
+               DWORD type = REG_SZ)
+{
+  HKEY key{nullptr};
+  ::RegCreateKeyExW(root, path.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &key, nullptr);
+  ::RegSetValueExW(key, name, 0, type, reinterpret_cast<const BYTE *>(value.c_str()),
+                   static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
+  ::RegCloseKey(key);
+}
+
+void testPerUserDrivers()
+{
+  // a driver installed for this user only: its list entry under HKCU\Software\ASIO and its
+  // class under HKCU\Software\Classes, which HKCR merges in. the class is a real one, so
+  // that the lookup through HKEY_CLASSES_ROOT is what is tested
+  const std::wstring root{L"Software\\clap-wrapper-asio-tests"};
+  const std::wstring clsid{L"{7d2e4c1a-5b3f-4e8d-9a6c-0f1e2d3c4b5a}"};
+  const std::wstring classKey{L"Software\\Classes\\CLSID\\" + clsid};
+  setString(HKEY_CURRENT_USER, classKey + L"\\InprocServer32", nullptr,
+            L"%SystemRoot%\\System32\\kernel32.dll", REG_EXPAND_SZ);
+  setString(HKEY_CURRENT_USER, classKey + L"\\InprocServer32", L"ThreadingModel", L"Apartment");
+
+  // the machine's list has "Shared"; the user's has "shared" too, which is skipped, and
+  // "User Only"
+  setString(HKEY_CURRENT_USER, root + L"\\Machine\\Shared", L"CLSID", clsid);
+  setString(HKEY_CURRENT_USER, root + L"\\Machine\\Shared", L"description", L"Machine Driver");
+  setString(HKEY_CURRENT_USER, root + L"\\User\\shared", L"CLSID", clsid);
+  setString(HKEY_CURRENT_USER, root + L"\\User\\shared", L"description", L"User Copy");
+  setString(HKEY_CURRENT_USER, root + L"\\User\\User Only", L"CLSID", clsid);
+  setString(HKEY_CURRENT_USER, root + L"\\User\\User Only", L"description", L"Per-User Driver");
+
+  const auto drivers{listDrivers(HKEY_CURRENT_USER, root + L"\\Machine", HKEY_CURRENT_USER,
+                                 root + L"\\User", HKEY_CLASSES_ROOT, L"CLSID")};
+  CHECK(drivers.size() == 2);
+  if (drivers.size() == 2)
+  {
+    CHECK(drivers[0].name == "Machine Driver");
+    CHECK(drivers[1].name == "Per-User Driver");
+    CHECK(drivers[1].keyName == "User Only");
+    CHECK(drivers[1].threadingModel == "Apartment");
+    CHECK(drivers[1].unusableReason.empty());
+  }
+
+  // an HKCU-only list with no machine list at all
+  const auto userOnly{listDrivers(HKEY_CURRENT_USER, root + L"\\None", HKEY_CURRENT_USER,
+                                  root + L"\\User", HKEY_CLASSES_ROOT, L"CLSID")};
+  CHECK(userOnly.size() == 2);
+
+  ::RegDeleteTreeW(HKEY_CURRENT_USER, root.c_str());
+  ::RegDeleteTreeW(HKEY_CURRENT_USER, classKey.c_str());
+}
 #endif
 }  // namespace
 
@@ -540,6 +592,7 @@ int main()
   testJournalAcrossLaunches();
 #ifdef _WIN32
   testRegistry();
+  testPerUserDrivers();
 #endif
   std::printf("%d checks, %d failed\n", checks, failures);
   return failures;

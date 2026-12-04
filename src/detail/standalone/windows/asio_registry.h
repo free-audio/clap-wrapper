@@ -98,7 +98,15 @@ void makeNamesUnique(std::vector<DriverEntry> &drivers);
 std::vector<DriverEntry> listDrivers(void *asioRoot, const std::wstring &asioPath, void *clsidRoot,
                                      const std::wstring &clsidPath);
 
-// HKLM\SOFTWARE\ASIO and HKCR\CLSID, as the SDK reads them
+// the drivers under machinePath in machineRoot, then those under userPath in userRoot
+// whose key name the first list does not have: a name in both is the machine's
+std::vector<DriverEntry> listDrivers(void *machineRoot, const std::wstring &machinePath, void *userRoot,
+                                     const std::wstring &userPath, void *clsidRoot,
+                                     const std::wstring &clsidPath);
+
+// HKLM\SOFTWARE\ASIO as the SDK reads it, then HKCU\Software\ASIO, so that a driver can be
+// installed without administrator rights; CLSIDs from HKCR\CLSID, which has the per-user
+// classes in it too
 std::vector<DriverEntry> listDrivers();
 
 // what this process is and runs on
@@ -112,9 +120,9 @@ uint16_t imageMachine(const std::wstring &path);
 // the fingerprint of the file at path; empty if it is not there
 Fingerprint fingerprintOf(const std::wstring &path);
 
-// calls changed, from a thread of its own, when anything under HKLM\SOFTWARE\ASIO changes:
-// a driver installed or removed while the standalone runs. several changes in a row are
-// one call
+// calls changed, from a thread of its own, when anything under HKLM\SOFTWARE\ASIO or
+// HKCU\Software\ASIO changes: a driver installed or removed while the standalone runs.
+// several changes in a row are one call
 class RegistryWatch
 {
  public:
