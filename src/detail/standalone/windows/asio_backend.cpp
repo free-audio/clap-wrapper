@@ -18,7 +18,9 @@
  * a second after that, stops it with a message naming the driver. A reset the driver asks
  * for (its control panel changed the buffer size or the rate) is passed to the host, which
  * closes and opens the stream again on the main thread (closesStreamOnReset() is false):
- * never from inside the driver's own call.
+ * never from inside the driver's own call. A driver that keeps asking (ResetStorm) has its
+ * stream given up instead. Either trouble is left with the guard (DriverTrouble), so that
+ * the window can offer to isolate the driver; neither isolates it on its own.
  *
  * Nothing in here throws.
  */
@@ -249,6 +251,13 @@ class AsioBackend final : public AudioBackend
       return false;
     }
     const auto &id{useOutput ? request.outputDevice : request.inputDevice};
+
+    // an open the user made, rather than one after a reset: the resets are counted afresh
+    if (!resetSinceOpen)
+    {
+      std::lock_guard<std::mutex> lock(stormLock);
+      resetStorm.clear();
+    }
 
     if (!describeDevice(id, error)) return false;
     const auto *entry{entryNamed(id)};
@@ -600,8 +609,8 @@ class AsioBackend final : public AudioBackend
     openDescription = {};
 
     driver = std::make_unique<Driver>(identityOf(entry));
-    driver->onEvent = [this, name = entry.name](DriverEvent event, uint32_t value)
-    { driverEvent(name, event, value); };
+    driver->onEvent = [this, identity = identityOf(entry)](DriverEvent event, uint32_t value)
+    { driverEvent(identity, event, value); };
     if (!driver->load(error)) return false;
 
     Description description;
@@ -617,15 +626,34 @@ class AsioBackend final : public AudioBackend
   }
 
   // [driver-threads]
-  void driverEvent(const std::string &name, DriverEvent event, uint32_t value)
+  void driverEvent(const DriverIdentity &identity, DriverEvent event, uint32_t value)
   {
     if (!onEvent) return;
+    const auto &name{identity.name};
     switch (event)
     {
       case DriverEvent::ResetRequested:
         // once per open: a driver may ask several times in a row
         if (!resetPending.exchange(true))
         {
+          bool storm{false};
+          {
+            using namespace std::chrono;
+            std::lock_guard<std::mutex> lock(stormLock);
+            storm = resetStorm.request(
+                duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+          }
+          if (storm)
+          {
+            // misbehaviour, not a crash: the stream stays closed until the user says, and
+            // the driver is isolated only if the user says so. resetPending stays set, which
+            // keeps the watchdog quiet and the next requests unanswered
+            const std::string message{"The ASIO driver " + name + " keeps asking to be restarted"};
+            LOGINFO("[ERROR] {}", message);
+            guard().troubled({identity, DriverTrouble::Kind::ResetStorm, message});
+            onEvent(AudioBackendEvent::StreamGivenUp, message);
+            break;
+          }
           resetSinceOpen = true;
           onEvent(AudioBackendEvent::ResetRequested, "The ASIO driver " + name + " asked for a reset");
         }
@@ -682,6 +710,7 @@ class AsioBackend final : public AudioBackend
             if (message.empty()) continue;
 
             LOGINFO("[ERROR] {}", message);
+            guard().troubled({watched->identity(), DriverTrouble::Kind::NoAudio, message});
             if (onEvent) onEvent(AudioBackendEvent::StreamStopped, message);
             break;
           }
@@ -710,6 +739,8 @@ class AsioBackend final : public AudioBackend
   bool stopAfterPanel{false};
   std::atomic<bool> resetPending{false}, resetSinceOpen{false};
   long preferredAtOpen{0};  // the driver's preferred buffer size when the stream opened
+  std::mutex stormLock;
+  ResetStorm resetStorm;
   std::atomic<uint32_t> rateFromDriver{0};
 
   std::thread watchdog;

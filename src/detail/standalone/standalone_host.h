@@ -505,7 +505,7 @@ struct StandaloneHost : Clap::IHost, AudioStreamCallback
   // [main-thread] set by a frontend whose settings screen lists devices or ports
   std::function<void()> onAudioDevicesChanged{nullptr};
   std::atomic<bool> devicesChangedPending{false};
-  std::atomic<bool> streamStoppedPending{false}, rateChangedPending{false};
+  std::atomic<bool> streamStoppedPending{false}, rateChangedPending{false}, streamGivenUpPending{false};
   std::mutex streamStoppedLock;
   std::string streamStoppedMessage;
   // opens the stream as it was, quietly, if its devices are there; at another rate if

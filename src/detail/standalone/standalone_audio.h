@@ -251,6 +251,11 @@ enum class AudioBackendEvent
   // changed its format. the message says what
   StreamStopped,
 
+  // the running stream stopped, as with StreamStopped, for a reason opening it again would
+  // not cure: an ASIO driver that keeps asking to be restarted. the host shows the message
+  // and leaves the stream closed until the user opens it
+  StreamGivenUp,
+
   // another application changed the rate of a device the stream runs on. the stream has
   // stopped, as with StreamStopped; the host opens it again at once at the device's new
   // rate, rather than taking the device back

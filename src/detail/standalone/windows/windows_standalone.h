@@ -543,6 +543,9 @@ struct Plugin final : public Window
   bool keepOffAsio();
   // what the journal said, and the trouble of a driver in this session, in front of the user
   void showAsioNotice(bool thisSession);
+  // the error text is a driver's misbehaviour (asio::DriverTrouble): shown with the choice to
+  // isolate the driver, in place of the plain error box. false for any other error
+  bool showAsioTrouble(const std::string &text);
   // a driver chosen in the menu, described before the menus are made of it: tested first
   // where it has to be, with the note saying so. report: the failure is shown, with the
   // choice to use a driver that crashed in its test anyway. false if it cannot be used

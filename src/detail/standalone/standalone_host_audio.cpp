@@ -118,6 +118,14 @@ void StandaloneHost::setAudioApi(const std::string &apiId)
         streamStoppedPending = true;
         break;
       }
+      case AudioBackendEvent::StreamGivenUp:
+      {
+        LOGINFO("[ERROR] The audio stream stopped for good: '{}'", message);
+        std::lock_guard<std::mutex> guard(streamStoppedLock);
+        streamStoppedMessage = message;
+        streamGivenUpPending = true;
+        break;
+      }
       case AudioBackendEvent::RateChanged:
       {
         LOGINFO("[WARNING] {}", message);
@@ -168,7 +176,8 @@ void StandaloneHost::pollAudioEvents()
   using namespace std::chrono_literals;
 
   const bool rateChanged{rateChangedPending.exchange(false)};
-  if (streamStoppedPending.exchange(false) || rateChanged)
+  const bool givenUp{streamGivenUpPending.exchange(false)};
+  if (streamStoppedPending.exchange(false) || rateChanged || givenUp)
   {
     std::string message;
     {
@@ -184,7 +193,8 @@ void StandaloneHost::pollAudioEvents()
     currentInputChannels = 0;
     currentOutputChannels = 0;
     lastAudioError = message;
-    reopenPending = wasActive;
+    // a stream given up stays closed: opening it again is the user's to do
+    reopenPending = wasActive && !givenUp;
     reopenTries = 0;
     nextReopen = std::chrono::steady_clock::now() + 1s;
 
@@ -204,7 +214,7 @@ void StandaloneHost::pollAudioEvents()
       LOGINFO("{}; opening the stream again at {} Hz", message, rate);
       reopenPending = !reopenStream(rate);
     }
-    if (reopenPending && displayAudioError && !message.empty()) displayAudioError(message);
+    if ((reopenPending || givenUp) && displayAudioError && !message.empty()) displayAudioError(message);
   }
 
   // several in a row are one: the list is made again once, here

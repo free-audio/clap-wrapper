@@ -2278,6 +2278,15 @@ void Plugin::attach(std::shared_ptr<Clap::Plugin> clapPlugin)
                // which says the same and offers what to do: not a second box
                if (showingAsioNotice || asioFailurePending()) return 0;
 
+               // a driver that misbehaves: the same text, with the choice to isolate it
+               if (!text.empty())
+               {
+                 showingAudioError = true;
+                 const bool shown{showAsioTrouble(text)};
+                 showingAudioError = false;
+                 if (shown) return 0;
+               }
+
                if (!text.empty())
                {
                  showingAudioError = true;

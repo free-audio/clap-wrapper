@@ -739,6 +739,33 @@ std::optional<DriverFailure> Guard::takeFailure()
   return res;
 }
 
+void Guard::troubled(DriverTrouble next)
+{
+  std::lock_guard<std::mutex> guard(lock);
+  trouble = std::move(next);
+}
+
+std::optional<DriverTrouble> Guard::takeTrouble(const std::string &message)
+{
+  std::lock_guard<std::mutex> guard(lock);
+  if (!trouble || trouble->message != message) return std::nullopt;
+  auto res{std::move(trouble)};
+  trouble.reset();
+  return res;
+}
+
+bool ResetStorm::request(int64_t nowMs)
+{
+  times.push_back(nowMs);
+  while (!times.empty() && nowMs - times.front() > windowMs) times.pop_front();
+  return times.size() > limit;
+}
+
+void ResetStorm::clear()
+{
+  times.clear();
+}
+
 bool Guard::failurePending() const
 {
   std::lock_guard<std::mutex> guard(lock);

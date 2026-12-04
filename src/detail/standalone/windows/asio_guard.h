@@ -32,6 +32,7 @@
  */
 
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -226,6 +227,36 @@ struct DriverFailure
   std::string message;  // the backend's own text, naming the driver
 };
 
+// a driver that misbehaves without crashing, for the window to offer isolating it: it keeps
+// asking to be restarted (the backend has given its stream up), or it delivers no audio
+struct DriverTrouble
+{
+  enum class Kind
+  {
+    ResetStorm,
+    NoAudio,
+  };
+  DriverIdentity driver;
+  Kind kind{Kind::NoAudio};
+  std::string message;  // the error the host shows for it, naming the driver
+};
+
+// the resets a driver asked for: more than limit within windowMs is a driver that keeps
+// asking, whose stream is given up rather than opened again for ever. not thread safe
+class ResetStorm
+{
+ public:
+  static constexpr size_t limit{5};
+  static constexpr int64_t windowMs{10000};
+
+  // one more request, at this time in milliseconds; true once it is one too many
+  bool request(int64_t nowMs);
+  void clear();
+
+ private:
+  std::deque<int64_t> times;
+};
+
 // the journal, the driver list and the filter's paths for this process, in one place.
 // open() once the settings folder is known, before any audio backend is made
 class Guard
@@ -260,6 +291,11 @@ class Guard
   std::optional<DriverFailure> takeFailure();
   bool failurePending() const;
 
+  // a driver's trouble, until the window takes it: only for the error it goes with, so that
+  // one left behind never answers another
+  void troubled(DriverTrouble trouble);
+  std::optional<DriverTrouble> takeTrouble(const std::string &message);
+
   // started in safe audio mode: no asio driver is loaded at launch
   bool safeMode{false};
 
@@ -276,6 +312,7 @@ class Guard
   DriverList list;
   bool abandoned{false};
   std::optional<DriverFailure> failure;
+  std::optional<DriverTrouble> trouble;
 };
 
 Guard &guard();

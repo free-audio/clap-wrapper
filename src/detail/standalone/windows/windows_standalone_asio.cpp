@@ -523,6 +523,63 @@ void Plugin::showAsioNotice(bool thisSession)
   showingAsioNotice = false;
 }
 
+bool Plugin::showAsioTrouble(const std::string &text)
+{
+  auto trouble{asio::guard().takeTrouble(text)};
+  if (!trouble || !sah) return false;
+
+  const auto name{pluginDisplayName(plugin.plugin)};
+  const auto &driver{trouble->driver.name};
+  const bool storm{trouble->kind == asio::DriverTrouble::Kind::ResetStorm};
+
+  int pressed{IDCLOSE};
+  if (storm)
+  {
+    // the backend has given the stream up; it stays closed unless the user says
+    pressed =
+        taskDialog(hwnd.get(), name, "The ASIO driver " + driver + " keeps asking to be restarted.",
+                   name + " has stopped using it for now.", {},
+                   {{100, "Isolate " + driver}, {101, "Try again"}}, 101, TD_WARNING_ICON);
+  }
+  else
+  {
+    // the error box's words, with Isolate beside its Close
+    auto sentence{text};
+    if (!sentence.empty() && sentence.back() != '.' && sentence.back() != '?') sentence += '.';
+    pressed = taskDialog(hwnd.get(), name, "Unable to configure audio", sentence, {},
+                         {{100, "Isolate " + driver}, {IDCLOSE, "Close"}}, IDCLOSE, TD_ERROR_ICON);
+  }
+
+  if (pressed == 101)
+  {
+    startAudio();
+  }
+  else if (pressed == 100 && sah->audioBackend)
+  {
+    // the stream on it closed, and the saved setup kept for the next launch, which then says
+    // the driver is isolated; this one runs on the defaults, as a launch would
+    sah->stopAudioThread();
+    sah->deactivatePlugin();
+    sah->reopenPending = false;
+    sah->audioBackend->setDriverIsolated(driver, true);
+    asio::guard().isolate(trouble->driver, storm ? "kept asking to be restarted" : "delivered no audio",
+                          0, asio::Operation::Streaming, {});
+    sah->refreshDeviceList();
+    if (sah->audioApiName == "asio")
+    {
+      if (!asioKeptOff)
+      {
+        sah->captureAudioSettings();
+        asioKeptOffAudio = sah->settings;
+        asioKeptOff = true;
+      }
+      applyDefaultAudio();
+      startAudio();
+    }
+  }
+  return true;
+}
+
 bool Plugin::describeShownDriver(const std::string &id, bool report)
 {
   if (id.empty() || !sah || !sah->audioBackend) return true;
@@ -640,6 +697,11 @@ bool Plugin::keepOffAsio()
 
 void Plugin::showAsioNotice(bool)
 {
+}
+
+bool Plugin::showAsioTrouble(const std::string &)
+{
+  return false;
 }
 
 bool Plugin::describeShownDriver(const std::string &id, bool report)

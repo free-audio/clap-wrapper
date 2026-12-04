@@ -212,6 +212,24 @@ void testLatencyReadout()
   CHECK(readout.total == 960);
 }
 
+void testResetStorm()
+{
+  ResetStorm storm;
+  // five within ten seconds are a driver asking now and then; the sixth is one too many
+  for (int i = 0; i < 5; ++i) CHECK(!storm.request(1000 + i * 1000));
+  CHECK(storm.request(6000));
+
+  // spread out, they never are
+  storm.clear();
+  for (int i = 0; i < 20; ++i) CHECK(!storm.request(int64_t{i} * 2500));
+
+  // an open the user made starts the count afresh
+  storm.clear();
+  for (int i = 0; i < 5; ++i) storm.request(100 + i);
+  storm.clear();
+  CHECK(!storm.request(200));
+}
+
 void testNames()
 {
   CHECK(legacyDriverName("Some Driver v2") == "Some Driver v2");
@@ -637,6 +655,7 @@ int main()
   testFormats();
   testBufferSizes();
   testLatencyReadout();
+  testResetStorm();
   testNames();
   testMachines();
   testJson();
