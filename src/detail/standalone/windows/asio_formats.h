@@ -56,7 +56,8 @@ void toFloat(long type, const void *source, float *destination, uint32_t frames)
 void fromFloat(long type, const float *source, void *destination, uint32_t frames);
 
 // the buffer size a driver accepts that comes closest to wanted: the smallest it takes at
-// or above it, else the largest. granularity -1 is powers of two, 0 the preferred size only
+// or above it, else the largest. granularity -1 is powers of two; 0 is the preferred size
+// where minimum and maximum are one, and any size between them otherwise (as RtAudio has it)
 uint32_t chooseBufferSize(long minimum, long maximum, long preferred, long granularity, uint32_t wanted);
 
 // the size to open again at after a reset the driver asked for: its preferred size where that

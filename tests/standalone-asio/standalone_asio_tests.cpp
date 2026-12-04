@@ -164,7 +164,10 @@ void testBufferSizes()
   CHECK(chooseBufferSize(48, 480, 96, 48, 1000) == 480);
   // one size only
   CHECK(chooseBufferSize(256, 256, 256, 0, 64) == 256);
-  CHECK(chooseBufferSize(64, 1024, 512, 0, 64) == 512);
+  // a range with granularity 0: any size in it, as some drivers give it
+  CHECK(chooseBufferSize(64, 1024, 512, 0, 64) == 64);
+  CHECK(chooseBufferSize(45, 1440, 45, 0, 256) == 256);
+  CHECK(chooseBufferSize(256, 4096, 960, 0, 128) == 256);
   // nothing asked: the preferred
   CHECK(chooseBufferSize(32, 2048, 256, -1, 0) == 256);
 

@@ -777,9 +777,8 @@ bool Driver::prepare(const PrepareRequest &request, Prepared &result, std::strin
           },
           status, error))
     return false;
-  const auto frames{bufferSizeAfterReset(sizes->minimum, sizes->maximum, sizes->preferred,
-                                         sizes->granularity, request.bufferFrames,
-                                         request.preferredAtOpen)};
+  auto frames{bufferSizeAfterReset(sizes->minimum, sizes->maximum, sizes->preferred, sizes->granularity,
+                                   request.bufferFrames, request.preferredAtOpen)};
   result.preferredBuffer = sizes->preferred;
   if (frames == 0)
   {
@@ -830,18 +829,31 @@ bool Driver::prepare(const PrepareRequest &request, Prepared &result, std::strin
     (*infos)[i].isInput = input ? ASIOTrue : ASIOFalse;
     (*infos)[i].channelNum = static_cast<long>(input ? inFirst + i : outFirst + i - inCount);
   }
-  const auto size{static_cast<long>(frames)};
-  if (!call(
-          Operation::CreateBuffers, callTimeoutMs,
-          [infos, size, message](IASIO *driver) -> long
-          {
-            const auto result{driver->createBuffers(infos->data(), static_cast<long>(infos->size()),
-                                                    size, &asioCallbacks)};
-            if (result != ASE_OK) *message = errorMessageOf(driver);
-            return result;
-          },
-          status, error))
-    return false;
+  auto createBuffers = [&](uint32_t bufferFrames) -> bool
+  {
+    const auto size{static_cast<long>(bufferFrames)};
+    return call(
+        Operation::CreateBuffers, callTimeoutMs,
+        [infos, size, message](IASIO *driver) -> long
+        {
+          const auto result{driver->createBuffers(infos->data(), static_cast<long>(infos->size()), size,
+                                                  &asioCallbacks)};
+          if (result != ASE_OK) *message = errorMessageOf(driver);
+          return result;
+        },
+        status, error);
+  };
+  if (!createBuffers(frames)) return false;
+  // a range with granularity 0, which the SDK leaves open, is taken for any size in it (as
+  // RtAudio does); a driver that meant its preferred size only gets that instead
+  if (status != ASE_OK && sizes->granularity == 0 && sizes->preferred > 0 &&
+      frames != static_cast<uint32_t>(sizes->preferred))
+  {
+    frames = static_cast<uint32_t>(sizes->preferred);
+    next->frames = frames;
+    message->clear();
+    if (!createBuffers(frames)) return false;
+  }
   if (status != ASE_OK)
   {
     error = driverError("could not prepare its buffers", status, *message) +

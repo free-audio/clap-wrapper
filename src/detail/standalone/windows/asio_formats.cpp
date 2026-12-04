@@ -1,5 +1,6 @@
 #include "asio_formats.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -271,8 +272,11 @@ uint32_t chooseBufferSize(long minimum, long maximum, long preferred, long granu
 {
   if (minimum <= 0 || maximum < minimum)
     return preferred > 0 ? static_cast<uint32_t>(preferred) : wanted;
-  if (wanted == 0 || minimum == maximum || granularity == 0)
+  if (wanted == 0 || minimum == maximum)
     return static_cast<uint32_t>(preferred >= minimum && preferred <= maximum ? preferred : minimum);
+  // a range with granularity 0, which the SDK leaves open: any size in it, as RtAudio takes it
+  if (granularity == 0)
+    return static_cast<uint32_t>(std::clamp<long>(static_cast<long>(wanted), minimum, maximum));
 
   std::vector<uint32_t> sizes;
   if (granularity < 0)
