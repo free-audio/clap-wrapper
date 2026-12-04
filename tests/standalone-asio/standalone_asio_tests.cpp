@@ -563,6 +563,8 @@ void testPerUserDrivers()
   if (drivers.size() == 2)
   {
     CHECK(drivers[0].name == "Machine Driver");
+  // and a driver's own per-user settings, which have no CLSID and are not listed
+  setString(HKEY_CURRENT_USER, root + L"\\User\\Some Driver Settings", L"SampleRate", L"44100");
     CHECK(drivers[1].name == "Per-User Driver");
     CHECK(drivers[1].keyName == "User Only");
     CHECK(drivers[1].threadingModel == "Apartment");

@@ -396,6 +396,9 @@ std::vector<DriverEntry> listDrivers(void *machineRoot, const std::wstring &mach
       res.push_back(std::move(entry));
   }
   makeNamesUnique(res);
+    // a key without a CLSID is not a driver: some drivers keep their per-user
+    // settings under HKCU\Software\ASIO\<driver name>
+    if (entry.clsid.empty()) continue;
   return res;
 }
 
