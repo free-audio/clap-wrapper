@@ -720,7 +720,30 @@ bool Driver::prepare(const PrepareRequest &request, Prepared &result, std::strin
             },
             status, error))
       return false;
-    if (status != ASE_OK) result.rateSettable = false;
+    if (status != ASE_OK)
+    {
+      result.rateSettable = false;
+    }
+    else if (static_cast<uint32_t>(*rate + 0.5) == request.sampleRate)
+    {
+      // some drivers go on giving the old rate's buffer size, and take it in createBuffers,
+      // until they are loaded again: released and loaded once more. some keep the rate then;
+      // others are back on their own, and are set again, without another reload
+      if (!reload(error)) return false;
+      if (!call(
+              Operation::SetSampleRate, callTimeoutMs,
+              [wanted, rate](IASIO *driver) -> long
+              {
+                driver->getSampleRate(rate.get());
+                if (static_cast<uint32_t>(*rate + 0.5) == static_cast<uint32_t>(wanted)) return ASE_OK;
+                const auto res{driver->setSampleRate(wanted)};
+                driver->getSampleRate(rate.get());
+                return res;
+              },
+              status, error))
+        return false;
+      if (status != ASE_OK) result.rateSettable = false;
+    }
   }
   result.sampleRate = static_cast<uint32_t>(*rate + 0.5);
 
@@ -912,6 +935,17 @@ void Driver::stop()
       return;
   }
   guard().end();
+}
+
+bool Driver::reload(std::string &error)
+{
+  release();
+  if (iasio)
+  {
+    error = "The ASIO driver " + id.name + " is no longer used; restart before using ASIO again.";
+    return false;
+  }
+  return load(error);
 }
 
 void Driver::release()

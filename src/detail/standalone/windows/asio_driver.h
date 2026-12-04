@@ -190,6 +190,8 @@ class Driver
                std::string &error);
   std::string driverError(const std::string &what, long result);
   void refreshLatencies();
+  // released and loaded again, as when the stream opens; false where that fails
+  bool reload(std::string &error);
 
   DriverIdentity id;
   std::unique_ptr<DriverThread> thread;
