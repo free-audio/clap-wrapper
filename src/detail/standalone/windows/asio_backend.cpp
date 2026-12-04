@@ -14,8 +14,9 @@
  * isolated after a crash, or by hand, is listed and never loaded until it is allowed again
  * or updated.
  *
- * A running stream is watched: no first callback within a second of start, or none for half
- * a second after that, stops it with a message naming the driver. A reset the driver asks
+ * A running stream is watched: no first callback within a second of start (five after a
+ * change of rate, which a device may take a while to lock to), or none for half a second
+ * after that, stops it with a message naming the driver. A reset the driver asks
  * for (its control panel changed the buffer size or the rate) is passed to the host, which
  * closes and opens the stream again on the main thread (closesStreamOnReset() is false):
  * never from inside the driver's own call. A driver that keeps asking (ResetStorm) has its
@@ -280,6 +281,7 @@ class AsioBackend final : public AudioBackend
     Prepared prepared;
     if (!driver->prepare(prepare, prepared, error)) return false;
     preferredAtOpen = prepared.preferredBuffer;
+    rateChangedAtOpen = prepared.rateChanged;
 
     device->currentSampleRate = prepared.sampleRate;
     if (!prepared.rateSettable) device->sampleRateSettable = false;
@@ -682,9 +684,11 @@ class AsioBackend final : public AudioBackend
     stopWatchdog();
     auto *watched{driver.get()};
     const auto name{watched->identity().name};
+    const auto firstCallbackWithin{rateChangedAtOpen ? std::chrono::seconds(5)
+                                                     : std::chrono::seconds(1)};
     watching = true;
     watchdog = std::thread(
-        [this, watched, name]
+        [this, watched, name, firstCallbackWithin]
         {
           using namespace std::chrono;
           const auto started{steady_clock::now()};
@@ -701,7 +705,7 @@ class AsioBackend final : public AudioBackend
             const auto now{duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count()};
             const auto calls{watched->callbacks()};
             std::string message;
-            if (calls == 0 && steady_clock::now() - started > seconds(1))
+            if (calls == 0 && steady_clock::now() - started > firstCallbackWithin)
               message = "The ASIO driver " + name +
                         " does not deliver audio. Is its device connected, and not in use by another "
                         "application?";
@@ -739,6 +743,7 @@ class AsioBackend final : public AudioBackend
   bool stopAfterPanel{false};
   std::atomic<bool> resetPending{false}, resetSinceOpen{false};
   long preferredAtOpen{0};  // the driver's preferred buffer size when the stream opened
+  bool rateChangedAtOpen{false};
   std::mutex stormLock;
   ResetStorm resetStorm;
   std::atomic<uint32_t> rateFromDriver{0};

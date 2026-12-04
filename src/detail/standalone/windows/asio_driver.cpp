@@ -729,6 +729,7 @@ bool Driver::prepare(const PrepareRequest &request, Prepared &result, std::strin
       // some drivers go on giving the old rate's buffer size, and take it in createBuffers,
       // until they are loaded again: released and loaded once more. some keep the rate then;
       // others are back on their own, and are set again, without another reload
+      result.rateChanged = true;
       if (!reload(error)) return false;
       if (!call(
               Operation::SetSampleRate, callTimeoutMs,

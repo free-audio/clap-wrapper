@@ -81,6 +81,9 @@ struct Prepared
   uint32_t inputLatency{0}, outputLatency{0};  // without the buffer
   bool latenciesKnown{false};                  // getLatencies answered: a 0 above is a known 0
   bool rateSettable{true};
+  // the driver was set to another rate: a device locking its clock to it (an AVB
+  // interface) may take more than a second before its first callback
+  bool rateChanged{false};
   long preferredBuffer{0};  // the driver's, as getBufferSize said it for this stream
 };
 
