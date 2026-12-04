@@ -305,12 +305,18 @@ int mainAsioProbe(const std::vector<std::string> &args)
   std::this_thread::sleep_for(std::chrono::seconds(1));
   report.set("callbacks", callback.calls.load());
 
+  // stop and release report nothing but abandoning the driver
+  auto unresponsive = [&](Operation operation)
+  {
+    return "The ASIO driver " + identity.name + " stopped responding in " + operationName(operation) +
+           ".";
+  };
   step(Operation::Stop);
   driver->stop();
-  if (driver->abandoned()) return failed("stop", *driver);
+  if (driver->abandoned()) return failed(unresponsive(Operation::Stop), *driver);
   step(Operation::Release);
   driver->release();
-  if (driver->abandoned()) return failed("release", *driver);
+  if (driver->abandoned()) return failed(unresponsive(Operation::Release), *driver);
 
   if (callback.calls.load() == 0)
   {

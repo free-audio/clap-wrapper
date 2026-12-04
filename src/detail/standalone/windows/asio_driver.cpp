@@ -431,9 +431,13 @@ std::string Driver::driverError(const std::string &what, long result)
               *message = fromAnsi(buffer);
               return 0;
             },
-            ignored, error) &&
-        !message->empty())
-      text += ": " + *message;
+            ignored, error))
+    {
+      // without its full stop, which the callers add where a sentence ends
+      while (!message->empty() && (message->back() == '.' || message->back() == ' '))
+        message->pop_back();
+      if (!message->empty()) text += ": " + *message;
+    }
   }
   if (result != 0 && result != ASE_OK)
   {
