@@ -411,34 +411,26 @@ bool Driver::abandoned() const
   return thread && thread->isDead();
 }
 
-std::string Driver::driverError(const std::string &what, long result)
+namespace
 {
-  // the driver's own words, where it has them; asked of it on its thread
+// the driver's own words on what failed just now: copied in the call that failed, as what it
+// gives later may be gone (one whose device was unplugged gave freed memory) [driver-thread]
+std::string errorMessageOf(IASIO *driver)
+{
+  char buffer[128]{};
+  driver->getErrorMessage(buffer);
+  buffer[sizeof(buffer) - 1] = '\0';
+  return plausibleMessage(buffer) ? fromAnsi(buffer) : std::string{};
+}
+}  // namespace
+
+std::string Driver::driverError(const std::string &what, long result, const std::string &message)
+{
   std::string text{"The ASIO driver " + id.name + " " + what};
-  if (iasio && !abandoned())
-  {
-    auto message{std::make_shared<std::string>()};
-    auto *driver{iasio};
-    long ignored{0};
-    std::string error;
-    if (call(
-            Operation::None, callTimeoutMs,
-            [driver, message](IASIO *) -> long
-            {
-              char buffer[128]{};
-              driver->getErrorMessage(buffer);
-              buffer[sizeof(buffer) - 1] = '\0';
-              *message = fromAnsi(buffer);
-              return 0;
-            },
-            ignored, error))
-    {
-      // without its full stop, which the callers add where a sentence ends
-      while (!message->empty() && (message->back() == '.' || message->back() == ' '))
-        message->pop_back();
-      if (!message->empty()) text += ": " + *message;
-    }
-  }
+  // without its full stop, which the callers add where a sentence ends
+  auto words{message};
+  while (!words.empty() && (words.back() == '.' || words.back() == ' ')) words.pop_back();
+  if (!words.empty()) text += ": " + words;
   if (result != 0 && result != ASE_OK)
   {
     char code[32];
@@ -560,8 +552,15 @@ bool Driver::load(std::string &error)
   auto *owner{ownerWindow.load()};
   if (!owner) owner = thread->window();
   long ok{0};
+  auto message{std::make_shared<std::string>()};
   if (!call(
-          Operation::Init, loadTimeoutMs, [owner](IASIO *driver) -> long { return driver->init(owner); },
+          Operation::Init, loadTimeoutMs,
+          [owner, message](IASIO *driver) -> long
+          {
+            const auto result{driver->init(owner)};
+            if (result != ASIOTrue) *message = errorMessageOf(driver);
+            return result;
+          },
           ok, error))
     return false;
 
@@ -569,7 +568,7 @@ bool Driver::load(std::string &error)
   {
     // some drivers say why; it may be another application holding it, which the codes
     // the drivers give do not tell apart (unverified)
-    error = driverError("did not start", 0) + ". It may be in use by another application.";
+    error = driverError("did not start", 0, *message) + ". It may be in use by another application.";
     release();
     return false;
   }
@@ -590,6 +589,7 @@ bool Driver::describe(Description &description, std::string &error)
     double rate{0};
     std::vector<uint32_t> rates;
     std::string name;
+    std::string message;  // the driver's words where getChannels failed
     long version{0};
     long result{ASE_OK};
   };
@@ -603,7 +603,11 @@ bool Driver::describe(Description &description, std::string &error)
           {
             auto &f{*found};
             f.result = driver->getChannels(&f.inputs, &f.outputs);
-            if (f.result != ASE_OK) return f.result;
+            if (f.result != ASE_OK)
+            {
+              f.message = errorMessageOf(driver);
+              return f.result;
+            }
             for (int input = 1; input >= 0; --input)
             {
               const auto count{input ? f.inputs : f.outputs};
@@ -643,7 +647,7 @@ bool Driver::describe(Description &description, std::string &error)
 
   if (found->result != ASE_OK)
   {
-    error = driverError("reports no channels", found->result) +
+    error = driverError("reports no channels", found->result, found->message) +
             (found->result == ASE_NotPresent ? ". Is its device connected?" : "");
     return false;
   }
@@ -756,11 +760,14 @@ bool Driver::prepare(const PrepareRequest &request, Prepared &result, std::strin
   auto sizes{std::make_shared<Sizes>()};
   if (!call(
           Operation::CreateBuffers, callTimeoutMs,
-          [sizes](IASIO *driver) -> long
+          [sizes, message](IASIO *driver) -> long
           {
-            return driver->getBufferSize(&sizes->minimum, &sizes->maximum, &sizes->preferred,
-                                         &sizes->granularity);
+            const auto result{driver->getBufferSize(&sizes->minimum, &sizes->maximum, &sizes->preferred,
+                                                    &sizes->granularity)};
+            if (result != ASE_OK) *message = errorMessageOf(driver);
+            return result;
           },
+  auto message{std::make_shared<std::string>()};
           status, error))
     return false;
   const auto frames{bufferSizeAfterReset(sizes->minimum, sizes->maximum, sizes->preferred,
@@ -769,7 +776,7 @@ bool Driver::prepare(const PrepareRequest &request, Prepared &result, std::strin
   result.preferredBuffer = sizes->preferred;
   if (frames == 0)
   {
-    error = driverError("reports no buffer size", status);
+    error = driverError("reports no buffer size", status, *message);
     return false;
   }
 
@@ -819,16 +826,18 @@ bool Driver::prepare(const PrepareRequest &request, Prepared &result, std::strin
   const auto size{static_cast<long>(frames)};
   if (!call(
           Operation::CreateBuffers, callTimeoutMs,
-          [infos, size](IASIO *driver) -> long
+          [infos, size, message](IASIO *driver) -> long
           {
-            return driver->createBuffers(infos->data(), static_cast<long>(infos->size()), size,
-                                         &asioCallbacks);
+            const auto result{driver->createBuffers(infos->data(), static_cast<long>(infos->size()),
+                                                    size, &asioCallbacks)};
+            if (result != ASE_OK) *message = errorMessageOf(driver);
+            return result;
           },
           status, error))
     return false;
   if (status != ASE_OK)
   {
-    error = driverError("could not prepare its buffers", status) +
+    error = driverError("could not prepare its buffers", status, *message) +
             ". It may be in use by another application.";
     return false;
   }
@@ -900,13 +909,20 @@ bool Driver::start(AudioStreamCallback *cb, std::string &error)
 
   long status{0};
   if (!call(
-          Operation::Start, callTimeoutMs, [](IASIO *driver) -> long { return driver->start(); }, status,
-          error))
+          Operation::Start, callTimeoutMs,
+          [message](IASIO *driver) -> long
+          {
+            const auto result{driver->start()};
+            if (result != ASE_OK) *message = errorMessageOf(driver);
+            return result;
+          },
+          status, error))
     return false;
   if (status != ASE_OK)
   {
     callback = nullptr;
-    error = driverError("did not start", status);
+  auto message{std::make_shared<std::string>()};
+    error = driverError("did not start", status, *message);
     return false;
   }
   running = true;

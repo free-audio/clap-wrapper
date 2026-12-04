@@ -303,4 +303,16 @@ uint32_t bufferSizeAfterReset(long minimum, long maximum, long preferred, long g
     return static_cast<uint32_t>(preferred);
   return chooseBufferSize(minimum, maximum, preferred, granularity, wanted);
 }
+
+bool plausibleMessage(const char *text)
+{
+  size_t length{0}, high{0};
+  for (; text[length]; ++length)
+  {
+    const auto c{static_cast<unsigned char>(text[length])};
+    if (c < 0x20 && c != '\t') return false;
+    if (c >= 0x80) ++high;
+  }
+  return length > 0 && length < 124 && high * 4 <= length;
+}
 }  // namespace freeaudio::clap_wrapper::standalone::asio

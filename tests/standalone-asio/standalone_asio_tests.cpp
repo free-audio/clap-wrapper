@@ -178,6 +178,20 @@ void testBufferSizes()
   CHECK(bufferSizeAfterReset(960, 960, 960, 0, 960, 480) == 960);
 }
 
+void testMessages()
+{
+  CHECK(plausibleMessage("Hardware not present"));
+  CHECK(plausibleMessage("Ger\xe4t nicht gefunden"));
+  CHECK(!plausibleMessage(""));
+  // freed memory, as a driver whose device was unplugged gave it: float samples
+  CHECK(!plausibleMessage("\x86 \x9a>\xd9\xces\xbf\xb0\x9c>?\x91s\xbf"));
+  CHECK(!plausibleMessage("ok\x01"));
+  // freed memory that reads as text: it runs past the 124 bytes a message may have
+  const std::string runOn(127, 'x');
+  CHECK(!plausibleMessage(runOn.c_str()));
+  CHECK(plausibleMessage(std::string(123, 'x').c_str()));
+}
+
 void testLatencyReadout()
 {
   AudioStreamInfo stream;
@@ -703,6 +717,7 @@ int main()
 {
   testFormats();
   testBufferSizes();
+  testMessages();
   testLatencyReadout();
   testResetStorm();
   testNames();

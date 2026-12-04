@@ -191,7 +191,8 @@ class Driver
             long &result, std::string &error, bool allMessages = false);
   void abandon(Operation operation, const std::string &kind, uint32_t code, const void *address,
                std::string &error);
-  std::string driverError(const std::string &what, long result);
+  // message: the driver's own words, copied in the call that failed (errorMessageOf)
+  std::string driverError(const std::string &what, long result, const std::string &message);
   void refreshLatencies();
   // released and loaded again, as when the stream opens; false where that fails
   bool reload(std::string &error);

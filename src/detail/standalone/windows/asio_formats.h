@@ -66,4 +66,9 @@ uint32_t chooseBufferSize(long minimum, long maximum, long preferred, long granu
 // keeps the size. preferredAtOpen 0: not after a reset
 uint32_t bufferSizeAfterReset(long minimum, long maximum, long preferred, long granularity,
                               uint32_t wanted, long preferredAtOpen);
+
+// whether what getErrorMessage wrote reads as a message: shorter than the 124 bytes the SDK
+// allows, no control characters, and mostly ASCII. a driver whose device is gone
+// (unplugged) may copy freed memory instead, which runs on
+bool plausibleMessage(const char *text);
 }  // namespace freeaudio::clap_wrapper::standalone::asio
