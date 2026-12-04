@@ -21,8 +21,8 @@
  *    12  never calls back at all
  *   AfterCallbacks (DWORD): for modes 5, 7 and 11; 100 if not set
  *
- * For a test machine only. Built against the ASIO SDK's driver base (combase, dllentry,
- * register), which stays in the SDK.
+ * For a test machine only. Built against the ASIO SDK's driver base (combase, dllentry),
+ * which stays in the SDK; it registers itself for the current user (see DllRegisterServer).
  */
 
 #include <windows.h>
@@ -31,6 +31,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <thread>
 
 #include "asiosys.h"
@@ -338,18 +339,55 @@ CFactoryTemplate g_Templates[1]{
     {L"ClapWrapperAsioCrashDriver", &crashDriverClsid, CrashDriver::CreateInstance}};
 int g_cTemplates{1};
 
-extern LONG RegisterAsioDriver(CLSID, char *, char *, char *, char *);
-extern LONG UnregisterAsioDriver(CLSID, char *, char *);
+// registered for the current user only, so that regsvr32 needs no administrator rights: the
+// class under HKCU\Software\Classes, which HKCR merges in, and the driver under
+// HKCU\Software\ASIO, where the standalone lists per-user drivers
+namespace
+{
+const wchar_t *const driverName{L"Clap Wrapper Crash Test"};
+
+std::wstring clsidString()
+{
+  wchar_t text[64]{};
+  ::StringFromGUID2(crashDriverClsid, text, 64);
+  return text;
+}
+
+bool setString(const std::wstring &path, const wchar_t *name, const std::wstring &value)
+{
+  HKEY key{nullptr};
+  if (::RegCreateKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
+                        nullptr) != ERROR_SUCCESS)
+    return false;
+  const auto status{::RegSetValueExW(key, name, 0, REG_SZ, reinterpret_cast<const BYTE *>(value.c_str()),
+                                     static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)))};
+  ::RegCloseKey(key);
+  return status == ERROR_SUCCESS;
+}
+}  // namespace
 
 HRESULT __stdcall DllRegisterServer()
 {
-  char dll[]{"ClapWrapperAsioCrashDriver.dll"}, key[]{"Clap Wrapper Crash Test"},
-      description[]{"Clap Wrapper Crash Test"}, threading[]{"Apartment"};
-  return RegisterAsioDriver(crashDriverClsid, dll, key, description, threading) ? E_FAIL : S_OK;
+  HMODULE self{nullptr};
+  wchar_t dll[MAX_PATH]{};
+  if (!::GetModuleHandleExW(
+          GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+          reinterpret_cast<LPCWSTR>(&DllRegisterServer), &self) ||
+      !::GetModuleFileNameW(self, dll, MAX_PATH))
+    return E_FAIL;
+
+  const auto clsid{clsidString()};
+  const std::wstring server{L"Software\\Classes\\CLSID\\" + clsid + L"\\InprocServer32"};
+  const std::wstring asio{std::wstring{L"Software\\ASIO\\"} + driverName};
+  const bool ok{setString(L"Software\\Classes\\CLSID\\" + clsid, nullptr, driverName) &&
+                setString(server, nullptr, dll) && setString(server, L"ThreadingModel", L"Apartment") &&
+                setString(asio, L"CLSID", clsid) && setString(asio, L"description", driverName)};
+  return ok ? S_OK : E_FAIL;
 }
 
 HRESULT __stdcall DllUnregisterServer()
 {
-  char dll[]{"ClapWrapperAsioCrashDriver.dll"}, key[]{"Clap Wrapper Crash Test"};
-  return UnregisterAsioDriver(crashDriverClsid, dll, key) ? E_FAIL : S_OK;
+  ::RegDeleteTreeW(HKEY_CURRENT_USER, (L"Software\\Classes\\CLSID\\" + clsidString()).c_str());
+  ::RegDeleteTreeW(HKEY_CURRENT_USER, (std::wstring{L"Software\\ASIO\\"} + driverName).c_str());
+  return S_OK;
 }

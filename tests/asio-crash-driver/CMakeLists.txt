@@ -5,15 +5,19 @@
 #
 #   cmake -S tests/asio-crash-driver -B build-crash -A x64 -DASIO_SDK_ROOT=<the ASIO SDK>
 #   cmake --build build-crash --config Release
-#   regsvr32 build-crash\Release\ClapWrapperAsioCrashDriver.dll        (as administrator)
+#   regsvr32 build-crash\Release\ClapWrapperAsioCrashDriver.dll
+#   regsvr32 /u build-crash\Release\ClapWrapperAsioCrashDriver.dll     (to remove it again)
 #
-# and choose what it does, per user, without administrator rights:
+# It registers itself for the current user only, without administrator rights: its class
+# under HKCU\Software\Classes\CLSID and the driver under HKCU\Software\ASIO, which the
+# standalone lists next to HKLM\SOFTWARE\ASIO. Choose what it does, per user too:
 #
 #   reg add HKCU\Software\clap-wrapper\AsioCrashDriver /v FailMode /t REG_DWORD /d <mode>
 #   reg add HKCU\Software\clap-wrapper\AsioCrashDriver /v AfterCallbacks /t REG_DWORD /d 100
 #
 # The modes are listed at the top of crash_driver.cpp. It needs the SDK's driver base
-# (common/combase.cpp, dllentry.cpp, register.cpp), which stays in the SDK.
+# (common/combase.cpp, dllentry.cpp), which stays in the SDK; not the SDK's register.cpp,
+# which writes to HKLM.
 cmake_minimum_required(VERSION 3.21)
 project(clap-wrapper-asio-crash-driver LANGUAGES CXX)
 
@@ -29,8 +33,7 @@ add_library(ClapWrapperAsioCrashDriver SHARED
         crash_driver.cpp
         crash_driver.def
         ${ASIO_SDK_ROOT}/common/combase.cpp
-        ${ASIO_SDK_ROOT}/common/dllentry.cpp
-        ${ASIO_SDK_ROOT}/common/register.cpp)
+        ${ASIO_SDK_ROOT}/common/dllentry.cpp)
 target_include_directories(ClapWrapperAsioCrashDriver PRIVATE ${ASIO_SDK_ROOT}/common)
 target_compile_definitions(ClapWrapperAsioCrashDriver PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(ClapWrapperAsioCrashDriver PRIVATE ole32 advapi32 winmm)
