@@ -415,6 +415,22 @@ std::vector<DriverEntry> listDrivers()
                      HKEY_CLASSES_ROOT, L"CLSID");
 }
 
+namespace
+{
+// a hidden top-level window gets DBT_DEVNODES_CHANGED, which the system sends to every one,
+// without registering for anything
+LRESULT CALLBACK watchWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+{
+  constexpr WPARAM devNodesChanged{0x0007};  // DBT_DEVNODES_CHANGED, dbt.h
+  if (message == WM_DEVICECHANGE && wParam == devNodesChanged)
+  {
+    ::SetEvent(reinterpret_cast<HANDLE>(::GetWindowLongPtrW(window, GWLP_USERDATA)));
+    return TRUE;
+  }
+  return ::DefWindowProcW(window, message, wParam, lParam);
+}
+}  // namespace
+
 struct RegistryWatch::State
 {
   HANDLE stopEvent{nullptr};
@@ -446,6 +462,21 @@ void RegistryWatch::start(std::function<void()> changed)
         const Watched watched[2]{{HKEY_LOCAL_MACHINE, L"SOFTWARE\\ASIO", L"SOFTWARE"},
                                  {HKEY_CURRENT_USER, L"Software\\ASIO", L"Software"}};
         HANDLE changeEvent{::CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+
+        WNDCLASSW windowClass{};
+        windowClass.lpfnWndProc = watchWindowProc;
+        windowClass.hInstance = ::GetModuleHandleW(nullptr);
+        windowClass.lpszClassName = L"ClapWrapperAsioDeviceWatch";
+        ::RegisterClassW(&windowClass);  // fails harmlessly where a second watch registered it
+        HWND window{::CreateWindowExW(0, windowClass.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0, nullptr,
+                                      nullptr, windowClass.hInstance, nullptr)};
+        if (window) ::SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(changeEvent));
+        auto pump = []
+        {
+          MSG message;
+          while (::PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) ::DispatchMessageW(&message);
+        };
+
         bool pending{false};
         while (true)
         {
@@ -477,25 +508,42 @@ void RegistryWatch::start(std::function<void()> changed)
           if (pending && changed) changed();
           pending = false;
 
-          bool stop{!any};
-          if (!stop)
+          bool stop{!any && !window};
+          while (!stop)
           {
             HANDLE events[2]{stopEvent, changeEvent};
-            stop = ::WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1;
+            const auto woken{::MsgWaitForMultipleObjects(2, events, FALSE, INFINITE, QS_ALLINPUT)};
+            if (woken == WAIT_OBJECT_0 + 1) break;
+            if (woken == WAIT_OBJECT_0 + 2)
+              pump();
+            else
+              stop = true;
           }
           if (!stop)
           {
-            // an installer writes several values one after the other: once it is quiet
-            while (::WaitForSingleObject(changeEvent, 0) == WAIT_OBJECT_0)
+            // an installer writes several values one after the other, and a device comes
+            // with several nodes: once it is quiet
+            const auto quietUntil{::GetTickCount64() + 300};
+            while (!stop)
             {
+              const auto now{::GetTickCount64()};
+              if (now >= quietUntil) break;
+              HANDLE events[1]{stopEvent};
+              const auto woken{::MsgWaitForMultipleObjects(
+                  1, events, FALSE, static_cast<DWORD>(quietUntil - now), QS_ALLINPUT)};
+              if (woken == WAIT_OBJECT_0)
+                stop = true;
+              else if (woken == WAIT_OBJECT_0 + 1)
+                pump();
             }
-            stop = ::WaitForSingleObject(stopEvent, 300) == WAIT_OBJECT_0;
+            ::ResetEvent(changeEvent);
           }
           for (auto key : keys)
             if (key) ::RegCloseKey(key);
           if (stop) break;
           pending = true;
         }
+        if (window) ::DestroyWindow(window);
         ::CloseHandle(changeEvent);
       });
 }

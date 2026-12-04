@@ -115,6 +115,9 @@ class AsioBackend final : public AudioBackend
   {
     listValid = false;
     describeFailures.clear();
+    // what a driver without a stream said of itself may be about a device since unplugged
+    // or plugged in: asked again
+    if (!streamOpen) forgetDescription();
   }
 
   // ASIO has no system default: the driver in use, else the first that can be used
@@ -263,7 +266,15 @@ class AsioBackend final : public AudioBackend
     if (!describeDevice(id, error)) return false;
     const auto *entry{entryNamed(id)};
     auto *device{deviceNamed(id)};
-    if (!entry || !device || !loadDriver(*entry, error)) return false;
+    if (!entry || !device) return false;
+
+    // after a reset the driver asked for, it is unloaded and loaded again, as the ASIO SDK
+    // has hosts do: some drivers give the buffer size chosen in their panel only
+    // then, and deliver nothing at the old one. what it says of itself then is the device's
+    const bool reload{resetSinceOpen && driver && driver->identity().name == id};
+    if (reload) Driver::discard(std::move(driver));
+    if (!loadDriver(*entry, error)) return false;
+    if (reload && openDescription.described) takeDescription(*device, openDescription);
 
     PrepareRequest prepare;
     prepare.inputFirst = useInput ? request.inputFirstChannel : 0;
@@ -274,14 +285,19 @@ class AsioBackend final : public AudioBackend
     prepare.bufferFrames = request.bufferFrames;
     // after a reset the driver asked for: the size the user chose in its panel, if the
     // driver's preferred size changed, else the one it ran at
-    prepare.preferredAtOpen = resetSinceOpen ? preferredAtOpen : 0;
+    prepare.preferredAtOpen = reload ? preferredAtOpen : 0;
+    prepare.keepDriverRate = reload;
     resetSinceOpen = false;
     resetPending = false;
 
     Prepared prepared;
-    if (!driver->prepare(prepare, prepared, error)) return false;
+    if (!driver->prepare(prepare, prepared, error))
+    {
+      unloadFailed();
+      return false;
+    }
     preferredAtOpen = prepared.preferredBuffer;
-    rateChangedAtOpen = prepared.rateChanged;
+    slowStartAtOpen = prepared.rateChanged || reload;
 
     device->currentSampleRate = prepared.sampleRate;
     if (!prepared.rateSettable) device->sampleRateSettable = false;
@@ -311,6 +327,7 @@ class AsioBackend final : public AudioBackend
     if (!driver->start(&callback, error))
     {
       stop();
+      unloadFailed();
       return false;
     }
     startWatchdog();
@@ -589,6 +606,15 @@ class AsioBackend final : public AudioBackend
     device.described = true;
   }
 
+  // a driver that loaded but did not open is loaded afresh the next time: one whose device
+  // was plugged back in may deliver only then
+  void unloadFailed()
+  {
+    if (!driver || driver->inControlPanel()) return;
+    Driver::discard(std::move(driver));
+    forgetDescription();
+  }
+
   bool failDescribe(const std::string &id, const std::string &error)
   {
     // asked again only after the list is made again: a driver that is unplugged or in use
@@ -608,7 +634,7 @@ class AsioBackend final : public AudioBackend
       stop();
       Driver::discard(std::move(driver));
     }
-    openDescription = {};
+    forgetDescription();
 
     driver = std::make_unique<Driver>(identityOf(entry));
     driver->onEvent = [this, identity = identityOf(entry)](DriverEvent event, uint32_t value)
@@ -684,8 +710,7 @@ class AsioBackend final : public AudioBackend
     stopWatchdog();
     auto *watched{driver.get()};
     const auto name{watched->identity().name};
-    const auto firstCallbackWithin{rateChangedAtOpen ? std::chrono::seconds(5)
-                                                     : std::chrono::seconds(1)};
+    const auto firstCallbackWithin{slowStartAtOpen ? std::chrono::seconds(5) : std::chrono::seconds(1)};
     watching = true;
     watchdog = std::thread(
         [this, watched, name, firstCallbackWithin]
@@ -710,7 +735,13 @@ class AsioBackend final : public AudioBackend
                         " does not deliver audio. Is its device connected, and not in use by another "
                         "application?";
             else if (calls > 0 && now - watched->lastCallbackAt() > 500)
-              message = "The ASIO driver " + name + " stopped delivering audio";
+            {
+              // a device reconfigured from its own panel (on a rate change, for one) may stop
+              // without a word: opened again as if it had asked, the reset storm limiting
+              // how often. one that is gone or stays quiet then fails that open
+              driverEvent(watched->identity(), DriverEvent::ResetRequested, 0);
+              continue;
+            }
             if (message.empty()) continue;
 
             LOGINFO("[ERROR] {}", message);
@@ -738,12 +769,26 @@ class AsioBackend final : public AudioBackend
   std::map<std::string, std::string> describeFailures;
 
   std::unique_ptr<Driver> driver;
-  AudioDevice openDescription;  // what the loaded driver said of itself
+  // what the loaded driver said of itself; not described while it said nothing (an
+  // AudioDevice is described by default, which would be one without channels)
+  AudioDevice openDescription{undescribed()};
+  static AudioDevice undescribed()
+  {
+    AudioDevice device;
+    device.described = false;
+    return device;
+  }
+  void forgetDescription()
+  {
+    openDescription = undescribed();
+  }
   bool streamOpen{false};
   bool stopAfterPanel{false};
   std::atomic<bool> resetPending{false}, resetSinceOpen{false};
   long preferredAtOpen{0};  // the driver's preferred buffer size when the stream opened
-  bool rateChangedAtOpen{false};
+  // the driver's rate was changed, or it was loaded again after a reset: its device may
+  // take seconds to deliver
+  bool slowStartAtOpen{false};
   std::mutex stormLock;
   ResetStorm resetStorm;
   std::atomic<uint32_t> rateFromDriver{0};

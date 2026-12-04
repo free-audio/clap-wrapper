@@ -651,6 +651,12 @@ bool Driver::describe(Description &description, std::string &error)
             (found->result == ASE_NotPresent ? ". Is its device connected?" : "");
     return false;
   }
+  if (found->inputs <= 0 && found->outputs <= 0)
+  {
+    // a driver loaded while its device is unplugged may report none
+    error = "The ASIO driver " + id.name + " reports no channels. Is its device connected?";
+    return false;
+  }
 
   auto &device{description.device};
   device.inputChannels = static_cast<uint32_t>(std::max<long>(found->inputs, 0));
@@ -708,7 +714,8 @@ bool Driver::prepare(const PrepareRequest &request, Prepared &result, std::strin
           [rate](IASIO *driver) -> long { return driver->getSampleRate(rate.get()); }, status, error))
     return false;
   result.rateSettable = true;
-  if (request.sampleRate > 0 && static_cast<uint32_t>(*rate + 0.5) != request.sampleRate)
+  if (request.sampleRate > 0 && !request.keepDriverRate &&
+      static_cast<uint32_t>(*rate + 0.5) != request.sampleRate)
   {
     const auto wanted{static_cast<ASIOSampleRate>(request.sampleRate)};
     // a driver clocked from elsewhere refuses the rate, and the stream runs at the one it
@@ -758,6 +765,7 @@ bool Driver::prepare(const PrepareRequest &request, Prepared &result, std::strin
     long minimum{0}, maximum{0}, preferred{0}, granularity{0};
   };
   auto sizes{std::make_shared<Sizes>()};
+  auto message{std::make_shared<std::string>()};
   if (!call(
           Operation::CreateBuffers, callTimeoutMs,
           [sizes, message](IASIO *driver) -> long
@@ -767,7 +775,6 @@ bool Driver::prepare(const PrepareRequest &request, Prepared &result, std::strin
             if (result != ASE_OK) *message = errorMessageOf(driver);
             return result;
           },
-  auto message{std::make_shared<std::string>()};
           status, error))
     return false;
   const auto frames{bufferSizeAfterReset(sizes->minimum, sizes->maximum, sizes->preferred,
@@ -908,6 +915,7 @@ bool Driver::start(AudioStreamCallback *cb, std::string &error)
   lastCallback = nowMs();
 
   long status{0};
+  auto message{std::make_shared<std::string>()};
   if (!call(
           Operation::Start, callTimeoutMs,
           [message](IASIO *driver) -> long
@@ -921,7 +929,6 @@ bool Driver::start(AudioStreamCallback *cb, std::string &error)
   if (status != ASE_OK)
   {
     callback = nullptr;
-  auto message{std::make_shared<std::string>()};
     error = driverError("did not start", status, *message);
     return false;
   }

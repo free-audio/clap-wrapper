@@ -72,6 +72,9 @@ struct PrepareRequest
   // after a reset: the driver's preferred size when the stream opened, 0 otherwise. a
   // preferred size that differs now wins over bufferFrames (bufferSizeAfterReset)
   long preferredAtOpen{0};
+  // after a reset: the rate the driver has now wins over sampleRate, as its panel may
+  // have changed it
+  bool keepDriverRate{false};
 };
 
 struct Prepared

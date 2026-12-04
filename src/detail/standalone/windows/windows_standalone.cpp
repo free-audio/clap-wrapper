@@ -1876,8 +1876,14 @@ Plugin::Plugin(int nCmdShow) : showCommand{nCmdShow == SW_HIDE ? SW_SHOWNORMAL :
                  if (!settings.inDriverPanel && sah->takeDriverReset())
                  {
                    startAudio();
+                   if (!sah->isAudioRunning()) sah->reopenLater();
                    if (settings.isVisible())
                    {
+                     // the sizes the driver takes now, which its panel may have changed
+                     sah->refreshDeviceList();
+                     refreshDevices(sah->audioOutputDevice, sah->audioInputDevice, sah->audioInputUsed);
+                     refreshChannelChoices(sah->deviceOutputFirstChannel, sah->deviceInputFirstChannel);
+                     refreshSampleRates(sah->currentSampleRate);
                      refreshBufferSizes(sah->currentBufferSize);
                      layoutSettings();
                    }

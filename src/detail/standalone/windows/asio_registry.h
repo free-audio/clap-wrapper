@@ -121,8 +121,9 @@ uint16_t imageMachine(const std::wstring &path);
 Fingerprint fingerprintOf(const std::wstring &path);
 
 // calls changed, from a thread of its own, when anything under HKLM\SOFTWARE\ASIO or
-// HKCU\Software\ASIO changes: a driver installed or removed while the standalone runs.
-// several changes in a row are one call
+// HKCU\Software\ASIO changes: a driver installed or removed while the standalone runs; and
+// when a device is plugged in or out, which a driver's own list does not show (its device
+// back, a driver that failed is asked again). several changes in a row are one call
 class RegistryWatch
 {
  public:
