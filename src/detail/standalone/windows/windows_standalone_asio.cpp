@@ -228,6 +228,10 @@ DriversPage &makePage(DriversDialog &dialog)
   config.hwndParent = dialog.owner;
   config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
   config.dwCommonButtons = TDCBF_CLOSE_BUTTON;
+  // one width for every page and every driver's details: left to the dialog, it is worked
+  // out from each page's text, so the window changed size with each action, and a longer
+  // text set on a radio button's click ran past its right border
+  config.cxWidth = 320;  // dialog units
   config.pszWindowTitle = page->title.c_str();
   config.pszMainInstruction = page->instruction.c_str();
   config.pszContent = page->content.c_str();
