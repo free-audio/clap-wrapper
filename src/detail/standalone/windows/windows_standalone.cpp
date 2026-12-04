@@ -2274,6 +2274,10 @@ void Plugin::attach(std::shared_ptr<Clap::Plugin> clapPlugin)
                  lastShownError = text;
                }
 
+               // an asio driver that crashed or hung in a call has a dialog of its own,
+               // which says the same and offers what to do: not a second box
+               if (showingAsioNotice || asioFailurePending()) return 0;
+
                if (!text.empty())
                {
                  showingAudioError = true;
