@@ -58,4 +58,12 @@ void fromFloat(long type, const float *source, void *destination, uint32_t frame
 // the buffer size a driver accepts that comes closest to wanted: the smallest it takes at
 // or above it, else the largest. granularity -1 is powers of two, 0 the preferred size only
 uint32_t chooseBufferSize(long minimum, long maximum, long preferred, long granularity, uint32_t wanted);
+
+// the size to open again at after a reset the driver asked for: its preferred size where that
+// changed since the stream opened (preferredAtOpen), which is the user choosing a size in its
+// control panel; otherwise the size asked for, as chooseBufferSize finds it. a panel opened
+// and closed again without a change, which some drivers answer with a reset all the same,
+// keeps the size. preferredAtOpen 0: not after a reset
+uint32_t bufferSizeAfterReset(long minimum, long maximum, long preferred, long granularity,
+                              uint32_t wanted, long preferredAtOpen);
 }  // namespace freeaudio::clap_wrapper::standalone::asio

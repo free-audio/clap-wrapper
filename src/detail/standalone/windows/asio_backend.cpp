@@ -262,13 +262,15 @@ class AsioBackend final : public AudioBackend
     prepare.outputCount = useOutput ? request.outputChannels : 0;
     prepare.sampleRate = request.sampleRate;
     prepare.bufferFrames = request.bufferFrames;
-    // after a reset the driver's panel asked for, its own size is the one the user chose
-    prepare.preferDriverSize = resetSinceOpen;
+    // after a reset the driver asked for: the size the user chose in its panel, if the
+    // driver's preferred size changed, else the one it ran at
+    prepare.preferredAtOpen = resetSinceOpen ? preferredAtOpen : 0;
     resetSinceOpen = false;
     resetPending = false;
 
     Prepared prepared;
     if (!driver->prepare(prepare, prepared, error)) return false;
+    preferredAtOpen = prepared.preferredBuffer;
 
     device->currentSampleRate = prepared.sampleRate;
     if (!prepared.rateSettable) device->sampleRateSettable = false;
@@ -707,6 +709,7 @@ class AsioBackend final : public AudioBackend
   bool streamOpen{false};
   bool stopAfterPanel{false};
   std::atomic<bool> resetPending{false}, resetSinceOpen{false};
+  long preferredAtOpen{0};  // the driver's preferred buffer size when the stream opened
   std::atomic<uint32_t> rateFromDriver{0};
 
   std::thread watchdog;

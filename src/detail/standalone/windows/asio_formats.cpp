@@ -295,4 +295,12 @@ uint32_t chooseBufferSize(long minimum, long maximum, long preferred, long granu
   }
   return sizes.back();
 }
+
+uint32_t bufferSizeAfterReset(long minimum, long maximum, long preferred, long granularity,
+                              uint32_t wanted, long preferredAtOpen)
+{
+  if (preferredAtOpen > 0 && preferred > 0 && preferred != preferredAtOpen)
+    return static_cast<uint32_t>(preferred);
+  return chooseBufferSize(minimum, maximum, preferred, granularity, wanted);
+}
 }  // namespace freeaudio::clap_wrapper::standalone::asio

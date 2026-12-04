@@ -69,9 +69,9 @@ struct PrepareRequest
   uint32_t outputFirst{0}, outputCount{0};
   uint32_t sampleRate{0};    // 0 keeps the driver's
   uint32_t bufferFrames{0};  // 0 takes the driver's preferred size
-  // the driver's preferred size wins over bufferFrames: after a reset its own control
-  // panel asked for, where the user chose the size there
-  bool preferDriverSize{false};
+  // after a reset: the driver's preferred size when the stream opened, 0 otherwise. a
+  // preferred size that differs now wins over bufferFrames (bufferSizeAfterReset)
+  long preferredAtOpen{0};
 };
 
 struct Prepared
@@ -81,7 +81,7 @@ struct Prepared
   uint32_t inputLatency{0}, outputLatency{0};  // without the buffer
   bool latenciesKnown{false};                  // getLatencies answered: a 0 above is a known 0
   bool rateSettable{true};
-  long preferredBuffer{0};
+  long preferredBuffer{0};  // the driver's, as getBufferSize said it for this stream
 };
 
 // what the driver tells, from its own threads

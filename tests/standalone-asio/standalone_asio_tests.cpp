@@ -167,6 +167,15 @@ void testBufferSizes()
   CHECK(chooseBufferSize(64, 1024, 512, 0, 64) == 512);
   // nothing asked: the preferred
   CHECK(chooseBufferSize(32, 2048, 256, -1, 0) == 256);
+
+  // after a reset: the preferred size unchanged keeps the size that ran (a panel opened and
+  // closed), a changed one is the user's choice in the panel
+  CHECK(bufferSizeAfterReset(64, 2048, 512, 8, 128, 512) == 128);
+  CHECK(bufferSizeAfterReset(64, 2048, 256, 8, 128, 512) == 256);
+  // not after a reset
+  CHECK(bufferSizeAfterReset(64, 2048, 256, 8, 128, 0) == 128);
+  // a driver of one size, which changed it in its panel
+  CHECK(bufferSizeAfterReset(960, 960, 960, 0, 960, 480) == 960);
 }
 
 void testLatencyReadout()

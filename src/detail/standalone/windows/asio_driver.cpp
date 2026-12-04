@@ -739,10 +739,9 @@ bool Driver::prepare(const PrepareRequest &request, Prepared &result, std::strin
           },
           status, error))
     return false;
-  const auto frames{request.preferDriverSize && sizes->preferred > 0
-                        ? static_cast<uint32_t>(sizes->preferred)
-                        : chooseBufferSize(sizes->minimum, sizes->maximum, sizes->preferred,
-                                           sizes->granularity, request.bufferFrames)};
+  const auto frames{bufferSizeAfterReset(sizes->minimum, sizes->maximum, sizes->preferred,
+                                         sizes->granularity, request.bufferFrames,
+                                         request.preferredAtOpen)};
   result.preferredBuffer = sizes->preferred;
   if (frames == 0)
   {
