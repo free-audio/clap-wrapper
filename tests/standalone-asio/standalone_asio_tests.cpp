@@ -367,6 +367,13 @@ void testDriverList()
 
   reread.trust(identity("B"));
   CHECK(reread.standing("B", identity("B").fingerprint) == DriverList::Standing::Trusted);
+
+  // a real FILETIME, which a double cannot hold exactly, survives the file
+  Fingerprint written;
+  written.size = 29184;
+  written.writeTime = 134408432512044233ull;
+  const auto back{Fingerprint::fromJson(Json::parse(written.toJson().dump()))};
+  CHECK(back == written);
 }
 
 std::string temporaryFolder()
@@ -556,6 +563,8 @@ void testPerUserDrivers()
   setString(HKEY_CURRENT_USER, root + L"\\User\\shared", L"description", L"User Copy");
   setString(HKEY_CURRENT_USER, root + L"\\User\\User Only", L"CLSID", clsid);
   setString(HKEY_CURRENT_USER, root + L"\\User\\User Only", L"description", L"Per-User Driver");
+  // and a driver's own per-user settings, which have no CLSID and are not listed
+  setString(HKEY_CURRENT_USER, root + L"\\User\\Some Driver Settings", L"SampleRate", L"44100");
 
   const auto drivers{listDrivers(HKEY_CURRENT_USER, root + L"\\Machine", HKEY_CURRENT_USER,
                                  root + L"\\User", HKEY_CLASSES_ROOT, L"CLSID")};
@@ -563,8 +572,6 @@ void testPerUserDrivers()
   if (drivers.size() == 2)
   {
     CHECK(drivers[0].name == "Machine Driver");
-  // and a driver's own per-user settings, which have no CLSID and are not listed
-  setString(HKEY_CURRENT_USER, root + L"\\User\\Some Driver Settings", L"SampleRate", L"44100");
     CHECK(drivers[1].name == "Per-User Driver");
     CHECK(drivers[1].keyName == "User Only");
     CHECK(drivers[1].threadingModel == "Apartment");

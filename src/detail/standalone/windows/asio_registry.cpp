@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 
@@ -21,7 +22,9 @@ Json Fingerprint::toJson() const
   res.set("company", company);
   res.set("product", product);
   res.set("size", size);
-  res.set("writeTime", writeTime);
+  // a FILETIME needs more than a double's 53 bits: as a number it comes back changed, and
+  // the driver would count as updated on every launch
+  res.set("writeTime", std::to_string(writeTime));
   return res;
 }
 
@@ -32,7 +35,10 @@ Fingerprint Fingerprint::fromJson(const Json &json)
   res.company = json["company"].asString();
   res.product = json["product"].asString();
   res.size = static_cast<uint64_t>(json["size"].asNumber());
-  res.writeTime = static_cast<uint64_t>(json["writeTime"].asNumber());
+  const auto &writeTime{json["writeTime"]};
+  res.writeTime = writeTime.asString().empty()
+                      ? static_cast<uint64_t>(writeTime.asNumber())
+                      : std::strtoull(writeTime.asString().c_str(), nullptr, 10);
   return res;
 }
 
@@ -390,15 +396,15 @@ std::vector<DriverEntry> listDrivers(void *machineRoot, const std::wstring &mach
   const auto machineCount{res.size()};
   for (auto &entry : readDrivers(userRoot, userPath, clsidRoot, clsidPath))
   {
+    // a key without a CLSID is not a driver: some drivers keep their per-user
+    // settings under HKCU\Software\ASIO\<driver name>
+    if (entry.clsid.empty()) continue;
     const auto machineEnd{res.begin() + static_cast<std::ptrdiff_t>(machineCount)};
     if (std::none_of(res.begin(), machineEnd,
                      [&](const DriverEntry &m) { return sameKeyName(m.keyName, entry.keyName); }))
       res.push_back(std::move(entry));
   }
   makeNamesUnique(res);
-    // a key without a CLSID is not a driver: some drivers keep their per-user
-    // settings under HKCU\Software\ASIO\<driver name>
-    if (entry.clsid.empty()) continue;
   return res;
 }
 
