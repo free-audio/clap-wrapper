@@ -25,6 +25,10 @@ const std::vector<NativeApi> &nativeApis()
       {{"wasapi", "WASAPI"}, &createWasapiBackend, nullptr},
       {{"wasapi-exclusive", "WASAPI (Exclusive)"}, &createWasapiExclusiveBackend, nullptr},
 #endif
+#if CLAP_WRAPPER_STANDALONE_ASIO_NATIVE
+      // listed from the registry, without loading a driver: always there
+      {{"asio", "ASIO"}, &createAsioBackend, nullptr},
+#endif
 #if CLAP_WRAPPER_STANDALONE_PIPEWIRE
       {{"pipewire", "PipeWire"}, &createPipeWireBackend, &pipeWireUsable},
 #endif
@@ -57,7 +61,7 @@ std::vector<AudioApi> audioApis()
   std::vector<AudioApi> res, unanswered;
   for (const auto &native : nativeApis()) (usable(native) ? res : unanswered).push_back(native.api);
   res.insert(res.end(), unanswered.begin(), unanswered.end());
-#if CLAP_WRAPPER_STANDALONE_RTAUDIO || CLAP_WRAPPER_STANDALONE_ASIO
+#if CLAP_WRAPPER_STANDALONE_RTAUDIO || CLAP_WRAPPER_STANDALONE_ASIO_RTAUDIO
   for (const auto &api : rtAudioApis()) res.push_back(api);
 #endif
   return res;
@@ -92,7 +96,7 @@ std::unique_ptr<AudioBackend> createAudioBackend(const std::string &apiId)
     }
   }
   if (native) return native->create();
-#if CLAP_WRAPPER_STANDALONE_RTAUDIO || CLAP_WRAPPER_STANDALONE_ASIO
+#if CLAP_WRAPPER_STANDALONE_RTAUDIO || CLAP_WRAPPER_STANDALONE_ASIO_RTAUDIO
   return createRtAudioBackend(known->id);
 #else
   return nullptr;

@@ -202,6 +202,11 @@ struct StandaloneHost : Clap::IHost, AudioStreamCallback
   }
   std::string deviceName(const std::string &id);
 
+  // a device the backend listed without describing it (AudioDevice::described), described
+  // now: an ASIO driver, which this may load. true for one that is described already; false,
+  // with error set, for one that cannot be, or is not in the list
+  bool describeAudioDevice(const std::string &id, std::string &error);
+
  public:
   uint32_t numAudioInputs{0}, numAudioOutputs{0};
   std::vector<uint32_t> inputChannelByBus;
@@ -486,10 +491,14 @@ struct StandaloneHost : Clap::IHost, AudioStreamCallback
   bool showDriverControlPanel();
 
   // an asio driver asks for a reset when its own panel changed the buffer size or the
-  // rate, and the backend closes the stream for it, from a thread of its own. true, once,
-  // when that stream is closed: the frontend then opens it again, on the main thread
+  // rate. RtAudio's backend closes the stream for it, from a thread of its own; the native
+  // one leaves that to this. true, once, when that stream is closed: the frontend then
+  // opens it again, on the main thread
   bool takeDriverReset();
   std::atomic<bool> driverResetRequested{false};
+  // the stream did not open again after that: tried again like one that stopped on its
+  // own, when devices change (one plugged back in) and after a while
+  void reopenLater();
 
   // [main-thread] what the backends reported from their threads since the last call: a
   // stream that stopped on its own is reported, and opened again once its devices are
@@ -499,7 +508,7 @@ struct StandaloneHost : Clap::IHost, AudioStreamCallback
   // [main-thread] set by a frontend whose settings screen lists devices or ports
   std::function<void()> onAudioDevicesChanged{nullptr};
   std::atomic<bool> devicesChangedPending{false};
-  std::atomic<bool> streamStoppedPending{false}, rateChangedPending{false};
+  std::atomic<bool> streamStoppedPending{false}, rateChangedPending{false}, streamGivenUpPending{false};
   std::mutex streamStoppedLock;
   std::string streamStoppedMessage;
   // opens the stream as it was, quietly, if its devices are there; at another rate if
@@ -606,6 +615,7 @@ struct StandaloneHost : Clap::IHost, AudioStreamCallback
 
   ClapWrapper::detail::shared::SpinLock processLock;
   std::atomic<bool> running{true}, finishedRunning{false};
+  std::atomic<uint64_t> processCalls{0};  // for quiesceProcessing to tell a stream that stopped
 
   // We need to have play buffers for the clap. For now lets assume
   // (1) the standalone is never more than 64 total ins and outs and

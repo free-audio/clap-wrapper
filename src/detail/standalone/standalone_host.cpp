@@ -213,6 +213,7 @@ void StandaloneHost::process(const float *const *inputs, uint32_t inputChannels,
                              uint32_t outputChannels, uint32_t frameCount)
 {
   ClapWrapper::detail::shared::SpinLockGuard processLockGuard(processLock);
+  ++processCalls;
 
   auto silenceOutputs = [&]()
   {

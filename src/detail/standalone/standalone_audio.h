@@ -5,7 +5,8 @@
  * backend that lists them and runs a stream on them. One backend per audio api. A build
  * has the platform's own - CoreAudio on macOS, WASAPI on Windows, PipeWire and JACK on
  * Linux - or, built with CLAP_WRAPPER_STANDALONE_RTAUDIO, RtAudio's apis in their place.
- * Windows built with ASIO adds RtAudio's ASIO next to the native WASAPI.
+ * Windows built with ASIO adds ASIO next to the native WASAPI: its own backend, or RtAudio's
+ * with CLAP_WRAPPER_STANDALONE_ASIO_RTAUDIO.
  *
  * Nothing in here throws.
  */
@@ -71,6 +72,38 @@ struct AudioDevice
 
   // devices in one non-zero clock domain run off one clock; 0 is unknown, not shared
   uint32_t clockDomain{0};
+
+  // false: listed but not yet asked for its channels, rates and buffer sizes, as an ASIO
+  // driver is until it is chosen, since asking means loading it. those fields are empty
+  // until AudioBackend::describeDevice() fills them in, and the device counts as having
+  // both directions
+  bool described{true};
+
+  // why it cannot be chosen, for a menu, which lists it all the same; empty if it can.
+  // "isolated after a crash", "x64 driver, not usable in the ARM64 build"
+  std::string unavailableReason;
+};
+
+// one of the drivers a backend loads, and its state, for a window that lists them: the
+// ASIO backend's. the others have none
+struct AudioDriverEntry
+{
+  std::string id;  // AudioDevice::id
+  std::string name;
+  std::string vendor, version, path;
+
+  enum class State
+  {
+    NotTested,  // never loaded, or changed since it was
+    Works,      // tested, and passed
+    Isolated,   // crashed, hung, or isolated by hand: never loaded until allowed again
+    NotUsable,  // cannot be loaded at all: another architecture, its DLL missing
+  };
+  State state{State::NotTested};
+
+  // what the state rests on, for the user: "tested on 2026-12-03", "crashed in
+  // createBuffers (access violation in x.dll) on 2026-12-03"
+  std::string detail;
 };
 
 // the rates offered for a device that reports ranges: RtAudio's table plus 352.8 and
@@ -85,8 +118,9 @@ std::vector<uint32_t> sampleRatesFrom(const std::vector<std::pair<double, double
 std::string channelName(const AudioDevice &device, bool input, uint32_t channel);
 
 // the device a saved or requested reference names, among those with channels in that
-// direction: by id, then by RtAudio's name (settings from before), then by display name.
-// null if none
+// direction or not described yet, and never one that cannot be chosen
+// (AudioDevice::unavailableReason): by id, then by RtAudio's name (settings from before),
+// then by display name. null if none
 const AudioDevice *findDevice(const std::vector<AudioDevice> &devices, const std::string &reference,
                               bool input);
 
@@ -152,6 +186,9 @@ struct AudioStreamInfo
 
   // in frames, from the signal at the device to the buffer and back; 0 if unknown
   uint32_t inputLatency{0}, outputLatency{0};
+  // the backend was told the latency, so that a 0 above is a known 0 (an ASIO driver whose
+  // figure is the buffer alone); false keeps 0 meaning unknown
+  bool inputLatencyKnown{false}, outputLatencyKnown{false};
 };
 
 // the latency the settings windows show beside the buffer size, in frames: what a sound
@@ -160,8 +197,8 @@ struct AudioStreamInfo
 // (the standalone features' audio status keeps them so); here they are added back, one
 // block to fill on the way in and one to play out on the way out, so that the total
 // follows the buffer size as well as the devices. a device latency the backend could not
-// tell (0) is left out, and the total is then the least it can be: shown as such, never
-// hidden
+// tell (0, and not known) is left out, and the total is then the least it can be: shown as
+// such, never hidden
 struct AudioLatencyReadout
 {
   uint32_t input{0};    // the input device's and its driver's, as the stream reports it
@@ -184,8 +221,8 @@ inline AudioLatencyReadout latencyReadoutOf(const AudioStreamInfo &stream)
   readout.roundTrip = stream.inputChannels > 0;
   readout.input = readout.roundTrip ? stream.inputLatency : 0;
   readout.output = stream.outputChannels > 0 ? stream.outputLatency : 0;
-  readout.inputUnknown = readout.roundTrip && readout.input == 0;
-  readout.outputUnknown = stream.outputChannels > 0 && readout.output == 0;
+  readout.inputUnknown = readout.roundTrip && readout.input == 0 && !stream.inputLatencyKnown;
+  readout.outputUnknown = stream.outputChannels > 0 && readout.output == 0 && !stream.outputLatencyKnown;
   readout.buffers = stream.bufferFrames * (readout.roundTrip ? 2u : 1u);
   readout.total = readout.input + readout.buffers + readout.output;
   return readout;
@@ -214,13 +251,19 @@ enum class AudioBackendEvent
   // changed its format. the message says what
   StreamStopped,
 
+  // the running stream stopped, as with StreamStopped, for a reason opening it again would
+  // not cure: an ASIO driver that keeps asking to be restarted. the host shows the message
+  // and leaves the stream closed until the user opens it
+  StreamGivenUp,
+
   // another application changed the rate of a device the stream runs on. the stream has
   // stopped, as with StreamStopped; the host opens it again at once at the device's new
   // rate, rather than taking the device back
   RateChanged,
 
   // the driver wants the stream closed and opened again as it was: an ASIO driver whose
-  // own control panel changed the buffer size or the rate. the backend has closed it
+  // own control panel changed the buffer size or the rate. the backend has closed it, or,
+  // where closesStreamOnReset() is false, leaves that to the host, on the main thread
   ResetRequested,
 
   // a device came or went, a default device changed, or a device's rates or channels
@@ -287,6 +330,58 @@ class AudioBackend
   }
   virtual bool showControlPanel()
   {
+    return false;
+  }
+
+  // whether the backend closes the stream itself before it raises ResetRequested, as
+  // RtAudio does from a thread of its own; false leaves it to the host, which then closes it
+  // on the main thread, never inside the driver's own call
+  virtual bool closesStreamOnReset() const
+  {
+    return true;
+  }
+
+  // [main-thread] asks a device devices() listed undescribed (AudioDevice::described) for
+  // what it left out, and fills it in there: loading a driver if it has to, which may take
+  // a while. false with a message for the user, naming the device, where it cannot. true
+  // for a device that is described already
+  virtual bool describeDevice(const std::string &id, std::string &error)
+  {
+    (void)id;
+    (void)error;
+    return true;
+  }
+
+  // [main-thread] the drivers this backend loads, and their state; empty for a backend
+  // without (all but ASIO)
+  virtual std::vector<AudioDriverEntry> drivers()
+  {
+    return {};
+  }
+
+  // [main-thread] isolates a driver, which is then never loaded, or allows it again, which
+  // has it tested again before its next use. false for an id that is not a driver
+  virtual bool setDriverIsolated(const std::string &id, bool isolated)
+  {
+    (void)id;
+    (void)isolated;
+    return false;
+  }
+
+  // [main-thread] tests a driver now, out of harm's way, whatever its state, and says how it
+  // went in words for the user. true if it passed
+  virtual bool testDriver(const std::string &id, std::string &result)
+  {
+    (void)id;
+    (void)result;
+    return false;
+  }
+
+  // [main-thread] uses a driver that crashed while being tested all the same: it is
+  // allowed, and not tested again until it changes
+  virtual bool trustDriver(const std::string &id)
+  {
+    (void)id;
     return false;
   }
 
