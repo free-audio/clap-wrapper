@@ -373,6 +373,11 @@ int finishAsioSession(int exitCode)
   return exitCode;
 }
 
+void endAsioSession()
+{
+  asio::guard().endSession();
+}
+
 bool asioFailurePending()
 {
   return asio::guard().failurePending();
@@ -717,6 +722,10 @@ void startAsioGuard(const std::vector<std::string> &)
 int finishAsioSession(int exitCode)
 {
   return exitCode;
+}
+
+void endAsioSession()
+{
 }
 
 bool asioFailurePending()

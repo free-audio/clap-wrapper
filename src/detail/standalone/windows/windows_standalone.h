@@ -293,6 +293,10 @@ void startAsioGuard(const std::vector<std::string> &args);
 // was abandoned may have left a thread stuck in it, so the process then ends at once, and
 // not by unloading the driver's DLL. returns exitCode
 int finishAsioSession(int exitCode);
+// Windows logs off or shuts down, and may end the process once WM_ENDSESSION is answered,
+// with no WM_DESTROY and no return from the main loop: the journal says the session ended,
+// as finishAsioSession() would
+void endAsioSession();
 // a driver crashed or hung in this session, and the user has not been told yet
 bool asioFailurePending();
 // the window a driver's own windows (its control panel) are owned by

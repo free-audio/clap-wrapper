@@ -1971,6 +1971,17 @@ Plugin::Plugin(int nCmdShow) : showCommand{nCmdShow == SW_HIDE ? SW_SHOWNORMAL :
                return 0;
              });
 
+  // Windows logging off or shutting down may end the process once this is answered, without
+  // WM_DESTROY: the asio journal is told the session ended, so the next launch does not take
+  // the end for a crash in the driver that was streaming
+  message.on(WM_ENDSESSION,
+             [](Message msg)
+             {
+               if (msg.wparam) endAsioSession();
+
+               return 0;
+             });
+
   // the title bar's close button, which is Cancel
   settings.message.on(WM_CLOSE,
                       [this](Message msg)
