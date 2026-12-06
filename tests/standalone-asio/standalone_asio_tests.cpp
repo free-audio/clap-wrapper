@@ -140,6 +140,31 @@ void testFormats()
     uint8_t floatMsb[4];
     fromFloat(Float32MSB, &half, floatMsb, 1);
     CHECK(floatMsb[0] == 0x3f && floatMsb[1] == 0x00 && floatMsb[2] == 0x00 && floatMsb[3] == 0x00);
+
+    // the big-endian containers of 16 to 24 valid bits: the high byte first, the sample in
+    // the low bits, and -0.5 sign extended through the container
+    const struct
+    {
+      long type;
+      uint8_t half[4], minusHalf[4];
+    } msbCases[]{
+        {Int32MSB16, {0x00, 0x00, 0x40, 0x00}, {0xff, 0xff, 0xc0, 0x00}},
+        {Int32MSB18, {0x00, 0x01, 0x00, 0x00}, {0xff, 0xff, 0x00, 0x00}},
+        {Int32MSB20, {0x00, 0x04, 0x00, 0x00}, {0xff, 0xfc, 0x00, 0x00}},
+        {Int32MSB24, {0x00, 0x40, 0x00, 0x00}, {0xff, 0xc0, 0x00, 0x00}},
+    };
+    for (const auto &msbCase : msbCases)
+    {
+      uint8_t bytes[4];
+      fromFloat(msbCase.type, &half, bytes, 1);
+      CHECK(std::memcmp(bytes, msbCase.half, 4) == 0);
+      toFloat(msbCase.type, bytes, &back, 1);
+      CHECK(back == 0.5f);
+      fromFloat(msbCase.type, &minusHalf, bytes, 1);
+      CHECK(std::memcmp(bytes, msbCase.minusHalf, 4) == 0);
+      toFloat(msbCase.type, bytes, &back, 1);
+      CHECK(back == -0.5f);
+    }
   }
 
   for (long dsd :
