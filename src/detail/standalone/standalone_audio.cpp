@@ -50,8 +50,13 @@ const AudioDevice *findDevice(const std::vector<AudioDevice> &devices, const std
 {
   if (reference.empty()) return nullptr;
 
+  // a device not described yet may have either; one that cannot be chosen is never what a
+  // saved or requested reference resolves to
   auto hasDirection = [input](const AudioDevice &d)
-  { return input ? d.inputChannels > 0 : d.outputChannels > 0; };
+  {
+    if (!d.unavailableReason.empty()) return false;
+    return !d.described || (input ? d.inputChannels > 0 : d.outputChannels > 0);
+  };
 
   for (auto field : {&AudioDevice::id, &AudioDevice::legacyName, &AudioDevice::name})
   {

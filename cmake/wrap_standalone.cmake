@@ -3,10 +3,20 @@
 # their place, as every standalone did before. Linux has PipeWire and JACK for audio and
 # the ALSA sequencer for MIDI, each loaded at run time and built where its headers are
 # found; without the PipeWire and JACK headers it takes RtAudio and RtMidi, as this
-# switch does. Windows built with RtAudio's ASIO
-# (RTAUDIO_API_ASIO) takes ASIO from RtAudio next to the native WASAPI either way.
+# switch does.
 option(CLAP_WRAPPER_STANDALONE_RTAUDIO
        "Standalone: RtAudio and RtMidi in place of CoreAudio/CoreMIDI, WASAPI/WinMM and PipeWire/JACK/ALSA"
+       OFF)
+
+# ASIO on Windows, next to WASAPI: CLAP_WRAPPER_STANDALONE_ASIO, or RTAUDIO_API_ASIO as
+# before. The standalone's own ASIO backend, which loads only the driver chosen and keeps a
+# crashing one from taking the standalone down twice, needs the ASIO SDK's headers only:
+# CLAP_WRAPPER_ASIO_SDK_ROOT, else the copy RtAudio's sources bring, which are then fetched
+# for the headers and not built. CLAP_WRAPPER_STANDALONE_ASIO_RTAUDIO takes RtAudio's ASIO
+# in its place, as before. Like AAX, ASIO is dual-licensed (README).
+option(CLAP_WRAPPER_STANDALONE_ASIO "Standalone on Windows: ASIO next to WASAPI" OFF)
+option(CLAP_WRAPPER_STANDALONE_ASIO_RTAUDIO
+       "Standalone on Windows: ASIO from RtAudio in place of the standalone's own ASIO backend"
        OFF)
 
 # On Linux the standalone can put a strip above the plugin's window: the button that opens
@@ -221,8 +231,14 @@ function(target_add_standalone_wrapper)
         endif()
     endif()
     set(sa_asio OFF)
-    if (WIN32 AND RTAUDIO_API_ASIO)
+    if (WIN32 AND (CLAP_WRAPPER_STANDALONE_ASIO OR RTAUDIO_API_ASIO))
         set(sa_asio ON)
+    endif()
+    # asio from rtaudio, as before; else the native backend, built with the frontend below
+    set(sa_asio_rtaudio OFF)
+    if (sa_asio AND (sa_rtaudio OR CLAP_WRAPPER_STANDALONE_ASIO_RTAUDIO))
+        set(sa_asio_rtaudio ON)
+        set(RTAUDIO_API_ASIO ON CACHE BOOL "RtAudio with ASIO" FORCE)
     endif()
 
     set(sasrc ${CLAP_WRAPPER_CMAKE_CURRENT_SOURCE_DIR}/src/detail/standalone)
@@ -252,7 +268,7 @@ function(target_add_standalone_wrapper)
     # the backends each keep file-local helpers, some with the same names
     set_target_properties(${salib} PROPERTIES UNITY_BUILD OFF)
 
-    if (sa_rtaudio OR sa_asio)
+    if (sa_rtaudio OR sa_asio_rtaudio)
         guarantee_rtaudio()
         target_sources(${salib} PRIVATE ${sasrc}/rtaudio_backend.cpp)
         target_link_libraries(${salib} PUBLIC base-sdk-rtaudio)
@@ -396,6 +412,7 @@ function(target_add_standalone_wrapper)
         target_sources(${SA_TARGET} PRIVATE
                 "${CLAP_WRAPPER_CMAKE_CURRENT_SOURCE_DIR}/src/wrapasstandalone_windows.cpp"
                 "${CLAP_WRAPPER_CMAKE_CURRENT_SOURCE_DIR}/src/detail/standalone/windows/windows_standalone.cpp"
+                "${CLAP_WRAPPER_CMAKE_CURRENT_SOURCE_DIR}/src/detail/standalone/windows/windows_standalone_asio.cpp"
                 "${CLAP_WRAPPER_CMAKE_CURRENT_SOURCE_DIR}/src/detail/standalone/windows/windows_standalone.manifest"
                 )
 
@@ -416,9 +433,26 @@ function(target_add_standalone_wrapper)
 
         # RuntimeObject was only ever needed for the C++/WinRT JSON parser the
         # settings code used to use; the shared settings store replaced it.
-        # rtaudio built with asio: the settings window offers the driver's control panel
+        # asio: the settings window offers the driver's control panel
         if(sa_asio)
             target_compile_definitions(${salib} PUBLIC CLAP_WRAPPER_STANDALONE_ASIO=1)
+        endif()
+        if(sa_asio_rtaudio)
+            target_compile_definitions(${salib} PUBLIC CLAP_WRAPPER_STANDALONE_ASIO_RTAUDIO=1)
+        elseif(sa_asio)
+            # the native backend: the asio sdk's headers, never its host glue
+            guarantee_asio_sdk()
+            target_sources(${salib} PRIVATE
+                    ${sasrc}/windows/asio_backend.cpp
+                    ${sasrc}/windows/asio_driver.cpp
+                    ${sasrc}/windows/asio_formats.cpp
+                    ${sasrc}/windows/asio_guard.cpp
+                    ${sasrc}/windows/asio_probe.cpp
+                    ${sasrc}/windows/asio_registry.cpp
+                    ${sasrc}/windows/asio_seh.cpp)
+            target_link_libraries(${salib} PRIVATE base-sdk-asio)
+            target_link_libraries(${salib} PUBLIC version)
+            target_compile_definitions(${salib} PUBLIC CLAP_WRAPPER_STANDALONE_ASIO_NATIVE=1)
         endif()
 
         # Dwmapi and UxTheme give the settings window its dark title bar and controls;

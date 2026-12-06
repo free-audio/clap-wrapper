@@ -1183,12 +1183,13 @@ int wrappedHeight(::HFONT font, ::HWND hwnd, int width)
   return rect.bottom - rect.top;
 }
 
+}  // namespace
+
 std::string pluginDisplayName(const clap_plugin_t *plugin)
 {
   if (plugin && plugin->desc && plugin->desc->name && *plugin->desc->name) return plugin->desc->name;
   return OUTPUT_NAME;
 }
-}  // namespace
 
 void Plugin::showSettings()
 {
@@ -1626,11 +1627,24 @@ Plugin::Plugin(int nCmdShow) : showCommand{nCmdShow == SW_HIDE ? SW_SHOWNORMAL :
           case Settings::Identifier::AudioInput:
             if (code == CBN_SELCHANGE)
             {
-              // under asio the input follows the output's driver, staying on if it was
+              // under asio the input follows the output's driver, staying on if it was. the
+              // driver is described first, which may load or test it; one that cannot be used
+              // puts the menus back on what runs
               if (id == Settings::Identifier::AudioOutput && sah->audioSharesOneDevice())
               {
                 const auto out{shownOutput()};
                 const auto outId{out ? settings.outDevices[*out].id : std::string{}};
+                if (!describeShownDriver(outId, true))
+                {
+                  refreshDevices(sah->audioOutputDevice, sah->audioInputDevice, sah->audioInputUsed);
+                  refreshChannelChoices(sah->deviceOutputFirstChannel, sah->deviceInputFirstChannel);
+                  refreshSampleRates(sah->currentSampleRate);
+                  refreshBufferSizes(sah->currentBufferSize);
+                  refreshInputNote();
+                  refreshDriverPanelButton();
+                  layoutSettings();
+                  break;
+                }
                 refreshDevices(outId, outId, shownInput().has_value());
               }
               // the same channels on the other device, where it has them
@@ -1645,6 +1659,10 @@ Plugin::Plugin(int nCmdShow) : showCommand{nCmdShow == SW_HIDE ? SW_SHOWNORMAL :
 
           case Settings::Identifier::DriverControlPanel:
             if (code == BN_CLICKED) showDriverControlPanel();
+            break;
+
+          case Settings::Identifier::DriverList:
+            if (code == BN_CLICKED) showAsioDrivers();
             break;
 
           case Settings::Identifier::AudioSamplerate:
@@ -1736,6 +1754,7 @@ Plugin::Plugin(int nCmdShow) : showCommand{nCmdShow == SW_HIDE ? SW_SHOWNORMAL :
         if (control == settings.inputNote.hwnd.get())
           color = settings.inputNoteCaution ? palette.caution : palette.secondary;
         if (control == settings.latencyNote.hwnd.get()) color = palette.secondary;
+        if (control == settings.asioNote.hwnd.get()) color = palette.secondary;
 
         ::SetTextColor(dc, color);
         ::SetBkColor(dc, palette.background);
@@ -1822,6 +1841,10 @@ Plugin::Plugin(int nCmdShow) : showCommand{nCmdShow == SW_HIDE ? SW_SHOWNORMAL :
                  // a stream that stopped on its own, devices that came or went
                  sah->pollAudioEvents();
 
+                 // an asio driver that crashed or hung in a call: the user decides what next
+                 if (!showingAsioNotice && asioFailurePending())
+                   ::PostMessageW(hwnd.get(), WM_ASIO_NOTICE, 1, 0);
+
                  // an error is shown once while it stands; a stream that has run again
                  // for a while ends it, so that the next failure, with the same words, is
                  // shown again. a moment is not enough: a device just plugged back in
@@ -1853,8 +1876,14 @@ Plugin::Plugin(int nCmdShow) : showCommand{nCmdShow == SW_HIDE ? SW_SHOWNORMAL :
                  if (!settings.inDriverPanel && sah->takeDriverReset())
                  {
                    startAudio();
+                   if (!sah->isAudioRunning()) sah->reopenLater();
                    if (settings.isVisible())
                    {
+                     // the sizes the driver takes now, which its panel may have changed
+                     sah->refreshDeviceList();
+                     refreshDevices(sah->audioOutputDevice, sah->audioInputDevice, sah->audioInputUsed);
+                     refreshChannelChoices(sah->deviceOutputFirstChannel, sah->deviceInputFirstChannel);
+                     refreshSampleRates(sah->currentSampleRate);
                      refreshBufferSizes(sah->currentBufferSize);
                      layoutSettings();
                    }
@@ -1938,6 +1967,17 @@ Plugin::Plugin(int nCmdShow) : showCommand{nCmdShow == SW_HIDE ? SW_SHOWNORMAL :
              [this](Message msg)
              {
                if (plugin.clap) hwnd.reset();
+
+               return 0;
+             });
+
+  // Windows logging off or shutting down may end the process once this is answered, without
+  // WM_DESTROY: the asio journal is told the session ended, so the next launch does not take
+  // the end for a crash in the driver that was streaming
+  message.on(WM_ENDSESSION,
+             [](Message msg)
+             {
+               if (msg.wparam) endAsioSession();
 
                return 0;
              });
@@ -2115,6 +2155,7 @@ void Plugin::attach(std::shared_ptr<Clap::Plugin> clapPlugin)
   plugin.state = plugin.clap->_ext._state;
 
   settingsWindowOwner = this;
+  setAsioOwnerWindow(hwnd.get());
 
   isTimerRunning = startTimer(timerId, 8);
 
@@ -2250,6 +2291,19 @@ void Plugin::attach(std::shared_ptr<Clap::Plugin> clapPlugin)
                  lastShownError = text;
                }
 
+               // an asio driver that crashed or hung in a call has a dialog of its own,
+               // which says the same and offers what to do: not a second box
+               if (showingAsioNotice || asioFailurePending()) return 0;
+
+               // a driver that misbehaves: the same text, with the choice to isolate it
+               if (!text.empty())
+               {
+                 showingAudioError = true;
+                 const bool shown{showAsioTrouble(text)};
+                 showingAudioError = false;
+                 if (shown) return 0;
+               }
+
                if (!text.empty())
                {
                  showingAudioError = true;
@@ -2257,6 +2311,16 @@ void Plugin::attach(std::shared_ptr<Clap::Plugin> clapPlugin)
                  showingAudioError = false;
                }
 
+               return 0;
+             });
+
+  // why this launch keeps off asio, and what the previous session's journal says
+  if (!asioLaunchMessage.empty()) sah->displayAudioError(asioLaunchMessage);
+  if (asioLaunchNotice) ::PostMessageW(hwnd.get(), WM_ASIO_NOTICE, 0, 0);
+  message.on(WM_ASIO_NOTICE,
+             [this](Message msg)
+             {
+               showAsioNotice(msg.wparam != 0);
                return 0;
              });
 
@@ -2311,6 +2375,9 @@ void Plugin::createSettingsControls()
                                  Id::ResetToDefault, parent);
   settings.driverPanel.create(WC_BUTTONW, "ASIO Control Panel...", BS_PUSHBUTTON | WS_TABSTOP,
                               Id::DriverControlPanel, parent);
+  settings.driverList.create(WC_BUTTONW, "ASIO Drivers...", BS_PUSHBUTTON | WS_TABSTOP, Id::DriverList,
+                             parent);
+  note(settings.asioNote, "");
   note(settings.noRateNote, "These devices have no sample rate in common.");
   settings.latencyNote.create(WC_STATICW, "", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, Id::Static,
                               parent);
@@ -2361,6 +2428,8 @@ void Plugin::refreshSettingsFonts()
                         &settings.midiOut.empty,
                         &settings.resetToDefault,
                         &settings.driverPanel,
+                        &settings.driverList,
+                        &settings.asioNote,
                         &settings.ok,
                         &settings.cancel,
                         &settings.virtualIn,
@@ -2464,6 +2533,9 @@ void Plugin::refreshDriverPanelButton()
 {
   settings.driverPanel.setVisible(sah->hasDriverControlPanel());
   ::EnableWindow(settings.driverPanel.hwnd.get(), shownOutput() ? TRUE : FALSE);
+  // the backend's own drivers, where it has a list of them (native asio)
+  settings.driverList.setVisible(sah->audioBackend && !sah->audioBackend->drivers().empty());
+  refreshAsioNote();
 }
 
 void Plugin::refreshApis()
@@ -2487,12 +2559,17 @@ void Plugin::refreshDevices(const std::string &outputId, const std::string &inpu
   settings.outDevices = sah->getOutputAudioDevices();
   settings.inDevices = sah->getInputAudioDevices();
 
-  // two devices of one name get " (2)" and so on
+  // two devices of one name get " (2)" and so on; one that cannot be chosen says why
   auto titles = [](const std::vector<AudioDevice> &devices)
   {
     std::vector<const AudioDevice *> pointers;
     for (const auto &device : devices) pointers.push_back(&device);
-    return deviceMenuTitles(pointers);
+    auto res{deviceMenuTitles(pointers)};
+    for (size_t i = 0; i < devices.size(); ++i)
+    {
+      if (!devices[i].unavailableReason.empty()) res[i] += " - " + devices[i].unavailableReason;
+    }
+    return res;
   };
 
   settings.output.reset();
@@ -2825,8 +2902,8 @@ void Plugin::applySettingsAppearance()
     ::SetWindowTheme(combo->hwnd.get(), dark ? L"DarkMode_CFD" : nullptr, nullptr);
   }
 
-  for (auto *button : {&settings.resetToDefault, &settings.driverPanel, &settings.ok, &settings.cancel,
-                       &settings.virtualIn, &settings.virtualOut})
+  for (auto *button : {&settings.resetToDefault, &settings.driverPanel, &settings.driverList,
+                       &settings.ok, &settings.cancel, &settings.virtualIn, &settings.virtualOut})
   {
     ::SetWindowTheme(button->hwnd.get(), dark ? L"DarkMode_Explorer" : nullptr, nullptr);
   }
@@ -2968,6 +3045,7 @@ void Plugin::layoutSettings()
   // audio
   comboRow(settings.apiLabel, settings.api, width);
   comboRow(settings.outputLabel, settings.output, width);
+  noteRow(settings.asioNote);
   comboRow(settings.outputChannelsLabel, settings.outputChannels, width);
   comboRow(settings.inputLabel, settings.input, width);
   comboRow(settings.inputChannelsLabel, settings.inputChannels, width);
@@ -2990,6 +3068,13 @@ void Plugin::layoutSettings()
                                      y, buttonWidth(settings.driverPanel), px(buttonHeight));
   }
   y += px(buttonHeight) + px(rowSpacing);
+  // the drivers' list on a row of its own, under the panel's button: three buttons are wider
+  // than the menus
+  if (settings.driverList.visible)
+  {
+    settings.driverList.setPosition(controlX, y, buttonWidth(settings.driverList), px(buttonHeight));
+    y += px(buttonHeight) + px(rowSpacing);
+  }
   noteRow(settings.noRateNote);
 
   // midi
@@ -3026,6 +3111,7 @@ void Plugin::selectApiInSettings()
 {
   auto index{settings.api.selection(settings.apisShown.size())};
   if (!index || settings.apisShown[*index].id == sah->audioApiName) return;
+  const auto rateBefore{shownSampleRate()};
 
   // another api's devices can only be listed by switching to it, which stops the stream:
   // the one thing the window does before OK. OK opens a stream on it, and Cancel goes
@@ -3037,6 +3123,21 @@ void Plugin::selectApiInSettings()
   // microphone, which no default opens (StandaloneHost::defaultInputToOpen)
   auto [input, output, rate] = sah->getDefaultAudioInOutSampleRate();
   const auto openable{sah->defaultInputToOpen()};
+  // an asio driver is described before its menus are made; a failure is what opening it
+  // then reports
+  if (sah->audioSharesOneDevice())
+  {
+    describeShownDriver(output, false);
+    std::tie(input, output, rate) = sah->getDefaultAudioInOutSampleRate();
+
+    // the rate that ran before, where the driver offers it (its rates are those
+    // canSampleRate took); else the one it runs at
+    const auto *device{sah->findDevice(output)};
+    if (device && rateBefore > 0 &&
+        std::find(device->sampleRates.begin(), device->sampleRates.end(),
+                  static_cast<uint32_t>(rateBefore)) != device->sampleRates.end())
+      rate = rateBefore;
+  }
   refreshDevices(output, openable, shownInput().has_value() && !openable.empty());
   refreshChannelChoices(0, 0);
   refreshSampleRates(rate);
@@ -3188,6 +3289,9 @@ void Plugin::okSettings()
   if (!sah || !::IsWindowEnabled(settings.ok.hwnd.get())) return;
   if (!openShownAudio()) return;
 
+  // what is saved now is the user's choice
+  asioKeptOff = false;
+
   const auto out{shownOutput()};
   const auto in{shownInput()};
   const bool useOut{out.has_value()};
@@ -3297,6 +3401,8 @@ bool Plugin::saveSettings()
   if (!sah) return false;
 
   sah->captureAudioSettings();
+  // a launch that kept off asio ran on the defaults for itself, not for the next launch
+  if (asioKeptOff) restoreKeptOffAudio();
 
   // Only offer a geometry back to the next launch once we have a real one.
   sah->settings.hasWindowPosition = (position.width != 0 && position.height != 0);
@@ -3364,8 +3470,34 @@ void Plugin::selectDefaultDevices()
 
 void Plugin::applyLoadedAudio()
 {
+  // a saved asio setup this launch keeps off, after a crash in its driver or in safe audio
+  // mode: the defaults, for this run only
+  if (keepOffAsio())
+  {
+    asioKeptOffAudio = sah->settings;
+    applyDefaultAudio();
+    return;
+  }
+
   // the devices and their channels as saved (StandaloneHost::applyAudioSettings)
   sah->applyAudioSettings();
+}
+
+void Plugin::restoreKeptOffAudio()
+{
+  auto &saving{sah->settings};
+  const auto &saved{asioKeptOffAudio};
+  saving.audioApiName = saved.audioApiName;
+  saving.inputDeviceId = saved.inputDeviceId;
+  saving.inputDeviceName = saved.inputDeviceName;
+  saving.outputDeviceId = saved.outputDeviceId;
+  saving.outputDeviceName = saved.outputDeviceName;
+  saving.audioInputUsed = saved.audioInputUsed;
+  saving.audioOutputUsed = saved.audioOutputUsed;
+  saving.sampleRate = saved.sampleRate;
+  saving.inputFirstChannel = saved.inputFirstChannel;
+  saving.outputFirstChannel = saved.outputFirstChannel;
+  saving.bufferSize = saved.bufferSize;
 }
 
 void Plugin::applyDefaultAudio()
