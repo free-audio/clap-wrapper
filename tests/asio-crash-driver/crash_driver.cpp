@@ -16,10 +16,11 @@
  *     7  a storm of kAsioResetRequest from its own thread
  *     8  abort() in start
  *     9  stack overflow in createBuffers
- *    10  a heap overwrite in start, which shows later, elsewhere
+ *    10  a heap block's header written over in start, which shows when the block is freed
+ *        on its own thread after AfterCallbacks callbacks
  *    11  stops calling back after AfterCallbacks callbacks
  *    12  never calls back at all
- *   AfterCallbacks (DWORD): for modes 5, 7 and 11; 100 if not set
+ *   AfterCallbacks (DWORD): for modes 5, 7, 10 and 11; 100 if not set
  *
  * For a test machine only. Built against the ASIO SDK's driver base (combase, dllentry),
  * which stays in the SDK; it registers itself for the current user (see DllRegisterServer).
@@ -150,8 +151,10 @@ class CrashDriver : public IASIO, public CUnknown
     if (mode == AbortInStart) std::abort();
     if (mode == HeapOverwrite)
     {
-      auto *block{static_cast<char *>(std::malloc(16))};
-      std::memset(block, 0x5a, 4096);  // far past its end
+      // the header in front of the block, as an overrun from the block before it leaves it:
+      // mapped for sure, so nothing faults here, and the heap finds it when the block is freed
+      corrupted = static_cast<char *>(std::malloc(64));
+      if (corrupted) std::memset(corrupted - 16, 0x5a, 16);
     }
     running = true;
     thread = std::thread([this] { loop(); });
@@ -291,6 +294,11 @@ class CrashDriver : public IASIO, public CUnknown
       if (mode == NeverCallBack) continue;
       if (mode == GoQuiet && count >= after) continue;
       if (mode == CrashOnOwnThread && count >= after) crash();
+      if (mode == HeapOverwrite && corrupted && count >= after)
+      {
+        std::free(corrupted);
+        corrupted = nullptr;
+      }
       if (mode == ResetStorm && count >= after && callbacks && callbacks->asioMessage)
       {
         for (int i = 0; i < 50; ++i) callbacks->asioMessage(kAsioResetRequest, 0, nullptr, nullptr);
@@ -323,6 +331,7 @@ class CrashDriver : public IASIO, public CUnknown
 
   DWORD mode{None};
   DWORD after{100};
+  char *corrupted{nullptr};  // HeapOverwrite: the block whose header was written over
   ASIOSampleRate rate{48000.0};
   long frames{256};
   ASIOBufferInfo buffers[4]{};
