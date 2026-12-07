@@ -95,7 +95,7 @@ uint32_t preferredSampleRate(const std::vector<uint32_t> &rates, uint32_t prefer
 
 namespace
 {
-// "Profiler 1" and "Profiler 2" as "Profiler 1 + 2"; names with nothing in common in full
+// "Output 1" and "Output 2" as "Output 1 + 2"; names with nothing in common in full
 std::string pairTitle(const std::string &a, const std::string &b)
 {
   const auto aSpace{a.rfind(' ')}, bSpace{b.rfind(' ')};

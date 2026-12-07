@@ -201,8 +201,8 @@ class RtAudioBackend final : public AudioBackend
 
   // Listing is not cheap and is not side-effect free. RtAudio's ASIO backend loads,
   // ASIOInit()s and unloads *every* installed ASIO driver on each probe, and some
-  // drivers do not survive that being done repeatedly - the Generic Low Latency driver
-  // starts failing to allocate buffers. So the list is made once and reused until
+  // drivers do not survive that being done repeatedly - one we know of starts
+  // failing to allocate buffers. So the list is made once and reused until
   // refreshDevices().
   const std::vector<AudioDevice> &devices() override
   {

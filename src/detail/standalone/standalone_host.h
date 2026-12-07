@@ -417,8 +417,8 @@ struct StandaloneHost : Clap::IHost, AudioStreamCallback
   // Virtual ports: a destination other applications send to, which feeds the plugin like
   // an input, and a source they receive the plugin's output from. Each lives on its own,
   // so reopening the port lists never makes another application lose its connection.
-  // Named after the plugin, with a suffix - Kemper's hardware, for one, has a port named
-  // like its plugin - and left out of the port lists, so that binding every input can
+  // Named after the plugin, with a suffix - a device may have a port named like its
+  // plugin - and left out of the port lists, so that binding every input can
   // never loop the plugin's output back into it.
   bool supportsVirtualMidiPorts();
   std::string virtualMidiPortName(bool input) const;
