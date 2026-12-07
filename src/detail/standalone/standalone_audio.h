@@ -138,7 +138,7 @@ uint32_t preferredSampleRate(const std::vector<uint32_t> &rates, uint32_t prefer
 struct AudioChannelChoice
 {
   uint32_t first{0}, count{0};
-  std::string title;  // "Profiler 2", "Profiler 3 + 4"
+  std::string title;  // "Output 2", "Output 3 + 4"
 };
 
 // what a device offers the plugin's main bus of this width in one direction: each channel
