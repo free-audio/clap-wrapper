@@ -808,17 +808,24 @@ AAX_Result ClapAsAAX::UpdateParameterNormalizedValue(AAX_CParamID iParameterID, 
   auto *ptr = p->second.get();
 
   // Pro Tools confirms every value the plugin posts itself, several blocks later. Handed
-  // back, those would drag a control the plugin is still moving back to older values.
-  // While the plugin's gesture runs, every update is such a confirmation, and outside of
-  // one a value the plugin already holds is no news to it either. A read-only parameter
-  // takes no changes from the host at all.
-  if (!ptr->isReadOnly() && !ptr->_inGesture.load() && !ptr->pluginHolds(iValue))
+  // back, those would drag a control the plugin is still moving, or has just let go, back
+  // to older values. An update that equals a post still awaiting its confirmation is taken
+  // for that confirmation; whatever else the host changes goes through. While the plugin's
+  // gesture runs, every update counts as a confirmation, and outside of one a value the
+  // plugin already holds is no news to it either. A read-only parameter takes no changes
+  // from the host at all.
+  if (!ptr->isReadOnly() && !ptr->takeConfirmation(iValue) && !ptr->_inGesture.load() &&
+      !ptr->pluginHolds(iValue))
   {
     if (_paramsToProcess.push(
             {ptr->_clap_param_info.id, ptr->asClapValue(iValue), ptr->_clap_param_info.cookie},
             ptr->_queueSlot))
     {
       ptr->_pluginValue.store(iValue);
+      // The plugin's posts that Pro Tools has yet to confirm are older than this. Their
+      // confirmations must reach the plugin, or it would keep this value while AAX ends at
+      // one of them.
+      ptr->confirmAll();
       // the next render takes it; while Pro Tools pauses the plugin, a flush does
       _flushRequested.store(true);
     }
@@ -1210,6 +1217,7 @@ void ClapAsAAX::syncParameterValuesFromPlugin()
     auto *param = mParameterManager.GetParameter(info->_paramAAXIndex);
     if (param && !info->sameValue(param->GetNormalizedValue(), normalized))
     {
+      info->notePosted(normalized);
       param->SetNormalizedValue(normalized);
     }
   }
@@ -1670,6 +1678,7 @@ void ClapAsAAX::onPerformEdit(const clap_event_param_value_t *value)
   info->_pluginValue.store(normalized);
   if (auto *param = mParameterManager.GetParameter(info->_paramAAXIndex))
   {
+    info->notePosted(normalized);
     param->SetNormalizedValue(normalized);
   }
 }

@@ -62,13 +62,27 @@ typedef struct AAXWrappedParameterInfo
   size_t _queueSlot = 0;  // its overflow slot in the queue to the render
 
   // Pro Tools confirms every value the plugin posts through UpdateParameterNormalizedValue,
-  // with the same update source as a control surface. These two tell the confirmations
-  // apart from news. The audio thread (the plugin's edits) and host threads (changes for
-  // the plugin) both write them, so they are atomics.
+  // with the same update source as a control surface, and several blocks later: after newer
+  // posts, and after the gesture they belong to. These tell the confirmations apart from
+  // news. The audio thread (the plugin's edits), the main thread (values read back from the
+  // plugin) and host threads (changes for the plugin) share them, so they are atomics.
   // The plugin holds a gesture open on this parameter.
   std::atomic<bool> _inGesture{false};
   // The normalized value the plugin is known to hold, NaN while unknown.
   std::atomic<double> _pluginValue{std::numeric_limits<double>::quiet_NaN()};
+  // The latest values posted for the plugin; those from _confirmedCount on await their
+  // confirmation. Older ones are forgotten, and their confirmations count as news.
+  static constexpr uint64_t kPostedValues = 16;
+  std::atomic<double> _posted[kPostedValues] = {};
+  std::atomic<uint64_t> _postedCount{0};
+  std::atomic<uint64_t> _confirmedCount{0};
+
+  // Records a value about to be posted to AAX for the plugin.
+  void notePosted(double aaxvalue);
+  // Whether an update confirms a posted value; it and the posts before it are then done with.
+  bool takeConfirmation(double aaxvalue);
+  // A change from the host overtakes the posts not confirmed yet.
+  void confirmAll();
 
   inline bool isReadOnly() const
   {

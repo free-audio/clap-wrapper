@@ -40,6 +40,45 @@ bool AAXWrappedParameterInfo::textToValue(const char *text, double *aaxvalue) co
   return true;
 }
 
+void AAXWrappedParameterInfo::notePosted(double aaxvalue)
+{
+  // claimed before it is written, so that a reader can tell when a slot was reused
+  const uint64_t n = _postedCount.fetch_add(1, std::memory_order_acq_rel);
+  _posted[n % kPostedValues].store(aaxvalue, std::memory_order_release);
+}
+
+static void advanceTo(std::atomic<uint64_t> &count, uint64_t n)
+{
+  uint64_t c = count.load(std::memory_order_relaxed);
+  while (c < n && !count.compare_exchange_weak(c, n, std::memory_order_acq_rel, std::memory_order_relaxed))
+  {
+  }
+}
+
+bool AAXWrappedParameterInfo::takeConfirmation(double aaxvalue)
+{
+  const uint64_t posted = _postedCount.load(std::memory_order_acquire);
+  const uint64_t confirmed = _confirmedCount.load(std::memory_order_acquire);
+  const uint64_t oldest = posted > kPostedValues ? posted - kPostedValues : 0;
+  for (uint64_t i = confirmed > oldest ? confirmed : oldest; i < posted; ++i)
+  {
+    const double value = _posted[i % kPostedValues].load(std::memory_order_acquire);
+    // a newer post took the slot in the meantime
+    if (_postedCount.load(std::memory_order_acquire) > i + kPostedValues) continue;
+    if (!sameValue(value, aaxvalue)) continue;
+
+    // Pro Tools confirms in order, and may confirm only the last of several posts
+    advanceTo(_confirmedCount, i + 1);
+    return true;
+  }
+  return false;
+}
+
+void AAXWrappedParameterInfo::confirmAll()
+{
+  advanceTo(_confirmedCount, _postedCount.load(std::memory_order_acquire));
+}
+
 std::string AAXWrappedParameterInfo::fullName() const
 {
   std::lock_guard<std::mutex> lock(_namesLock);
