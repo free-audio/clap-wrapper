@@ -349,6 +349,10 @@ class ClapAsAAX : public AAX_CEffectParameters,
   std::map<uint32_t, std::shared_ptr<AAXWrappedParameterInfo_t>> _parameterMapCLAP;
 
   Wrapped_AAX_GUI *_aax_view = nullptr;
+  // a size the plugin asked for off the main thread, width << 16 | height, that onIdle()
+  // applies; kNoResizeRequest when there is none
+  static constexpr uint32_t kNoResizeRequest = 0xffffffff;
+  std::atomic<uint32_t> _guiResizeRequest = kNoResizeRequest;
 
   AAX_IController *_aax_ctrl = nullptr;
 

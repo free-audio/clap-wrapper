@@ -1218,6 +1218,17 @@ bool ClapAsAAX::gui_can_resize()
 
 bool ClapAsAAX::gui_request_resize(uint32_t width, uint32_t height)
 {
+  // GUIs of 65536 pixels and more are not supported
+  if (width > 0xffff || height > 0xffff) return false;
+
+  // CLAP allows the request on any thread, the view only on the main thread: there it is
+  // answered later, and true only says that it was taken, as for the VST3 wrapper
+  if (_plugin && !_plugin->is_main_thread())
+  {
+    _guiResizeRequest.store((width << 16) | height);
+    return true;
+  }
+
   if (this->_aax_view)
   {
     if (this->_aax_view->setWindowSize(width, height))
@@ -1395,6 +1406,12 @@ void ClapAsAAX::onIdle()
   }
 
   restartIfRequested();
+
+  if (auto size = _guiResizeRequest.exchange(kNoResizeRequest); size != kNoResizeRequest)
+  {
+    // a refused size is not reverted with set_size(), as in the VST3 wrapper
+    if (_aax_view) _aax_view->setWindowSize(size >> 16, size & 0xffff);
+  }
 
   // CLAP timers are main-thread, and _timerObjects is only touched here and by
   // register_timer()/unregister_timer(), which are main-thread too
