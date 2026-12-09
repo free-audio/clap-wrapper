@@ -588,14 +588,16 @@ AAX_Result ClapAsAAX::EffectInit()
 
           // The stem configures the main ports only: the component declares no
           // side-chain or aux stems, and CLAP leaves the other ports as they are.
-          // Built like the scan's probe, so a stem it accepted applies here too.
+          // Built like the scan's probe, so a stem it accepted applies here too. A stem
+          // without channels - None, which an aax-info may give an instrument that still
+          // has an input - leaves its port as it is, and the port gets silence.
           clap_audio_port_configuration_request rq;
-          if (numInPorts > 0)
+          if (numInPorts > 0 && AAX_STEM_FORMAT_CHANNEL_COUNT(stem_in) > 0)
           {
             CLAPAAX::buildStemRequest(rq, true, 0, stem_in);
             _configuration_requests.emplace_back(rq);
           }
-          if (numOutPorts > 0)
+          if (numOutPorts > 0 && AAX_STEM_FORMAT_CHANNEL_COUNT(stem_out) > 0)
           {
             CLAPAAX::buildStemRequest(rq, false, 0, stem_out);
             _configuration_requests.emplace_back(rq);
