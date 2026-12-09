@@ -72,7 +72,9 @@ void ClapAsAAX::process(SAAX_Wrapper_AlgorithmicContext *context)
     return;
   }
 
-  // abort any flush request
+  ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
+
+  // this render delivers whatever a flush would have
   _flushRequested.store(false);
 
   // process
@@ -296,28 +298,9 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
     // TODO: More flags when appropriate
   }
 
-  {
-    clap_multi_event_t n;  // re-using the event, initializing everything we don't need twice
-    n.header = {sizeof(clap_multi_event_t), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0};
-    // AAX can not distinct between all of this, so set all to wildcard
-    n.param.note_id = -1;
-    n.param.port_index = -1;
-    n.param.channel = -1;
-    n.param.key = -1;
-
-    // check inserted automation events, we do this before the MIDI notes, so param changes are already applied
-    // to NOTE_ONs
-    ParamChange c;
-    while (_inqueue->pop(c))
-    {
-      n.param.param_id = c.paramID;
-      n.param.value = c.value;
-      n.param.cookie = c.cookie;
-
-      _eventindices.push_back(_events.size());
-      _events.emplace_back(n);
-    }
-  }
+  // check inserted automation events, we do this before the MIDI notes, so param changes are already applied
+  // to NOTE_ONs
+  drainParameterQueue();
 
   // check MIDI IN
   if (context->mInputNode)
@@ -452,9 +435,40 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
   _outputNode = nullptr;
 }
 
+void AAXProcessAdapter::drainParameterQueue()
+{
+  clap_multi_event_t n;  // re-using the event, initializing everything we don't need twice
+  n.header = {sizeof(clap_multi_event_t), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0};
+  // AAX can not distinct between all of this, so set all to wildcard
+  n.param.note_id = -1;
+  n.param.port_index = -1;
+  n.param.channel = -1;
+  n.param.key = -1;
+
+  ParamChange c;
+  while (_inqueue->pop(c))
+  {
+    n.param.param_id = c.paramID;
+    n.param.value = c.value;
+    n.param.cookie = c.cookie;
+
+    _eventindices.push_back(_events.size());
+    _events.emplace_back(n);
+  }
+}
+
 void AAXProcessAdapter::flush()
 {
-  this->_ext_param->flush(_plugin, &_in_events, &_out_events);
+  if (!_ext_param) return;
+
+  // The last render's events have been delivered already. What the plugin is
+  // owed is the host's parameter changes since then: while Pro Tools pauses a
+  // plugin (Dynamic Plug-In Processing), only a flush hands them over.
+  _events.clear();
+  _eventindices.clear();
+  drainParameterQueue();
+
+  _ext_param->flush(_plugin, &_in_events, &_out_events);
 }
 
 void AAXProcessAdapter::sortEventIndices()

@@ -5,6 +5,7 @@
 
 #include "AAX_IViewContainer.h"
 #include "AAX_CAutoreleasePool.h"
+#include "AAX_Errors.h"
 
 AAX_IEffectGUI *AAX_CALLBACK Wrapped_AAX_GUI_Create(void)
 {
@@ -17,19 +18,11 @@ Wrapped_AAX_GUI::Wrapped_AAX_GUI()
 }
 Wrapped_AAX_GUI::~Wrapped_AAX_GUI()
 {
-  AAX_CAutoreleasePool autorelease;
   // shutdown UI
-  if (_gui && _created)
-  {
-    _gui->destroy(_plugin);
-  }
-  if (_clap)
-  {
-    _clap->_aax_view = nullptr;
-    _clap = nullptr;
-  }
-  _gui = nullptr;
-  _plugin = nullptr;
+  DeleteViewContainer();
+  // The base destructor deletes a container still set through DeleteViewContainer(),
+  // which is pure by then. Cleared here, it has none left.
+  if (GetViewContainer()) SetViewContainer(nullptr);
 }
 
 void Wrapped_AAX_GUI::CreateViewContents()
@@ -51,26 +44,46 @@ void Wrapped_AAX_GUI::CreateEffectView(void *inSystemWindow)
   _platformwindow.ptr = inSystemWindow;
 #undef CLAP_WINDOW_API
 
-  auto params = this->GetEffectParameters();
-  _clap = dynamic_cast<ClapAsAAX *>(params);
+  // a new container takes the place of the old one
+  if (_created) DeleteViewContainer();
 
-  if (_clap)
+  auto params = this->GetEffectParameters();
+  auto clap = dynamic_cast<ClapAsAAX *>(params);
+
+  // The AAX GUI is registered before there is a plugin to ask, so a plugin without a GUI,
+  // or with none that embeds into this kind of window, gets here too and shows nothing.
+  auto gui = (clap && clap->_plugin) ? clap->_plugin->_ext._gui : nullptr;
+  bool parented = false;
+
+  if (gui && gui->is_api_supported(clap->_plugin->_plugin, _platformwindow.api, false))
   {
+    _clap = clap;
+
     // introduce this object to the associated wrapper instance
     _clap->_aax_view = this;
 
-    _gui = _clap->_plugin->_ext._gui;
+    _gui = gui;
     _plugin = _clap->_plugin->_plugin;
 
     if (_gui->create(_plugin, _platformwindow.api, false))
     {
       _created = true;
-      _gui->set_parent(_plugin, &_platformwindow);
+      parented = _gui->set_parent(_plugin, &_platformwindow);
       // _gui->set_scale(_plugin, 1.0);
       // Protools on Windows does not support hidpi today:
       // https://kb.avid.com/pkb/articles/en_US/Knowledge/Pro-Tools-and-4K-Resolution-Monitors-on-Windows
     }
   }
+
+  if (!parented)
+  {
+    // nothing to show, size or destroy later
+    DeleteViewContainer();
+    return;
+  }
+
+  // a created GUI stays hidden until show()
+  _gui->show(_plugin);
 }
 
 void Wrapped_AAX_GUI::CreateViewContainer()
@@ -93,16 +106,20 @@ void Wrapped_AAX_GUI::DeleteViewContainer()
   if (_gui && _created)
   {
     _gui->destroy(_plugin);
-    _created = false;
-    _gui = nullptr;
-    _plugin = nullptr;
   }
+  _created = false;
+  _gui = nullptr;
+  _plugin = nullptr;
+  _resizeInTimer = false;
 }
 
 AAX_Result Wrapped_AAX_GUI::GetViewSize(AAX_Point *oEffectViewSize) const
 {
-  uint32_t w, h;
-  if (_gui->get_size(_plugin, &w, &h))
+  if (!oEffectViewSize) return AAX_ERROR_NULL_ARGUMENT;
+
+  // the host may ask before the GUI exists, and a plugin may have none
+  uint32_t w = 0, h = 0;
+  if (_gui && _created && _gui->get_size(_plugin, &w, &h))
   {
     // AAX wants the size in float, which is really awkward
     oEffectViewSize->horz = (float)w;
@@ -134,7 +151,8 @@ bool Wrapped_AAX_GUI::setWindowSize(uint32_t width, uint32_t height)
 
 AAX_Result Wrapped_AAX_GUI::TimerWakeup()
 {
-  if (_resizeInTimer)
+  // the size to apply is the GUI's own, so it waits for the GUI
+  if (_resizeInTimer && _created)
   {
     _resizeInTimer = false;
     AAX_Point size;

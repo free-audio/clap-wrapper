@@ -2,6 +2,70 @@
 #include "util.h"
 #include "wrapper.h"
 
+bool AAXWrappedParameterInfo::valueToText(double aaxvalue, std::string &text) const
+{
+  if (!_ext_params || !_ext_params->value_to_text) return false;
+
+  char buf[256] = {};
+  if (!_ext_params->value_to_text(_plugin, _clap_param_info.id, asClapValue(aaxvalue), buf, sizeof(buf)))
+  {
+    return false;
+  }
+  buf[sizeof(buf) - 1] = '\0';  // a plugin that fills the buffer may leave no terminator
+  text = buf;
+  return true;
+}
+
+bool AAXWrappedParameterInfo::textToValue(const char *text, double *aaxvalue) const
+{
+  if (!_ext_params || !_ext_params->text_to_value || !text || !aaxvalue) return false;
+
+  // the plugin answers in its own range, AAX wants it normalized
+  double clapvalue = 0.0;
+  if (!_ext_params->text_to_value(_plugin, _clap_param_info.id, text, &clapvalue)) return false;
+  *aaxvalue = asAAXValue(clapvalue);
+  return true;
+}
+
+std::string AAXWrappedParameterInfo::fullName() const
+{
+  std::lock_guard<std::mutex> lock(_namesLock);
+  return _names.empty() ? std::string(_clap_param_info.name) : _names.front().StdString();
+}
+
+std::string AAXWrappedParameterInfo::nameOfLength(int32_t maxLength) const
+{
+  std::lock_guard<std::mutex> lock(_namesLock);
+  if (maxLength < 0 || _names.empty())
+  {
+    std::string name = _names.empty() ? std::string(_clap_param_info.name) : _names.front().StdString();
+    if (maxLength >= 0) truncateUTF8(name, (size_t)maxLength);
+    return name;
+  }
+
+  // the longest that fits; the order of the names is not relied upon
+  const size_t limit = (size_t)maxLength;
+  const AAX_CString *best = nullptr;
+  const AAX_CString *shortest = nullptr;
+  for (const auto &n : _names)
+  {
+    if (!shortest || n.Length() < shortest->Length()) shortest = &n;
+    if (n.Length() <= limit && (!best || n.Length() > best->Length())) best = &n;
+  }
+  if (best) return best->StdString();
+
+  // none fits, and the host allows no more than maxLength
+  std::string name = shortest->StdString();
+  truncateUTF8(name, limit);
+  return name;
+}
+
+void AAXWrappedParameterInfo::setNames(std::vector<AAX_CString> names)
+{
+  std::lock_guard<std::mutex> lock(_namesLock);
+  _names = std::move(names);
+}
+
 AAX_ClapParamDisplayDelegate::AAX_ClapParamDisplayDelegate(
     std::shared_ptr<AAXWrappedParameterInfo_t> info)
   : AAX_IDisplayDelegate<double>(), _info(info)
@@ -14,32 +78,25 @@ AAX_ClapParamDisplayDelegate *AAX_ClapParamDisplayDelegate::Clone() const
 }
 bool AAX_ClapParamDisplayDelegate::ValueToString(double value, AAX_CString *valueString) const
 {
-  auto i = _info.get();
-  char buf[101];
-  if (i->_ext_params->value_to_text(i->_plugin, i->_clap_param_info.id, i->asClapValue(value), buf, 100))
-  {
-    valueString->Set(buf);
-    return true;
-  }
-  return false;
+  std::string text;
+  if (!_info->valueToText(value, text)) return false;
+  valueString->Set(text.c_str());
+  return true;
 }
 
 bool AAX_ClapParamDisplayDelegate::ValueToString(double value, int32_t maxNumChars,
                                                  AAX_CString *valueString) const
 {
-  auto i = _info.get();
-  char buf[101];
-  int32_t sz = 100;
-  if (maxNumChars < 100) sz = maxNumChars;
-  if (i->_ext_params->value_to_text(i->_plugin, i->_clap_param_info.id, i->asClapValue(value), buf, sz))
-  {
-    valueString->Set(buf);
-    return true;
-  }
-  return false;
+  // The plugin writes into the full buffer and the text is cut afterwards: a capacity of
+  // maxNumChars would cost the terminator a character, let the plugin split a UTF-8
+  // sequence, and turn a negative maxNumChars into a huge capacity.
+  std::string text;
+  if (!_info->valueToText(value, text)) return false;
+  if (maxNumChars >= 0) truncateUTF8(text, (size_t)maxNumChars);
+  valueString->Set(text.c_str());
+  return true;
 }
 bool AAX_ClapParamDisplayDelegate::StringToValue(const AAX_CString &valueString, double *value) const
 {
-  auto i = _info.get();
-  return i->_ext_params->text_to_value(i->_plugin, i->_clap_param_info.id, valueString.Get(), value);
+  return _info->textToValue(valueString.Get(), value);
 }

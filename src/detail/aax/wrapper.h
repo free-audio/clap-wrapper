@@ -39,6 +39,7 @@
 
 // Wrapper
 #include "detail/os/osutil.h"
+#include "detail/shared/spinlock.h"
 #include "detail/clap/automation.h"
 #include "clap_proxy.h"
 #include "parameter.h"
@@ -91,6 +92,9 @@ class AAXProcessAdapter
   void flush();
 
  private:
+  // moves the host's queued parameter changes into _events
+  void drainParameterQueue();
+
   // the plugin
   const clap_plugin_t *_plugin = nullptr;
   const clap_plugin_params_t *_ext_param = nullptr;
@@ -302,6 +306,9 @@ class ClapAsAAX : public AAX_CEffectParameters,
   std::atomic<bool> _processing{false};
   std::atomic<bool> _wants_on_main_thread = false;
   std::atomic<bool> _flushRequested = false;
+  // CLAP forbids params.flush() concurrently with process(); also guards the
+  // reading side of _paramsToProcess
+  ClapWrapper::detail::shared::SpinLock _processOrFlushLock;
   uint32_t _latency = 0;
 
   std::unique_ptr<AAXProcessAdapter> _processAdapter;
@@ -331,4 +338,10 @@ class ClapAsAAX : public AAX_CEffectParameters,
   void onBeginEdit(clap_id id) override;
   void onPerformEdit(const clap_event_param_value_t *value) override;
   void onEndEdit(clap_id id) override;
+
+  // ends the touches of gestures the plugin left open
+  void releaseOpenGestures();
+  // [main-thread] sets the AAX parameters to the values the plugin holds, after it loaded a
+  // state or asked for a value rescan
+  void syncParameterValuesFromPlugin();
 };

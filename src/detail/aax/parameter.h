@@ -10,7 +10,10 @@
 #include <vector>
 #include <memory>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <limits>
+#include <mutex>
 
 // TODO: REmove
 #include "AAX_CLinearTaperDelegate.h"
@@ -19,27 +22,58 @@
 
 class ClapAsAAX;
 
+// Cuts text to at most maxBytes without splitting a UTF-8 sequence. AAX measures strings
+// in bytes (AAX_CString::Length()), and a limit kept in bytes holds in characters too.
+inline void truncateUTF8(std::string &text, size_t maxBytes)
+{
+  if (text.size() <= maxBytes) return;
+  // a continuation byte at the cut belongs to a sequence that does not fit whole
+  while (maxBytes > 0 && (static_cast<unsigned char>(text[maxBytes]) & 0xC0) == 0x80) --maxBytes;
+  text.resize(maxBytes);
+}
+
 typedef struct AAXWrappedParameterInfo
 {
-  AAXWrappedParameterInfo(const clap_plugin_t *plugin, const clap_param_info_t &ci,
-                          const std::string identifier)
-    : _plugin(plugin), _clap_param_info(ci), _aax_identifier(identifier)
+  AAXWrappedParameterInfo(const clap_plugin_t *plugin, const clap_plugin_params_t *ext_params,
+                          const clap_param_info_t &ci, const std::string identifier)
+    : _plugin(plugin), _ext_params(ext_params), _clap_param_info(ci), _aax_identifier(identifier)
   {
   }
   const clap_plugin_t *_plugin;
   const clap_plugin_params_t *_ext_params = nullptr;
   clap_param_info_t _clap_param_info;
   std::string _aax_identifier;  // someone has to keep the buffer
-  std::vector<AAX_CString> _names;
   int32_t _paramAAXIndex = 0;
 
+  // Pro Tools confirms every value the plugin posts through UpdateParameterNormalizedValue,
+  // with the same update source as a control surface. These two tell the confirmations
+  // apart from news. The audio thread (the plugin's edits) and host threads (changes for
+  // the plugin) both write them, so they are atomics.
+  // The plugin holds a gesture open on this parameter.
+  std::atomic<bool> _inGesture{false};
+  // The normalized value the plugin is known to hold, NaN while unknown.
+  std::atomic<double> _pluginValue{std::numeric_limits<double>::quiet_NaN()};
+
+  inline bool isReadOnly() const
+  {
+    return (_clap_param_info.flags & CLAP_PARAM_IS_READONLY) != 0;
+  }
+  // the host must not write a read-only parameter, so it has no automation to play back
   inline bool isAutomatable() const
   {
-    return _clap_param_info.flags & CLAP_PARAM_IS_AUTOMATABLE;
+    return (_clap_param_info.flags & CLAP_PARAM_IS_AUTOMATABLE) != 0 && !isReadOnly();
   }
+  // CLAP_PARAM_IS_BYPASS implies a stepped parameter
   inline bool isStepped() const
   {
-    return (_clap_param_info.flags & CLAP_PARAM_IS_STEPPED) != 0;
+    return (_clap_param_info.flags & (CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_BYPASS)) != 0;
+  }
+  // A stepped parameter covers every integer in [min, max], so min=0 max=1 is 2 steps.
+  inline uint32_t stepCount() const
+  {
+    const double steps =
+        std::floor(_clap_param_info.max_value) - std::ceil(_clap_param_info.min_value) + 1.0;
+    return (uint32_t)std::clamp(steps, 1.0, 2147483647.0);
   }
 
   // AAX hands us a normalized [0, 1]; CLAP wants a value in [min_value, max_value].
@@ -66,10 +100,39 @@ typedef struct AAXWrappedParameterInfo
     return std::clamp((v - _clap_param_info.min_value) / range, 0.0, 1.0);
   }
 
+  // Whether two normalized values are the same value to the plugin. A host may carry a
+  // value as a float, so continuous values compare within a tolerance.
+  inline bool sameValue(double a, double b) const
+  {
+    if (isStepped()) return asClapValue(a) == asClapValue(b);
+    return std::fabs(a - b) <= 1e-7;
+  }
+  inline bool pluginHolds(double aaxvalue) const
+  {
+    const double known = _pluginValue.load();
+    return !std::isnan(known) && sameValue(aaxvalue, known);
+  }
+
+  // The plugin's text for a normalized value, and the normalized value for a text.
+  bool valueToText(double aaxvalue, std::string &text) const;
+  bool textToValue(const char *text, double *aaxvalue) const;
+
+  // The full name, and the longest of the names that has at most maxLength bytes (a
+  // negative maxLength sets no limit). The host asks from its own threads while a
+  // rescan on the main thread may replace the names, hence the lock.
+  std::string fullName() const;
+  std::string nameOfLength(int32_t maxLength) const;
+  void setNames(std::vector<AAX_CString> names);
+
+ private:
+  mutable std::mutex _namesLock;
+  std::vector<AAX_CString> _names;  // the full name first
+
 } AAXWrappedParameterInfo_t;
 
 // we only know doubles:
 // the AAX_ClapParamDisplayDelegate will allow the translation between doubles and text values.
+// The parameter's taper is linear over [0, 1], so the values seen here are the normalized ones.
 class AAX_ClapParamDisplayDelegate : public AAX_IDisplayDelegate<double>
 {
  public:
