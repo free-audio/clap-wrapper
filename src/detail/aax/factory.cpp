@@ -5,10 +5,23 @@
 
 namespace CLAPAAX
 {
-// Intentionally never destroyed - see the note in wrapasvst3_entry.cpp: at
+namespace
+{
+// Created on first use, not at static initialisation: in a binary that carries its own
+// clap_entry the constructor runs the plugin's init() and factory, which must not happen
+// under the Windows loader lock or as a dyld initializer.
+//
+// Never destroyed by a static destructor - see the note in wrapasvst3_entry.cpp: at
 // process exit the hosted .clap is finalized before this binary, so calling
 // clap_entry.deinit() from a static destructor aborts the host.
-static Clap::Library &gClapLibrary = *new Clap::Library();
+Clap::Library *gClapLibrary = nullptr;
+
+Clap::Library &clapLibrary()
+{
+  if (!gClapLibrary) gClapLibrary = new Clap::Library();
+  return *gClapLibrary;
+}
+}  // namespace
 
 bool findPlugin(Clap::Library &lib, const std::string &pluginfilename)
 {
@@ -63,18 +76,19 @@ bool findPlugin(Clap::Library &lib, const std::string &pluginfilename)
 Clap::Library *guarantee_clap()
 {
 #if 1
+  auto &lib = clapLibrary();
   // if there is no ClapLibrary yet
-  if (!gClapLibrary._pluginFactory)
+  if (!lib._pluginFactory)
   {
     // if this binary does not already contain a CLAP entrypoint
-    if (!gClapLibrary.hasEntryPoint())
+    if (!lib.hasEntryPoint())
     {
       // try to find a clap which filename stem matches our own
       auto kx = os::getParentFolderName();
       auto plugname = os::getBinaryName();
       plugname.append(".clap");
 
-      if (!findPlugin(gClapLibrary, plugname))
+      if (!findPlugin(lib, plugname))
       {
         return nullptr;
       }
@@ -84,21 +98,21 @@ Clap::Library *guarantee_clap()
       LOGDETAIL("detected entrypoint in this binary");
     }
   }
-  if (gClapLibrary.plugins.empty())
+  if (lib.plugins.empty())
   {
     // with no plugins there is nothing to do..
     LOGINFO("no plugin has been found");
     return nullptr;
   }
 
-  if (!clap_version_is_compatible(gClapLibrary.plugins[0]->clap_version))
+  if (!clap_version_is_compatible(lib.plugins[0]->clap_version))
   {
     // CLAP version is not compatible -> eject
     LOGINFO("CLAP version is not compatible");
     return nullptr;
   }
 #endif
-  return &gClapLibrary;
+  return &lib;
 }
 
 }  // namespace CLAPAAX
