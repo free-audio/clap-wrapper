@@ -254,11 +254,6 @@ static void DescribeAlgorithmComponent(AAX_IComponentDescriptor *outDesc,
   err = properties->AddProperty(AAX_eProperty_CanBypass, true);
   // err = properties->AddProperty(AAX_eProperty_UsesClientGUI, true);  // true means that it uses auto-GUI by the host, CLAPs have their own UI
 
-  err = properties->AddProperty(AAX_eProperty_RequiresChunkCallsOnMainThread,
-                                true);  // for the CLAP this is mandatory
-  err = properties->AddProperty(AAX_eProperty_Constraint_Topology,
-                                AAX_eConstraintTopology_Monolithic);  // no separate UI and DSP
-
   // Stem format -specific properties
   err = properties->AddProperty(AAX_eProperty_InputStemFormat, stemformat.format_in);
   err = properties->AddProperty(AAX_eProperty_OutputStemFormat, stemformat.format_out);
@@ -346,6 +341,17 @@ static AAX_Result DescribeEffectFromClap(AAX_IEffectDescriptor *outDescriptor,
   {  // , or derive from feature string
     err = outDescriptor->AddCategory(clapCategoriesToAAX(clapDescriptor->features));
   }
+
+  // The SDK reads these two from the effect descriptor; in a ProcessProc's
+  // property map they are not applied.
+  AAX_IPropertyMap *const effectProperties = outDescriptor->NewPropertyMap();
+  if (!effectProperties) err = AAX_ERROR_NULL_OBJECT;
+  // clap.state is [main-thread]
+  err = effectProperties->AddProperty(AAX_eProperty_RequiresChunkCallsOnMainThread, true);
+  // no separate UI and DSP
+  err = effectProperties->AddProperty(AAX_eProperty_Constraint_Topology,
+                                      AAX_eConstraintTopology_Monolithic);
+  err = outDescriptor->SetProperties(effectProperties);
 
   // Effect components
 
@@ -871,11 +877,14 @@ AAX_Result ClapAsAAX::GetChunkSize(AAX_CTypeID iChunkID, uint32_t *oSize) const
   // This method is invoked every time a chunk is saved, therefore it is possible to have dynamically sized chunks.
   // However, note that each call to GetChunkSize() will correspond to a following call to GetChunk().
   // The chunk provided in GetChunk() must have the same size as the size provided by GetChunkSize().
+  // So GetChunk() copies the snapshot taken here, which nothing else writes to.
 
-  _state.clear();
-  if (_plugin->_ext._state->save(_plugin->_plugin, _state))
+  std::lock_guard<std::mutex> lock(_chunkLock);
+  _savedState.clear();
+  _savedStateValid = _plugin->_ext._state->save(_plugin->_plugin, _savedState);
+  if (_savedStateValid)
   {
-    *oSize = static_cast<uint32_t>(_state.size());
+    *oSize = static_cast<uint32_t>(_savedState.size());
     return AAX_SUCCESS;
   }
 
@@ -896,11 +905,15 @@ AAX_Result ClapAsAAX::GetChunk(AAX_CTypeID iChunkID, AAX_SPlugInChunk *oChunk) c
   if (iChunkID != CLAP_STATE_CHUNK_ID || !hasClapState())
     return AAX_CEffectParameters::GetChunk(iChunkID, oChunk);
 
+  std::lock_guard<std::mutex> lock(_chunkLock);
+  // the host sized oChunk from GetChunkSize(); without its snapshot there is nothing that fits
+  if (!_savedStateValid) return AAX_ERROR_INCORRECT_CHUNK_SIZE;
+
   oChunk->fVersion = 1;
   memset(oChunk->fName, 0, 32);  //Just in case, lets make sure unused chars are null.
   memcpy(oChunk->fName, "clap-as-aax-state", 11);
-  oChunk->fSize = (int32_t)_state.size();
-  memcpy(oChunk->fData, _state.data(), _state.size());
+  oChunk->fSize = (int32_t)_savedState.size();
+  memcpy(oChunk->fData, _savedState.data(), _savedState.size());
 
   return AAX_SUCCESS;
 }
@@ -909,7 +922,9 @@ AAX_Result ClapAsAAX::SetChunk(AAX_CTypeID iChunkID, const AAX_SPlugInChunk *iCh
 {
   if (iChunkID != CLAP_STATE_CHUNK_ID || !hasClapState())
     return AAX_CEffectParameters::SetChunk(iChunkID, iChunk);
+  if (iChunk->fSize < 0) return AAX_ERROR_MALFORMED_CHUNK;
 
+  std::lock_guard<std::mutex> lock(_chunkLock);
   {
     // clear() moves the reading end, which process() and flush() own under this lock
     ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);

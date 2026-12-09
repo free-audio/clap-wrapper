@@ -300,7 +300,13 @@ class ClapAsAAX : public AAX_CEffectParameters,
 
   AAX_IController *_aax_ctrl = nullptr;
 
-  mutable Clap::StateMemento _state;
+  // The chunk calls may come from several threads; _chunkLock serialises them.
+  // _savedState is what GetChunkSize() measured and GetChunk() copies, _state
+  // the chunk SetChunk() loads from.
+  mutable std::mutex _chunkLock;
+  mutable Clap::StateMemento _savedState;
+  mutable bool _savedStateValid = false;
+  Clap::StateMemento _state;
 
   std::atomic<bool> _activated{false};
   std::atomic<bool> _processing{false};
