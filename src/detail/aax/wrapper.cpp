@@ -727,6 +727,13 @@ AAX_Result ClapAsAAX::GetParameterNumberOfSteps(AAX_CParamID iParameterID, int32
 AAX_Result ClapAsAAX::GetParameterValueString(AAX_CParamID iParameterID, AAX_IString *oValueString,
                                               int32_t iMaxLength) const
 {
+  // the base class loses iMaxLength on its way through AAX_CParameter::GetValueString()
+  const AAX_IParameter *param = mParameterManager.GetParameterByID(iParameterID);
+  if (param && _parameterMap.count(iParameterID) != 0)
+  {
+    return GetParameterStringFromValue(iParameterID, param->GetNormalizedValue(), oValueString,
+                                       iMaxLength);
+  }
   return AAX_CEffectParameters::GetParameterValueString(iParameterID, oValueString, iMaxLength);
 }
 
@@ -746,19 +753,15 @@ AAX_Result ClapAsAAX::GetParameterStringFromValue(AAX_CParamID iParameterID, dou
                                                   AAX_IString *valueString, int32_t maxLength) const
 {
   auto n = this->_parameterMap.find(iParameterID);
-  if (n != _parameterMap.end())
-  {
-    char flomf[256];
-    if (this->_plugin->_ext._params->value_to_text(_plugin->_plugin, n->second->_clap_param_info.id,
-                                                   n->second->asClapValue(value), flomf, sizeof(flomf)))
-    {
-      *valueString = flomf;
-      return AAX_SUCCESS;
-    }
-    else
-      return AAX_ERROR_INVALID_STRING_CONVERSION;
-  }
-  return AAX_ERROR_INVALID_PARAMETER_ID;
+  if (n == _parameterMap.end()) return AAX_ERROR_INVALID_PARAMETER_ID;
+  if (!valueString) return AAX_ERROR_NULL_ARGUMENT;
+
+  std::string text;
+  if (!n->second->valueToText(value, text)) return AAX_ERROR_INVALID_STRING_CONVERSION;
+  // the host has room for maxLength; a negative one sets no limit
+  if (maxLength >= 0) truncateUTF8(text, (size_t)maxLength);
+  valueString->Set(text.c_str());
+  return AAX_SUCCESS;
 }
 
 AAX_Result ClapAsAAX::GetParameterName(AAX_CParamID iParameterID, AAX_IString *oName) const
@@ -766,7 +769,7 @@ AAX_Result ClapAsAAX::GetParameterName(AAX_CParamID iParameterID, AAX_IString *o
   auto n = this->_parameterMap.find(iParameterID);
   if (n != _parameterMap.end())
   {
-    *oName = n->second->_names.front();
+    oName->Set(n->second->fullName().c_str());
     return AAX_SUCCESS;
   }
   *oName = "wrongid?";
@@ -776,27 +779,12 @@ AAX_Result ClapAsAAX::GetParameterName(AAX_CParamID iParameterID, AAX_IString *o
 AAX_Result ClapAsAAX::GetParameterNameOfLength(AAX_CParamID iParameterID, AAX_IString *oName,
                                                int32_t iNameLength) const
 {
-  AAX_Result aResult = AAX_ERROR_INVALID_STRING_CONVERSION;
-  const uint32_t namelen = (uint32_t)iNameLength;
-
   auto n = this->_parameterMap.find(iParameterID);
-  if (n != _parameterMap.end())
-  {
-    auto &names = n->second->_names;
-    const AAX_CString *result = &names.back();
-    for (auto i = names.rbegin(); i != names.rend(); ++i)
-    {
-      if (i->Length() > namelen)
-      {
-        oName->Set(result->StdString().c_str());
-        return AAX_SUCCESS;
-      }
-      result = &(*i);
-    }
-    oName->Set(result->StdString().c_str());
-    return AAX_SUCCESS;
-  }
-  return aResult;
+  if (n == _parameterMap.end()) return AAX_ERROR_INVALID_STRING_CONVERSION;
+
+  // iNameLength characters or fewer, whatever names the plugin's name yields
+  oName->Set(n->second->nameOfLength(iNameLength).c_str());
+  return AAX_SUCCESS;
 }
 
 AAX_Result ClapAsAAX::UpdateParameterNormalizedValue(AAX_CParamID iParameterID, double iValue,

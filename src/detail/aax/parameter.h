@@ -19,6 +19,16 @@
 
 class ClapAsAAX;
 
+// Cuts text to at most maxBytes without splitting a UTF-8 sequence. AAX measures strings
+// in bytes (AAX_CString::Length()), and a limit kept in bytes holds in characters too.
+inline void truncateUTF8(std::string &text, size_t maxBytes)
+{
+  if (text.size() <= maxBytes) return;
+  // a continuation byte at the cut belongs to a sequence that does not fit whole
+  while (maxBytes > 0 && (static_cast<unsigned char>(text[maxBytes]) & 0xC0) == 0x80) --maxBytes;
+  text.resize(maxBytes);
+}
+
 typedef struct AAXWrappedParameterInfo
 {
   AAXWrappedParameterInfo(const clap_plugin_t *plugin, const clap_plugin_params_t *ext_params,
@@ -69,6 +79,11 @@ typedef struct AAXWrappedParameterInfo
   // The plugin's text for a normalized value, and the normalized value for a text.
   bool valueToText(double aaxvalue, std::string &text) const;
   bool textToValue(const char *text, double *aaxvalue) const;
+
+  // The full name, and the longest of the names that has at most maxLength bytes (a
+  // negative maxLength sets no limit).
+  std::string fullName() const;
+  std::string nameOfLength(int32_t maxLength) const;
 
 } AAXWrappedParameterInfo_t;
 

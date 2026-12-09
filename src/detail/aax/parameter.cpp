@@ -27,6 +27,37 @@ bool AAXWrappedParameterInfo::textToValue(const char *text, double *aaxvalue) co
   return true;
 }
 
+std::string AAXWrappedParameterInfo::fullName() const
+{
+  return _names.empty() ? std::string(_clap_param_info.name) : _names.front().StdString();
+}
+
+std::string AAXWrappedParameterInfo::nameOfLength(int32_t maxLength) const
+{
+  if (maxLength < 0 || _names.empty())
+  {
+    std::string name = fullName();
+    if (maxLength >= 0) truncateUTF8(name, (size_t)maxLength);
+    return name;
+  }
+
+  // the longest that fits; the order of the names is not relied upon
+  const size_t limit = (size_t)maxLength;
+  const AAX_CString *best = nullptr;
+  const AAX_CString *shortest = nullptr;
+  for (const auto &n : _names)
+  {
+    if (!shortest || n.Length() < shortest->Length()) shortest = &n;
+    if (n.Length() <= limit && (!best || n.Length() > best->Length())) best = &n;
+  }
+  if (best) return best->StdString();
+
+  // none fits, and the host allows no more than maxLength
+  std::string name = shortest->StdString();
+  truncateUTF8(name, limit);
+  return name;
+}
+
 AAX_ClapParamDisplayDelegate::AAX_ClapParamDisplayDelegate(
     std::shared_ptr<AAXWrappedParameterInfo_t> info)
   : AAX_IDisplayDelegate<double>(), _info(info)
@@ -48,17 +79,14 @@ bool AAX_ClapParamDisplayDelegate::ValueToString(double value, AAX_CString *valu
 bool AAX_ClapParamDisplayDelegate::ValueToString(double value, int32_t maxNumChars,
                                                  AAX_CString *valueString) const
 {
-  auto i = _info.get();
-  if (!i->_ext_params) return false;
-  char buf[101];
-  int32_t sz = 100;
-  if (maxNumChars < 100) sz = maxNumChars;
-  if (i->_ext_params->value_to_text(i->_plugin, i->_clap_param_info.id, i->asClapValue(value), buf, sz))
-  {
-    valueString->Set(buf);
-    return true;
-  }
-  return false;
+  // The plugin writes into the full buffer and the text is cut afterwards: a capacity of
+  // maxNumChars would cost the terminator a character, let the plugin split a UTF-8
+  // sequence, and turn a negative maxNumChars into a huge capacity.
+  std::string text;
+  if (!_info->valueToText(value, text)) return false;
+  if (maxNumChars >= 0) truncateUTF8(text, (size_t)maxNumChars);
+  valueString->Set(text.c_str());
+  return true;
 }
 bool AAX_ClapParamDisplayDelegate::StringToValue(const AAX_CString &valueString, double *value) const
 {
