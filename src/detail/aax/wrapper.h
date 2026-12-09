@@ -332,6 +332,9 @@ class ClapAsAAX : public AAX_CEffectParameters,
   std::string _predetermined_effectid;
   int _predetermined_busconfig = 0;
 
+  // the chunk is the plugin's clap.state, not the base class's parameter chunk
+  bool hasClapState() const;
+
   // from Clap::IAutomation
   std::vector<clap_id> _gesturedparameters;
 

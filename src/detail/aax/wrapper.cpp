@@ -562,7 +562,10 @@ AAX_Result ClapAsAAX::EffectInit()
   if (AAX_SUCCESS == _aax_ctrl->GetHostName(&hostname)) _underlying_hostname = hostname.StdString();
 
   _library = CLAPAAX::guarantee_clap();
-  _plugin = Clap::Plugin::createInstance(_library->_pluginFactory, m.StdString(), this);
+  if (_library)
+  {
+    _plugin = Clap::Plugin::createInstance(_library->_pluginFactory, m.StdString(), this);
+  }
 
   if (_plugin)
   {
@@ -637,6 +640,17 @@ AAX_Result ClapAsAAX::EffectInit()
       // set signallatency
       _aax_ctrl->SetSignalLatency(0);
     }
+    else
+    {
+      _plugin.reset();
+    }
+  }
+
+  if (!_plugin)
+  {
+    // Pro Tools does not create an instance whose EffectInit() failed
+    LOGINFO("[ERROR] plugin '{}' could not be created", m.StdString());
+    return AAX_ERROR_NOT_INITIALIZED;
   }
   AAX_ASSERT(_activated == false);
   return AAX_SUCCESS;
@@ -820,16 +834,25 @@ AAX_Result ClapAsAAX::UpdateParameterNormalizedValue(AAX_CParamID iParameterID, 
 
 static const AAX_CTypeID CLAP_STATE_CHUNK_ID = 'clap';
 
+bool ClapAsAAX::hasClapState() const
+{
+  // Without clap.state the base class's chunk of the AAX parameter values
+  // stands in for it: that still restores every parameter.
+  return _plugin && _plugin->_ext._state;
+}
+
 AAX_Result ClapAsAAX::GetNumberOfChunks(int32_t *oNumChunks) const
 {
-  // TODO: Return 1 (and only 1) chunk
-  // return AAX_CEffectParameters::GetNumberOfChunks(oNumChunks);
+  if (!hasClapState()) return AAX_CEffectParameters::GetNumberOfChunks(oNumChunks);
+
   *oNumChunks = 1;
   return AAX_SUCCESS;
 }
 
 AAX_Result ClapAsAAX::GetChunkIDFromIndex(int32_t iIndex, AAX_CTypeID *oChunkID) const
 {
+  if (!hasClapState()) return AAX_CEffectParameters::GetChunkIDFromIndex(iIndex, oChunkID);
+
   if (iIndex != 0)
   {
     *oChunkID = AAX_CTypeID(0);
@@ -842,7 +865,8 @@ AAX_Result ClapAsAAX::GetChunkIDFromIndex(int32_t iIndex, AAX_CTypeID *oChunkID)
 
 AAX_Result ClapAsAAX::GetChunkSize(AAX_CTypeID iChunkID, uint32_t *oSize) const
 {
-  if (iChunkID != CLAP_STATE_CHUNK_ID) return AAX_ERROR_INVALID_CHUNK_ID;
+  if (iChunkID != CLAP_STATE_CHUNK_ID || !hasClapState())
+    return AAX_CEffectParameters::GetChunkSize(iChunkID, oSize);
 
   // This method is invoked every time a chunk is saved, therefore it is possible to have dynamically sized chunks.
   // However, note that each call to GetChunkSize() will correspond to a following call to GetChunk().
@@ -869,7 +893,8 @@ AAX_Result ClapAsAAX::GetChunk(AAX_CTypeID iChunkID, AAX_SPlugInChunk *oChunk) c
   // AAX_SPlugInChunk::fName (Optional)
   // AAX_SPlugInChunk::fSize (Data size only)
 
-  if (iChunkID != CLAP_STATE_CHUNK_ID) return AAX_ERROR_INVALID_CHUNK_ID;
+  if (iChunkID != CLAP_STATE_CHUNK_ID || !hasClapState())
+    return AAX_CEffectParameters::GetChunk(iChunkID, oChunk);
 
   oChunk->fVersion = 1;
   memset(oChunk->fName, 0, 32);  //Just in case, lets make sure unused chars are null.
@@ -882,7 +907,8 @@ AAX_Result ClapAsAAX::GetChunk(AAX_CTypeID iChunkID, AAX_SPlugInChunk *oChunk) c
 
 AAX_Result ClapAsAAX::SetChunk(AAX_CTypeID iChunkID, const AAX_SPlugInChunk *iChunk)
 {
-  if (iChunkID != CLAP_STATE_CHUNK_ID) return AAX_ERROR_INVALID_CHUNK_ID;
+  if (iChunkID != CLAP_STATE_CHUNK_ID || !hasClapState())
+    return AAX_CEffectParameters::SetChunk(iChunkID, iChunk);
 
   {
     // clear() moves the reading end, which process() and flush() own under this lock
@@ -1182,6 +1208,7 @@ bool ClapAsAAX::gui_request_hide()
 
 void ClapAsAAX::latency_changed()
 {
+  if (!_plugin || !_plugin->_ext._latency || !_aax_ctrl) return;
   _aax_ctrl->SetSignalLatency(_plugin->_ext._latency->get(_plugin->_plugin));
   // will be signalled from the host with a latency notification
   // see AAX_eNotificationEvent_SignalLatencyChanged
@@ -1295,6 +1322,8 @@ void ClapAsAAX::request_callback()
 
 void ClapAsAAX::onIdle()
 {
+  if (!_plugin) return;
+
   if (_flushRequested.exchange(false))
   {
     // Never next to process(). A render that is running now does not
@@ -1323,6 +1352,8 @@ void ClapAsAAX::onIdle()
 
 bool ClapAsAAX::activatePlugin()
 {
+  if (!_plugin) return false;
+
   if (!_activated)
   {
     _gesturedparameters.reserve(8192);
@@ -1363,9 +1394,9 @@ bool ClapAsAAX::activatePlugin()
       return false;
     }
 
-    // pass latency when activated
+    // pass latency when activated; a plugin without clap.latency has none
     auto scope = _plugin->AlwaysMainThread();
-    auto newlatency = _plugin->_ext._latency->get(_plugin->_plugin);
+    auto newlatency = _plugin->_ext._latency ? _plugin->_ext._latency->get(_plugin->_plugin) : 0;
     if (newlatency != _latency)
     {
       _latency = newlatency;
