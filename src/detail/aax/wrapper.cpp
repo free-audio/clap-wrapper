@@ -823,6 +823,8 @@ AAX_Result ClapAsAAX::UpdateParameterNormalizedValue(AAX_CParamID iParameterID, 
 
   _paramsToProcess.push(
       {ptr->_clap_param_info.id, ptr->asClapValue(iValue), ptr->_clap_param_info.cookie});
+  // the next render takes it; while Pro Tools pauses the plugin, a flush does
+  _flushRequested.store(true);
 
   // calling the base class makes sure that things like numParameterChanges are being updated
   return AAX_CEffectParameters::UpdateParameterNormalizedValue(iParameterID, iValue, iSource);
@@ -894,7 +896,11 @@ AAX_Result ClapAsAAX::SetChunk(AAX_CTypeID iChunkID, const AAX_SPlugInChunk *iCh
 {
   if (iChunkID != CLAP_STATE_CHUNK_ID) return AAX_ERROR_INVALID_CHUNK_ID;
 
-  _paramsToProcess.clear();
+  {
+    // clear() moves the reading end, which process() and flush() own under this lock
+    ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
+    _paramsToProcess.clear();
+  }
 
   auto data = (const uint8_t *)(iChunk->fData);
   _state.setData(data, iChunk->fSize);
@@ -1222,8 +1228,19 @@ void ClapAsAAX::onIdle()
 {
   if (_flushRequested.exchange(false))
   {
-    auto fo = _plugin->AlwaysMainThread();
-    if (_processAdapter) _processAdapter->flush();
+    // Never next to process(). A render that is running now does not
+    // necessarily carry everything, so ask again on the next tick.
+    std::unique_lock<ClapWrapper::detail::shared::SpinLock> lock(_processOrFlushLock, std::try_to_lock);
+    if (!lock.owns_lock())
+    {
+      _flushRequested.store(true);
+    }
+    else if (_processAdapter)
+    {
+      // an active plugin is flushed on the audio thread, which this stands in for
+      auto fo = _activated ? _plugin->AlwaysAudioThread() : _plugin->AlwaysMainThread();
+      _processAdapter->flush();
+    }
   }
 
   // process requests etc. on mainthread etc.
