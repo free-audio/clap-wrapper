@@ -1085,14 +1085,16 @@ void ClapAsAAX::setupParameters(const clap_plugin_t *plugin, const clap_plugin_p
     clap_param_info info;
     if (params->get_info(plugin, i, &info))
     {
-      if (info.flags & CLAP_PARAM_IS_HIDDEN) continue;
+      // Pro Tools' bypass button drives the parameter that has the SDK's master bypass id
+      // (AAX_CEffectParameters::GetMasterBypassParameter()); the first bypass gets it, even
+      // a hidden one, which a plugin may hide because the host has a button for it.
+      const bool isMasterBypass = (info.flags & CLAP_PARAM_IS_BYPASS) && !hasMasterBypass;
+      if ((info.flags & CLAP_PARAM_IS_HIDDEN) && !isMasterBypass) continue;
 
       const std::string paramname = parameterName(info);
 
-      // Pro Tools' bypass button drives the parameter that has the SDK's master bypass id
-      // (AAX_CEffectParameters::GetMasterBypassParameter()); the first bypass gets it.
       std::string id;
-      if ((info.flags & CLAP_PARAM_IS_BYPASS) && !hasMasterBypass)
+      if (isMasterBypass)
       {
         id = cDefaultMasterBypassID;
         hasMasterBypass = true;
