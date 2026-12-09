@@ -340,9 +340,20 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
     // create a temporary plugin instance ------------------
     auto *tmpplug =
         factory->_pluginFactory->create_plugin(factory->_pluginFactory, &microhost, pdesc->id);
+    if (!tmpplug)
+    {
+      LOGINFO("plugin '{}' could not be created for the scan", pdesc->id);
+      return result;
+    }
+    // a plugin whose init() fails may only be destroyed
+    if (!tmpplug->init(tmpplug))
+    {
+      LOGINFO("plugin '{}' failed to initialize for the scan", pdesc->id);
+      tmpplug->destroy(tmpplug);
+      return result;
+    }
     try
     {
-      tmpplug->init(tmpplug);
       auto ext_aud = (clap_plugin_audio_ports *)(tmpplug->get_extension(tmpplug, CLAP_EXT_AUDIO_PORTS));
       auto ext_cap = (clap_plugin_configurable_audio_ports_t *)(tmpplug->get_extension(
           tmpplug, CLAP_EXT_CONFIGURABLE_AUDIO_PORTS));
