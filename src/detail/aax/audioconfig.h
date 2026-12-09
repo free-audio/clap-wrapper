@@ -32,8 +32,26 @@ struct plugin_bus_info_t
   bool has_midi_out = false;
   std::string midi_in_name;
   std::string midi_out_name;
+  // the note port the MIDI input node feeds, and whether it prefers MIDI to CLAP notes
+  uint16_t midi_in_port_index = 0;
+  bool midi_in_prefers_midi = true;
 };
 
 plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index);
+
+// Decides which local MIDI nodes the component of a plugin registers: those the
+// aax-info extension names, or else one per direction for the first note port
+// that speaks the MIDI dialect. Only these are MIDI nodes at process time; the
+// descriptor fills the other node fields with placeholder private data.
+void getMidiNodes(const clap_plugin_info_as_aax_t *aaxinfo, const clap_plugin_t *plugin,
+                  const clap_plugin_note_ports_t *noteports, plugin_bus_info_t &result);
+
+// the aax-info the factory has for a plugin, or nullptr
+const clap_plugin_info_as_aax_t *getAAXInfo(const Clap::Library *library, const char *pluginid);
+
+// Fills a request that gives a port the layout of an AAX stem format. The scan
+// probes with it and EffectInit applies with it, so both ask the plugin the same.
+void buildStemRequest(clap_audio_port_configuration_request &req, bool is_input, uint32_t port_index,
+                      uint32_t aaxStemformat);
 
 }  // namespace CLAPAAX

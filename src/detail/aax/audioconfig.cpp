@@ -147,6 +147,108 @@ static sAAXStemIndexToClapMap_t aaxchannelmaps[] = {
     {"9_1_6", AAX_eStemFormat_9_1_6, aax2clap_9_1_6, sizeof(aax2clap_9_1_6)},
 };
 
+void buildStemRequest(clap_audio_port_configuration_request &req, bool is_input, uint32_t port_index,
+                      uint32_t aaxStemformat)
+{
+  req.is_input = is_input;
+  req.port_index = port_index;
+  req.channel_count = AAX_STEM_FORMAT_CHANNEL_COUNT(aaxStemformat);
+  req.port_type = nullptr;  // unspecified, for a stem the table below does not know
+  req.port_details = nullptr;
+  switch (req.channel_count)
+  {
+    case 1:
+      req.port_type = CLAP_PORT_MONO;
+      break;
+    case 2:
+      req.port_type = CLAP_PORT_STEREO;
+      break;
+    default:
+      for (const auto &m : aaxchannelmaps)
+      {
+        if (m.aaxStemformat == aaxStemformat)
+        {
+          req.port_type = CLAP_PORT_SURROUND;
+          req.port_details = m.clapmap;
+          break;
+        }
+      }
+      break;
+  }
+}
+
+// Only the main ports follow the stem: the component declares no side-chain or
+// aux stems, so the host has no buffers for any other port, and CLAP leaves a
+// port that no request names as it is.
+static bool canApplyStems(const clap_plugin_configurable_audio_ports_t *ext, const clap_plugin_t *plugin,
+                          bool hasInput, bool hasOutput, uint32_t stemIn, uint32_t stemOut)
+{
+  clap_audio_port_configuration_request requests[2];
+  uint32_t n = 0;
+  if (hasInput) buildStemRequest(requests[n++], true, 0, stemIn);
+  if (hasOutput) buildStemRequest(requests[n++], false, 0, stemOut);
+  return n > 0 && ext->can_apply_configuration(plugin, requests, n);
+}
+
+void getMidiNodes(const clap_plugin_info_as_aax_t *aaxinfo, const clap_plugin_t *plugin,
+                  const clap_plugin_note_ports_t *noteports, plugin_bus_info_t &result)
+{
+  result.has_midi_in = false;
+  result.has_midi_out = false;
+  if (aaxinfo)
+  {
+    result.has_midi_in = aaxinfo->midi_in_name != nullptr;
+    result.has_midi_out = aaxinfo->midi_out_name != nullptr;
+    if (result.has_midi_in) result.midi_in_name = aaxinfo->midi_in_name;
+    if (result.has_midi_out) result.midi_out_name = aaxinfo->midi_out_name;
+  }
+  if (!plugin || !noteports) return;
+
+  clap_note_port_info_t info;
+  bool found = false;
+  const uint32_t numIn = noteports->count(plugin, true);
+  for (uint32_t i = 0; i < numIn && !found; ++i)
+  {
+    if (noteports->get(plugin, i, true, &info) && (info.supported_dialects & CLAP_NOTE_DIALECT_MIDI))
+    {
+      found = true;
+      result.midi_in_port_index = (uint16_t)i;
+      result.midi_in_prefers_midi = (info.preferred_dialect & CLAP_NOTE_DIALECT_MIDI) != 0;
+      if (!aaxinfo)
+      {
+        result.has_midi_in = true;
+        result.midi_in_name = info.name;
+      }
+    }
+  }
+  // a node the aax-info names for a plugin without a MIDI note port feeds port 0
+  if (!found && numIn > 0 && noteports->get(plugin, 0, true, &info))
+  {
+    result.midi_in_prefers_midi = (info.preferred_dialect & CLAP_NOTE_DIALECT_MIDI) != 0;
+  }
+
+  if (aaxinfo) return;
+  const uint32_t numOut = noteports->count(plugin, false);
+  for (uint32_t i = 0; i < numOut && !result.has_midi_out; ++i)
+  {
+    if (noteports->get(plugin, i, false, &info) && (info.supported_dialects & CLAP_NOTE_DIALECT_MIDI))
+    {
+      result.has_midi_out = true;
+      result.midi_out_name = info.name;
+    }
+  }
+}
+
+const clap_plugin_info_as_aax_t *getAAXInfo(const Clap::Library *library, const char *pluginid)
+{
+  if (!library || !pluginid) return nullptr;
+  for (uint32_t i = 0; i < (uint32_t)library->plugins.size(); ++i)
+  {
+    if (!strcmp(library->plugins[i]->id, pluginid)) return library->get_aax_info(i);
+  }
+  return nullptr;
+}
+
 // this function retrieves a list of available bus configurations that a plugin supports
 // when the
 plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
@@ -162,8 +264,6 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
   }
   // -------------------------------------------------------------------------
 
-  using configrequests_t = std::vector<clap_audio_port_configuration_request>;
-
   if (plug_aax_info)
   {
     uint32_t N = plug_aax_info->get_num_stem_configs();
@@ -174,16 +274,7 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
       result.stemformats.push_back(
           {steminfo->name, steminfo->format_in, steminfo->format_out, steminfo->plugin_id});
     }
-    if (plug_aax_info->midi_in_name)
-    {
-      result.has_midi_in = true;
-      result.midi_in_name = plug_aax_info->midi_in_name;
-    }
-    if (plug_aax_info->midi_out_name)
-    {
-      result.has_midi_out = true;
-      result.midi_out_name = plug_aax_info->midi_out_name;
-    }
+    getMidiNodes(plug_aax_info, nullptr, nullptr, result);
     return result;
   }
 
@@ -234,77 +325,33 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
       auto ext_notes =
           (const clap_plugin_note_ports_t *)(tmpplug->get_extension(tmpplug, CLAP_EXT_NOTE_PORTS));
 
-      // build a bus setting ------------------
-      configrequests_t requests;
-      // bool standardconfig_is_mono_or_stereo = true;
-
       if (ext_aud)
       {
         if (ext_cap)
         {
-          // collect input and output definitions for each audio bus
-          // build a structure that reflects those busses and re use
-          // them the check of each stem formats.
+          const bool hasInput = ext_aud->count(tmpplug, true) > 0;
+          const bool hasOutput = ext_aud->count(tmpplug, false) > 0;
 
-          uint32_t numins = ext_aud->count(tmpplug, true);
-          uint32_t numout = ext_aud->count(tmpplug, false);
-          for (uint32_t i = 0; i < numins; ++i)
-          {
-            clap_audio_port_info_t info;
-            if (ext_aud->get(tmpplug, i, true, &info))
-            {
-              // {true, 0, 1, CLAP_PORT_MONO, nullptr},
-              requests.emplace_back(clap_audio_port_configuration_request{true, i, info.channel_count,
-                                                                          info.port_type, nullptr});
-            }
-          }
-          // collect output definition for each audio bus
-          for (uint32_t i = 0; i < numout; ++i)
-          {
-            clap_audio_port_info_t info;
-            if (ext_aud->get(tmpplug, i, true, &info))
-            {
-              // {false, 0, 1, CLAP_PORT_MONO, nullptr},
-              requests.emplace_back(clap_audio_port_configuration_request{false, i, info.channel_count,
-                                                                          info.port_type, nullptr});
-            }
-          }
-
-          // the config array is set, now go through the stem formats and check
-          // if their CLAP equivalents are valid.
+          // go through the stem formats and check if their CLAP equivalents are valid
           result.stemformats.clear();
           for (const auto &i : aaxchannelmaps)
           {
             // input and output have the same format
-            for (auto &c : requests)
-            {
-              // c.port_index and c.is_input is already set, now apply channel count and (optionally) surround channel map
-              c.channel_count = AAX_STEM_FORMAT_CHANNEL_COUNT(i.aaxStemformat);
-              switch (AAX_STEM_FORMAT_CHANNEL_COUNT(i.aaxStemformat))
-              {
-                case 1:
-                  c.port_type = CLAP_PORT_MONO;
-                  c.port_details = nullptr;
-                  break;
-                case 2:
-                  c.port_type = CLAP_PORT_STEREO;
-                  c.port_details = nullptr;
-                  break;
-                default:
-                  // assert(c.channel_count == i.mapsize);
-                  c.port_type = CLAP_PORT_SURROUND;
-                  c.port_details = i.clapmap;
-                  break;
-              }
-            }
-            // now check if the plugin accepts this
-            if (ext_cap->can_apply_configuration(tmpplug, &requests[0], (uint32_t)requests.size()))
+            if (canApplyStems(ext_cap, tmpplug, hasInput, hasOutput, i.aaxStemformat, i.aaxStemformat))
             {
               std::string configname = fmt::format("{}/{}", i.aaxStemformat, i.aaxStemformat);
 
               // if yes, push it to the list of working configurations
               result.stemformats.push_back({configname, i.aaxStemformat, i.aaxStemformat});
             }
+          }
+
+          // An effect with a stereo output on a mono track. The only asymmetric
+          // pair offered: every combination would clutter the host's plug-in menu.
+          const uint32_t mono = AAX_eStemFormat_Mono, stereo = AAX_eStemFormat_Stereo;
+          if (hasInput && hasOutput && canApplyStems(ext_cap, tmpplug, true, true, mono, stereo))
+          {
+            result.stemformats.push_back({fmt::format("{}/{}", mono, stereo), mono, stereo});
           }
         }
         else
@@ -317,7 +364,7 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
           uint32_t informat = 0, outformat = 0;
           if (numinputs > 0)
           {
-            ext_aud->get(tmpplug, 0, false, &p);
+            ext_aud->get(tmpplug, 0, true, &p);
             switch (p.channel_count)
             {
               case 1:
@@ -365,37 +412,7 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
       }
 
       // probe MIDI note port support
-      if (ext_notes)
-      {
-        uint32_t n_in = ext_notes->count(tmpplug, true);
-        for (uint32_t i = 0; i < n_in; ++i)
-        {
-          clap_note_port_info_t ninfo;
-          if (ext_notes->get(tmpplug, i, true, &ninfo))
-          {
-            if (ninfo.supported_dialects & CLAP_NOTE_DIALECT_MIDI)
-            {
-              result.has_midi_in = true;
-              result.midi_in_name = ninfo.name;
-              break;
-            }
-          }
-        }
-        uint32_t n_out = ext_notes->count(tmpplug, false);
-        for (uint32_t i = 0; i < n_out; ++i)
-        {
-          clap_note_port_info_t ninfo;
-          if (ext_notes->get(tmpplug, i, false, &ninfo))
-          {
-            if (ninfo.supported_dialects & CLAP_NOTE_DIALECT_MIDI)
-            {
-              result.has_midi_out = true;
-              result.midi_out_name = ninfo.name;
-              break;
-            }
-          }
-        }
-      }
+      getMidiNodes(nullptr, tmpplug, ext_notes, result);
 
       // Pure-MIDI plugin (no audio ports) with MIDI: Pro Tools MIDI-effect
       // plugins are audio components that pass audio through (see the AAX SDK's

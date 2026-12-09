@@ -2,6 +2,7 @@
 
 #include "wrapper.h"
 
+#include "AAX_IController.h"
 #include "AAX_MIDIUtilities.h"
 
 #include "../shared/midi_translation.h"
@@ -88,20 +89,11 @@ void AAXProcessAdapter::silenceOutputs(SAAX_Wrapper_AlgorithmicContext *context)
   if (!context->mAudioOutputs || !context->mNumSamples) return;
   const size_t bytes = sizeof(float) * (size_t)*(context->mNumSamples);
 
-  // The CLAP's own output ports, walked across the AAX channel array in the
-  // same order process() distributes the pointers.
-  uint32_t channel = 0;
-  for (uint32_t i = 0; i < _proc.audio_outputs_count; ++i)
-  {
-    for (uint32_t c = 0; c < _output_ports[i].channel_count; ++c, ++channel)
-    {
-      if (context->mAudioOutputs[channel]) memset(context->mAudioOutputs[channel], 0, bytes);
-    }
-  }
-
-  // A pure-MIDI CLAP has no audio ports at all, but the AAX component still
-  // carries a placeholder stem which process() writes from channel 0.
-  for (uint32_t c = 0; c < _placeholderOutChannels; ++c)
+  // Every channel of the output stem, and no more: that is all the host's
+  // array holds, whatever ports the plugin has. A pure-MIDI CLAP has no ports
+  // at all but still sits on a placeholder stem.
+  const uint32_t channels = std::max<uint32_t>(_hostOutChannels, _placeholderOutChannels);
+  for (uint32_t c = 0; c < channels; ++c)
   {
     if (context->mAudioOutputs[c]) memset(context->mAudioOutputs[c], 0, bytes);
   }
@@ -119,8 +111,6 @@ inline clap_sectime doubleToSecTime(double t)
 
 AAXProcessAdapter::~AAXProcessAdapter()
 {
-  delete[] _silent_input;
-  delete[] _silent_output;
   delete[] _input_ports;
   delete[] _output_ports;
 }
@@ -134,13 +124,11 @@ void AAXProcessAdapter::applyBusSetting(const clap_plugin_t *plugin, const char 
     // (2) apply setup to plugin
   }
 }
-void AAXProcessAdapter::setupProcessing(const clap_plugin_t *plugin, double samplerate,
-                                        const clap_plugin_params_t *ext_param,
-                                        const clap_plugin_audio_ports *ext_audio,
-                                        Clap::IAutomation *automation,
-                                        std::vector<clap_id> &gesturedparameters,
-                                        ParamChangeQueue &inqueue, uint32_t midiportid, bool preferMIDI,
-                                        uint32_t placeholderInChannels, uint32_t placeholderOutChannels)
+void AAXProcessAdapter::setupProcessing(
+    const clap_plugin_t *plugin, double samplerate, const clap_plugin_params_t *ext_param,
+    const clap_plugin_audio_ports *ext_audio, Clap::IAutomation *automation,
+    std::vector<clap_id> &gesturedparameters, ParamChangeQueue &inqueue, const MidiSetup &midi,
+    uint32_t placeholderInChannels, uint32_t placeholderOutChannels, const AAX_IController *controller)
 {
   _plugin = plugin;
   _ext_param = ext_param;
@@ -148,8 +136,7 @@ void AAXProcessAdapter::setupProcessing(const clap_plugin_t *plugin, double samp
   _inqueue = &inqueue;
   _gesturedparameters = &gesturedparameters;
 
-  _midi_first_portid = midiportid;
-  _midi_prefer_mididialect = preferMIDI;
+  _midi = midi;
 
   _placeholderInChannels = placeholderInChannels;
   _placeholderOutChannels = placeholderOutChannels;
@@ -164,14 +151,19 @@ void AAXProcessAdapter::setupProcessing(const clap_plugin_t *plugin, double samp
       sizeof(clap_event_transport_t), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_TRANSPORT,
       0  // flags
   };
+  // what a plugin finds until the host tells otherwise
+  _transport.tempo = 120;
+  _transport.tsig_num = 4;
+  _transport.tsig_denom = 4;
 
   // setting up event communication structures
   _in_events = {this, input_events_size, input_events_get};
 
   _out_events = {this, output_events_try_push};
 
-  auto numinputs = ext_audio->count(_plugin, true);
-  auto numoutputs = ext_audio->count(_plugin, false);
+  // a plugin without the audio-ports extension has no audio ports
+  uint32_t numinputs = ext_audio ? ext_audio->count(_plugin, true) : 0;
+  uint32_t numoutputs = ext_audio ? ext_audio->count(_plugin, false) : 0;
 
   LOGDETAIL(fmt::format("setting up audio for '{}' with {} inputs and {} outputs", _plugin->desc->name,
                         numinputs, numoutputs));
@@ -217,6 +209,55 @@ void AAXProcessAdapter::setupProcessing(const clap_plugin_t *plugin, double samp
     }
   }
 
+  // The host's channels go to the main ports only, at most as many as its
+  // stems have: the component declares no side-chain or aux stems, so the
+  // host's arrays end there.
+  AAX_EStemFormat stemIn = AAX_eStemFormat_None, stemOut = AAX_eStemFormat_None;
+  if (controller)
+  {
+    controller->GetInputStemFormat(&stemIn);
+    controller->GetOutputStemFormat(&stemOut);
+  }
+  const uint32_t hostInChannels = AAX_STEM_FORMAT_CHANNEL_COUNT(stemIn);
+  _hostOutChannels = AAX_STEM_FORMAT_CHANNEL_COUNT(stemOut);
+  _mappedInChannels =
+      numinputs > 0 ? std::min<uint32_t>(_input_ports[0].channel_count, hostInChannels) : 0;
+  _mappedOutChannels =
+      numoutputs > 0 ? std::min<uint32_t>(_output_ports[0].channel_count, _hostOutChannels) : 0;
+
+  uint32_t totalIn = 0, totalOut = 0;
+  for (uint32_t i = 0; i < numinputs; ++i) totalIn += _input_ports[i].channel_count;
+  for (uint32_t i = 0; i < numoutputs; ++i) totalOut += _output_ports[i].channel_count;
+
+  // every other channel gets a buffer of its own, so a plugin writing into one
+  // cannot leak into another
+  const size_t block = gAAXMaxBlockSizeInSamples;
+  _silentInputs.assign((totalIn - _mappedInChannels) * block, 0.f);
+  _scratchOutputs.assign((totalOut - _mappedOutChannels) * block, 0.f);
+  _inputChannels.assign(totalIn, nullptr);
+  _outputChannels.assign(totalOut, nullptr);
+  for (uint32_t c = _mappedInChannels; c < totalIn; ++c)
+  {
+    _inputChannels[c] = _silentInputs.data() + (c - _mappedInChannels) * block;
+  }
+  for (uint32_t c = _mappedOutChannels; c < totalOut; ++c)
+  {
+    _outputChannels[c] = _scratchOutputs.data() + (c - _mappedOutChannels) * block;
+  }
+
+  uint32_t offset = 0;
+  for (uint32_t i = 0; i < numinputs; ++i)
+  {
+    _input_ports[i].data32 = _inputChannels.data() + offset;
+    offset += _input_ports[i].channel_count;
+  }
+  offset = 0;
+  for (uint32_t i = 0; i < numoutputs; ++i)
+  {
+    _output_ports[i].data32 = _outputChannels.data() + offset;
+    offset += _output_ports[i].channel_count;
+  }
+
   // setup process structure
   _proc.steady_time = -1;  // change later
   _proc.frames_count =
@@ -231,8 +272,19 @@ void AAXProcessAdapter::setupProcessing(const clap_plugin_t *plugin, double samp
 
   _samplerate = samplerate;
 
-  _events.reserve(256);  // reserve enough  events for most things
-  _eventindices.reserve(_events.capacity());
+  // A render hands over the host's queued parameter changes and its MIDI. The
+  // queue is sized from the parameter count (four changes each, rounded up to
+  // a power of two), so twice that covers it; changes beyond what is reserved
+  // wait for the next render. process() and flush() never allocate.
+  _maxParamEvents = ext_param ? (size_t)ext_param->count(plugin) * 8 : 0;
+  _maxEvents = _maxParamEvents + kMaxMidiEvents;
+  _events.reserve(_maxEvents);
+  _eventindices.reserve(_maxEvents);
+
+  _sysexIn.assign(kMaxSysExSize, 0);
+  _sysexPool.assign(kSysExPoolSize, 0);
+  _sysexInSize = 0;
+  _sysexInActive = false;
 }
 
 void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
@@ -243,61 +295,89 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
   // capture the MIDI output node for this cycle. enqueueOutputEvent() posts to
   // it directly while the plugin is inside _plugin->process() (the CLAP event
   // buffers are only guaranteed valid during that call). Reset afterwards.
-  _outputNode = context->mOutputNode;
+  // Without a registered node the field holds placeholder private data.
+  _outputNode = _midi.outputNode ? context->mOutputNode : nullptr;
 
   // this clears the vectors (which do not resize to smaller)
   this->_events.clear();
   this->_eventindices.clear();
 
-  // check transport
+  // the SysEx of the last render has been delivered; a message still being
+  // put together started before this render
+  _sysexPoolUsed = 0;
+  _sysexInTime = 0;
+
+  // check transport: built anew every render, flagging only what the host answered
+  _transport.flags = 0;
+  _transport.song_pos_beats = 0;
+  _transport.song_pos_seconds = 0;
+  _transport.loop_start_beats = 0;
+  _transport.loop_end_beats = 0;
+  _transport.loop_start_seconds = 0;
+  _transport.loop_end_seconds = 0;
+  _transport.bar_start = 0;
+  _transport.bar_number = 0;
   if (aax_transport)
   {
-    bool tmp;
-
-    if (aax_transport->GetCurrentTempo(&_transport.tempo) == AAX_SUCCESS)
+    double tempo = 0;
+    if (aax_transport->GetCurrentTempo(&tempo) == AAX_SUCCESS && tempo > 0)
+    {
+      _transport.tempo = tempo;
       _transport.flags |= CLAP_TRANSPORT_HAS_TEMPO;
-    if (aax_transport->IsTransportPlaying(&tmp) == AAX_SUCCESS)
+    }
+
+    bool playing = false;
+    if (aax_transport->IsTransportPlaying(&playing) == AAX_SUCCESS && playing)
       _transport.flags |= CLAP_TRANSPORT_IS_PLAYING;
 
+    int32_t numerator = 0, denominator = 0;
+    if (aax_transport->GetCurrentMeter(&numerator, &denominator) == AAX_SUCCESS && numerator > 0 &&
+        denominator > 0)
     {
-      int64_t samplelocation;
-      if (aax_transport->GetCurrentNativeSampleLocation(&samplelocation) == AAX_SUCCESS)
+      _transport.tsig_num = (uint16_t)numerator;
+      _transport.tsig_denom = (uint16_t)denominator;
+      _transport.flags |= CLAP_TRANSPORT_HAS_TIME_SIGNATURE;
+    }
+
+    // AAX ticks are 1/960000 of a quarter note, the beat of the CLAP timeline
+    constexpr double ticksPerQuarter = 960000.0;
+    int64_t ticks = 0;
+    const bool hasTicks = aax_transport->GetCurrentTickPosition(&ticks) == AAX_SUCCESS;
+    if (hasTicks)
+    {
+      _transport.song_pos_beats = doubleToBeatTime((double)ticks / ticksPerQuarter);
+      _transport.flags |= CLAP_TRANSPORT_HAS_BEATS_TIMELINE;
+    }
+
+    // the sample location is only known during playback
+    int64_t samplelocation = 0;
+    if (aax_transport->GetCurrentNativeSampleLocation(&samplelocation) == AAX_SUCCESS)
+    {
+      _transport.song_pos_seconds = doubleToSecTime((double)samplelocation / _samplerate);
+      _transport.flags |= CLAP_TRANSPORT_HAS_SECONDS_TIMELINE;
+
+      // How far into its bar the position is: beats count in units of the
+      // meter's denominator, display ticks at 960 per quarter note.
+      int32_t bars = 0, beats = 0;
+      int64_t displayticks = 0;
+      if (hasTicks && (_transport.flags & CLAP_TRANSPORT_HAS_TIME_SIGNATURE) &&
+          aax_transport->GetBarBeatPosition(&bars, &beats, &displayticks, samplelocation) == AAX_SUCCESS)
       {
-        double loc = (double)samplelocation;
-        _transport.song_pos_seconds = doubleToSecTime(loc / this->_samplerate);
-        _transport.flags |= CLAP_TRANSPORT_HAS_SECONDS_TIMELINE;
-        int32_t bars, beats;
-        int64_t displayticks;
-        if (aax_transport->GetBarBeatPosition(&bars, &beats, &displayticks, samplelocation) ==
-            AAX_SUCCESS)
-        {
-          int32_t numerator = 4, denominator = 4;
-          aax_transport->GetCurrentMeter(&numerator, &denominator);
-          // bars and beats from AAX are 1-based; convert to beat count from song start
-          double bar_start_beats = (double)(bars - 1) * numerator;
-          double song_pos_beats = bar_start_beats + (double)(beats - 1);
-          _transport.song_pos_beats = doubleToBeatTime(song_pos_beats);
-          _transport.bar_start = doubleToBeatTime(bar_start_beats);
-          _transport.bar_number = bars - 1;
-          _transport.tsig_num = (uint16_t)numerator;
-          _transport.tsig_denom = (uint16_t)denominator;
-          _transport.flags |= CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_HAS_TIME_SIGNATURE;
-        }
-        // loop position
-        bool loops;
-        int64_t loopstart, loopend;
-        if (aax_transport->GetCurrentLoopPosition(&loops, &loopstart, &loopend) == AAX_SUCCESS)
-        {
-          if (loops)
-          {
-            _transport.flags |= CLAP_TRANSPORT_IS_LOOP_ACTIVE;
-          }
-          _transport.loop_start_seconds = doubleToSecTime((double)(loopstart) / _samplerate);
-          _transport.loop_end_seconds = doubleToSecTime((double)(loopend) / _samplerate);
-        }
+        const double intoBar = (beats - 1) * 4.0 / denominator + (double)displayticks / 960.0;
+        _transport.bar_start = doubleToBeatTime((double)ticks / ticksPerQuarter - intoBar);
+        _transport.bar_number = bars - 1;  // AAX counts bars from 1
       }
     }
-    // TODO: More flags when appropriate
+
+    bool looping = false;
+    int64_t loopstart = 0, loopend = 0;
+    if (aax_transport->GetCurrentLoopPosition(&looping, &loopstart, &loopend) == AAX_SUCCESS)
+    {
+      if (looping) _transport.flags |= CLAP_TRANSPORT_IS_LOOP_ACTIVE;
+      // in ticks like the position; seconds would need the tempo map
+      _transport.loop_start_beats = doubleToBeatTime((double)loopstart / ticksPerQuarter);
+      _transport.loop_end_beats = doubleToBeatTime((double)loopend / ticksPerQuarter);
+    }
   }
 
   // check inserted automation events, we do this before the MIDI notes, so param changes are already applied
@@ -305,61 +385,54 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
   drainParameterQueue();
 
   // check MIDI IN
-  if (context->mInputNode)
+  if (_midi.inputNode && context->mInputNode)
   {
     auto midiInputStream = context->mInputNode->GetNodeBuffer();
     const AAX_CMidiPacket *midiInPacketPtr = midiInputStream->mBuffer;
     auto numevents = midiInputStream->mBufferSize;
 
     clap_multi_event_t n;  // re-using the event
-    n.note.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+    n.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+    // AAX documents mIsImmediate as never set, and says nothing on whether a
+    // packet was played live, so no event is marked CLAP_EVENT_IS_LIVE
+    n.header.flags = 0;
 
     while ((0 < numevents) && (NULL != midiInPacketPtr))
     {
       // this is the same for all packets
-      n.note.header.flags = (midiInPacketPtr->mIsImmediate) ? CLAP_EVENT_IS_LIVE : 0;
-      n.note.header.time = midiInPacketPtr->mTimestamp;
-      n.note.header.size = sizeof(clap_event_note);
+      n.header.time = midiInPacketPtr->mTimestamp;
+      const uint8_t status = midiInPacketPtr->mData[0];
 
-      if (AAX::IsNoteOff(midiInPacketPtr) && !_midi_prefer_mididialect)
+      if (collectSysEx(midiInPacketPtr))
       {
-        n.note.header.type = CLAP_EVENT_NOTE_OFF;
-        n.note.channel = midiInPacketPtr->mData[0] & 0x0F;  // channel
-        n.note.note_id = -1;
-        n.note.port_index = _midi_first_portid;
-        n.note.velocity = midiInPacketPtr->mData[2];
-        n.note.key = midiInPacketPtr->mData[1];
-        _eventindices.push_back(_events.size());
-        _events.emplace_back(n);
+        // part of a SysEx message, handed on once complete
       }
-      else if (AAX::IsNoteOn(midiInPacketPtr) && !_midi_prefer_mididialect)
+      else if ((AAX::IsNoteOn(midiInPacketPtr) || AAX::IsNoteOff(midiInPacketPtr)) &&
+               !_midi.preferMidiDialect)
       {
-        n.note.header.type = CLAP_EVENT_NOTE_ON;
-        n.note.channel = midiInPacketPtr->mData[0] & 0x0F;  // channel
+        n.note.header.type = static_cast<uint16_t>(AAX::IsNoteOn(midiInPacketPtr) ? CLAP_EVENT_NOTE_ON
+                                                                                  : CLAP_EVENT_NOTE_OFF);
+        n.note.header.size = sizeof(clap_event_note);
+        n.note.channel = status & 0x0F;
         n.note.note_id = -1;
-        n.note.port_index = _midi_first_portid;
-        n.note.velocity = midiInPacketPtr->mData[2];
+        n.note.port_index = (int16_t)_midi.portIndex;
+        n.note.velocity = midiInPacketPtr->mData[2] / 127.0;  // CLAP's velocity is 0..1
         n.note.key = midiInPacketPtr->mData[1];
-        _eventindices.push_back(_events.size());
-        _events.emplace_back(n);
+        pushEvent(n);
       }
-      else if ((midiInPacketPtr->mData[0] & 0XF0) < 0xF0)
+      else if (status >= 0x80 && status < 0xF0)
       {
         n.midi.header.type = CLAP_EVENT_MIDI;
-        n.note.note_id = -1;
-        n.note.port_index = _midi_first_portid;
-        n.midi.data[0] = midiInPacketPtr->mData[0];
+        n.midi.header.size = sizeof(clap_event_midi);
+        n.midi.port_index = _midi.portIndex;
+        n.midi.data[0] = status;
         n.midi.data[1] = midiInPacketPtr->mData[1];
-        n.midi.data[2] = midiInPacketPtr->mData[2];
-        // ignoring midiInPacketPtr->mData[4];
+        // program change and channel pressure have no second data byte
+        n.midi.data[2] = midi1CVLength(status) > 2 ? midiInPacketPtr->mData[2] : 0;
 
-        _eventindices.push_back(_events.size());
-        _events.emplace_back(n);
+        pushEvent(n);
       }
-      else
-      {
-        // no sysex for now
-      }
+      // system common and real-time messages are not passed on
 
       ++midiInPacketPtr;
       --numevents;
@@ -368,20 +441,13 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
 
   _proc.frames_count = *(context->mNumSamples);
 
-  // distribute the pointers to the audio channels pointer arrays to the
-  // appropriate audio ports
-  uint32_t offset = 0;
-  for (uint32_t i = 0; i < _proc.audio_inputs_count; ++i)
-  {
-    this->_input_ports[i].data32 = context->mAudioInputs + offset;
-    offset += this->_input_ports[i].channel_count;
-  }
-  offset = 0;
-  for (uint32_t i = 0; i < _proc.audio_outputs_count; ++i)
-  {
-    this->_output_ports[i].data32 = context->mAudioOutputs + offset;
-    offset += this->_output_ports[i].channel_count;
-  }
+  // the host's channels for this render; all others were set up once
+  for (uint32_t c = 0; c < _mappedInChannels; ++c) _inputChannels[c] = context->mAudioInputs[c];
+  for (uint32_t c = 0; c < _mappedOutChannels; ++c) _outputChannels[c] = context->mAudioOutputs[c];
+
+  // a plugin may have written into an input it was given; silence stays silent
+  const size_t bytes = sizeof(float) * _proc.frames_count;
+  for (size_t c = _mappedInChannels; c < _inputChannels.size(); ++c) memset(_inputChannels[c], 0, bytes);
 
   // sort all indices
   sortEventIndices();
@@ -391,13 +457,7 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
   {
     case CLAP_PROCESS_ERROR:
       // erase the output buffers on error - signal error how?
-      for (uint32_t i = 0; i < _proc.audio_outputs_count; ++i)
-      {
-        for (uint32_t c = 0; c < _output_ports[i].channel_count; ++c)
-        {
-          memset(_output_ports[i].data32[c], 0, sizeof(float) * (_proc.frames_count));
-        }
-      }
+      silenceOutputs(context);
       break;
 
       // Processing succeeded, keep processing.
@@ -411,6 +471,16 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
       // until the next event or variation in audio input.
     case CLAP_PROCESS_SLEEP:
       break;
+  }
+
+  // Output channels of the stem beyond the plugin's main port: nothing wrote
+  // them, and the host does not clear its buffers between renders.
+  if (_placeholderOutChannels == 0 && context->mAudioOutputs)
+  {
+    for (uint32_t c = _mappedOutChannels; c < _hostOutChannels; ++c)
+    {
+      if (context->mAudioOutputs[c]) memset(context->mAudioOutputs[c], 0, bytes);
+    }
   }
 
   // Placeholder-stem passthrough: for a pure-MIDI CLAP the component still
@@ -440,23 +510,90 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
 void AAXProcessAdapter::drainParameterQueue()
 {
   clap_multi_event_t n;  // re-using the event, initializing everything we don't need twice
-  n.header = {sizeof(clap_multi_event_t), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0};
+  n.header = {sizeof(clap_event_param_value), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0};
   // AAX can not distinct between all of this, so set all to wildcard
   n.param.note_id = -1;
   n.param.port_index = -1;
   n.param.channel = -1;
   n.param.key = -1;
 
+  // what does not fit stays queued for the next render or flush
   ParamChange c;
-  while (_inqueue->pop(c))
+  while (_events.size() < _maxParamEvents && _inqueue->pop(c))
   {
     n.param.param_id = c.paramID;
     n.param.value = c.value;
     n.param.cookie = c.cookie;
 
-    _eventindices.push_back(_events.size());
-    _events.emplace_back(n);
+    pushEvent(n);
   }
+}
+
+void AAXProcessAdapter::pushEvent(const clap_multi_event_t &event)
+{
+  // never past what setupProcessing() reserved: no allocation on the audio thread
+  if (_events.size() >= _maxEvents) return;
+  _eventindices.push_back(_events.size());
+  _events.push_back(event);
+}
+
+bool AAXProcessAdapter::collectSysEx(const AAX_CMidiPacket *packet)
+{
+  // AAX sends SysEx as a run of packets: the first starts with 0xF0, the ones
+  // after it with data bytes, and the last holds the 0xF7.
+  const uint8_t first = packet->mData[0];
+  if (first == 0xF0)
+  {
+    // a new message; an unfinished one before it is dropped
+    _sysexInActive = true;
+    _sysexInSize = 0;
+    _sysexInTime = packet->mTimestamp;
+  }
+  else if (first < 0x80 || first == 0xF7)
+  {
+    // the rest of a message, or of one already dropped
+    if (!_sysexInActive) return true;
+  }
+  else
+  {
+    // any other status but a real-time one ends a message unfinished
+    if (first < 0xF8) _sysexInActive = false;
+    return false;
+  }
+
+  const uint32_t length = std::min<uint32_t>(packet->mLength, 4);
+  for (uint32_t i = 0; i < length && _sysexInActive; ++i)
+  {
+    if (_sysexInSize == _sysexIn.size())
+    {
+      _sysexInActive = false;  // too long, dropped
+      break;
+    }
+    _sysexIn[_sysexInSize++] = packet->mData[i];
+    if (packet->mData[i] == 0xF7)
+    {
+      _sysexInActive = false;
+      emitSysEx();
+    }
+  }
+  return true;
+}
+
+void AAXProcessAdapter::emitSysEx()
+{
+  // the pool holds the messages of this render; with no room left, dropped
+  if (_sysexInSize > _sysexPool.size() - _sysexPoolUsed) return;
+  uint8_t *buffer = _sysexPool.data() + _sysexPoolUsed;
+  memcpy(buffer, _sysexIn.data(), _sysexInSize);
+  _sysexPoolUsed += _sysexInSize;
+
+  clap_multi_event_t n;
+  n.sysex.header = {sizeof(clap_event_midi_sysex), _sysexInTime, CLAP_CORE_EVENT_SPACE_ID,
+                    CLAP_EVENT_MIDI_SYSEX, 0};
+  n.sysex.port_index = _midi.portIndex;
+  n.sysex.buffer = buffer;
+  n.sysex.size = (uint32_t)_sysexInSize;
+  pushEvent(n);
 }
 
 void AAXProcessAdapter::flush()
