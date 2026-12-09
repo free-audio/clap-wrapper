@@ -134,6 +134,12 @@ AAX_Result Wrapped_AAX_GUI::GetViewSize(AAX_Point *oEffectViewSize) const
   return AAX_SUCCESS;
 }
 
+void Wrapped_AAX_GUI::releasePluginGui()
+{
+  // the same teardown, which leaves the host's container alone
+  DeleteViewContainer();
+}
+
 bool Wrapped_AAX_GUI::setWindowSize(uint32_t width, uint32_t height)
 {
   if (!_created)

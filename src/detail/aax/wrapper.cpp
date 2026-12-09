@@ -531,6 +531,10 @@ void ClapAsAAX::releasePlugin()
   std::lock_guard<std::recursive_mutex> lifecycle(_lifecycleLock);
   if (!_plugin) return;
 
+  // AAX does not order the GUI's teardown before this, and the GUI must not outlive the
+  // plugin
+  if (_aax_view) _aax_view->releasePluginGui();
+
   stopProcessing();
   deactivatePlugin();
   {
