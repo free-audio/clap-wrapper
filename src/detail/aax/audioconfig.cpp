@@ -190,6 +190,19 @@ static bool canApplyStems(const clap_plugin_configurable_audio_ports_t *ext, con
   return n > 0 && ext->can_apply_configuration(plugin, requests, n);
 }
 
+// The stem a main port of a plugin that cannot be configured is offered on, from its
+// channel count, or nullptr when no stem has that many channels. Mono and stereo are
+// certain; for a count that several layouts share, the first of them is a guess, as a
+// host makes it for a port that names no layout.
+static const sAAXStemIndexToClapMap_t *stemForChannelCount(uint32_t channels)
+{
+  for (const auto &m : aaxchannelmaps)
+  {
+    if (m.mapsize == channels) return &m;
+  }
+  return nullptr;
+}
+
 void getMidiNodes(const clap_plugin_info_as_aax_t *aaxinfo, const clap_plugin_t *plugin,
                   const clap_plugin_note_ports_t *noteports, plugin_bus_info_t &result)
 {
@@ -328,6 +341,10 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
       auto ext_notes =
           (const clap_plugin_note_ports_t *)(tmpplug->get_extension(tmpplug, CLAP_EXT_NOTE_PORTS));
 
+      // the placeholder stems below are for a plugin without any audio port only
+      const bool hasAudioPorts =
+          ext_aud && (ext_aud->count(tmpplug, true) > 0 || ext_aud->count(tmpplug, false) > 0);
+
       if (ext_aud)
       {
         if (ext_cap)
@@ -359,52 +376,35 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
         }
         else
         {
-          // if not, we fall back to mono/stereo checks
-          clap_audio_port_info_t p;
+          // if not, the stems follow the main ports as they are
           uint32_t numinputs = ext_aud->count(tmpplug, true);
           uint32_t numoutputs = ext_aud->count(tmpplug, false);
-          std::string f;
-          uint32_t informat = 0, outformat = 0;
-          if (numinputs > 0)
+          auto mainPortStem = [&](bool isInput) -> const sAAXStemIndexToClapMap_t *
           {
-            ext_aud->get(tmpplug, 0, true, &p);
-            switch (p.channel_count)
-            {
-              case 1:
-                informat = AAX_eStemFormat_Mono;
-                f = "Mono/";
-                break;
-              case 2:
-                informat = AAX_eStemFormat_Stereo;
-                f = "Stereo/";
-                break;
-              default:
-                break;
-            }
-          }
-          if (numoutputs > 0)
-          {
-            ext_aud->get(tmpplug, 0, false, &p);
-            switch (p.channel_count)
-            {
-              case 1:
-                outformat = AAX_eStemFormat_Mono;
-                f.append("Mono");
-                break;
-              case 2:
-                outformat = AAX_eStemFormat_Stereo;
-                f.append("Stereo");
-                break;
-              default:
-                break;
-            }
-          }
+            clap_audio_port_info_t p;
+            if (!ext_aud->get(tmpplug, 0, isInput, &p)) return nullptr;
+            return stemForChannelCount(p.channel_count);
+          };
+          const sAAXStemIndexToClapMap_t *in = numinputs > 0 ? mainPortStem(true) : nullptr;
+          const sAAXStemIndexToClapMap_t *out = numoutputs > 0 ? mainPortStem(false) : nullptr;
+
           // Only record a stem format when the plugin actually has audio ports.
           // A note-only plugin (0 in / 0 out) must leave stemformats empty so the
           // placeholder-stem path below can give it a Mono/Stereo passthrough
           // component; otherwise it would describe a bogus 0-channel component.
-          if (numinputs > 0 || numoutputs > 0)
+          if ((numinputs > 0 && !in) || (numoutputs > 0 && !out))
           {
+            LOGINFO("the main audio ports of '{}' fit no stem format", pdesc->id);
+          }
+          else if (in || out)
+          {
+            // the name goes into the generated plugin id, so it keeps its form: "In/Out",
+            // "In/" or "Out". A side without a port takes the other's stem, as the SDK's
+            // instruments declare their input like their output.
+            std::string f = in ? fmt::format("{}/", in->identifier) : std::string();
+            if (out) f.append(out->identifier);
+            const uint32_t informat = in ? in->aaxStemformat : out->aaxStemformat;
+            const uint32_t outformat = out ? out->aaxStemformat : in->aaxStemformat;
             result.stemformats.push_back({f, informat, outformat});
           }
         }
@@ -423,7 +423,7 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
       // effect can be inserted on mono/stereo Instrument tracks; the wrapper
       // passes the AAX audio through untouched at process time (the CLAP itself
       // sees no audio ports).
-      if (result.stemformats.empty() && (result.has_midi_in || result.has_midi_out))
+      if (!hasAudioPorts && result.stemformats.empty() && (result.has_midi_in || result.has_midi_out))
       {
         result.stemformats.push_back({"Mono", AAX_eStemFormat_Mono, AAX_eStemFormat_Mono});
         result.stemformats.push_back({"Stereo", AAX_eStemFormat_Stereo, AAX_eStemFormat_Stereo});
