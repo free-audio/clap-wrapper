@@ -190,6 +190,65 @@ static bool canApplyStems(const clap_plugin_configurable_audio_ports_t *ext, con
   return n > 0 && ext->can_apply_configuration(plugin, requests, n);
 }
 
+void getMidiNodes(const clap_plugin_info_as_aax_t *aaxinfo, const clap_plugin_t *plugin,
+                  const clap_plugin_note_ports_t *noteports, plugin_bus_info_t &result)
+{
+  result.has_midi_in = false;
+  result.has_midi_out = false;
+  if (aaxinfo)
+  {
+    result.has_midi_in = aaxinfo->midi_in_name != nullptr;
+    result.has_midi_out = aaxinfo->midi_out_name != nullptr;
+    if (result.has_midi_in) result.midi_in_name = aaxinfo->midi_in_name;
+    if (result.has_midi_out) result.midi_out_name = aaxinfo->midi_out_name;
+  }
+  if (!plugin || !noteports) return;
+
+  clap_note_port_info_t info;
+  bool found = false;
+  const uint32_t numIn = noteports->count(plugin, true);
+  for (uint32_t i = 0; i < numIn && !found; ++i)
+  {
+    if (noteports->get(plugin, i, true, &info) && (info.supported_dialects & CLAP_NOTE_DIALECT_MIDI))
+    {
+      found = true;
+      result.midi_in_port_index = (uint16_t)i;
+      result.midi_in_prefers_midi = (info.preferred_dialect & CLAP_NOTE_DIALECT_MIDI) != 0;
+      if (!aaxinfo)
+      {
+        result.has_midi_in = true;
+        result.midi_in_name = info.name;
+      }
+    }
+  }
+  // a node the aax-info names for a plugin without a MIDI note port feeds port 0
+  if (!found && numIn > 0 && noteports->get(plugin, 0, true, &info))
+  {
+    result.midi_in_prefers_midi = (info.preferred_dialect & CLAP_NOTE_DIALECT_MIDI) != 0;
+  }
+
+  if (aaxinfo) return;
+  const uint32_t numOut = noteports->count(plugin, false);
+  for (uint32_t i = 0; i < numOut && !result.has_midi_out; ++i)
+  {
+    if (noteports->get(plugin, i, false, &info) && (info.supported_dialects & CLAP_NOTE_DIALECT_MIDI))
+    {
+      result.has_midi_out = true;
+      result.midi_out_name = info.name;
+    }
+  }
+}
+
+const clap_plugin_info_as_aax_t *getAAXInfo(const Clap::Library *library, const char *pluginid)
+{
+  if (!library || !pluginid) return nullptr;
+  for (uint32_t i = 0; i < (uint32_t)library->plugins.size(); ++i)
+  {
+    if (!strcmp(library->plugins[i]->id, pluginid)) return library->get_aax_info(i);
+  }
+  return nullptr;
+}
+
 // this function retrieves a list of available bus configurations that a plugin supports
 // when the
 plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
@@ -215,16 +274,7 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
       result.stemformats.push_back(
           {steminfo->name, steminfo->format_in, steminfo->format_out, steminfo->plugin_id});
     }
-    if (plug_aax_info->midi_in_name)
-    {
-      result.has_midi_in = true;
-      result.midi_in_name = plug_aax_info->midi_in_name;
-    }
-    if (plug_aax_info->midi_out_name)
-    {
-      result.has_midi_out = true;
-      result.midi_out_name = plug_aax_info->midi_out_name;
-    }
+    getMidiNodes(plug_aax_info, nullptr, nullptr, result);
     return result;
   }
 
@@ -362,37 +412,7 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
       }
 
       // probe MIDI note port support
-      if (ext_notes)
-      {
-        uint32_t n_in = ext_notes->count(tmpplug, true);
-        for (uint32_t i = 0; i < n_in; ++i)
-        {
-          clap_note_port_info_t ninfo;
-          if (ext_notes->get(tmpplug, i, true, &ninfo))
-          {
-            if (ninfo.supported_dialects & CLAP_NOTE_DIALECT_MIDI)
-            {
-              result.has_midi_in = true;
-              result.midi_in_name = ninfo.name;
-              break;
-            }
-          }
-        }
-        uint32_t n_out = ext_notes->count(tmpplug, false);
-        for (uint32_t i = 0; i < n_out; ++i)
-        {
-          clap_note_port_info_t ninfo;
-          if (ext_notes->get(tmpplug, i, false, &ninfo))
-          {
-            if (ninfo.supported_dialects & CLAP_NOTE_DIALECT_MIDI)
-            {
-              result.has_midi_out = true;
-              result.midi_out_name = ninfo.name;
-              break;
-            }
-          }
-        }
-      }
+      getMidiNodes(nullptr, tmpplug, ext_notes, result);
 
       // Pure-MIDI plugin (no audio ports) with MIDI: Pro Tools MIDI-effect
       // plugins are audio components that pass audio through (see the AAX SDK's

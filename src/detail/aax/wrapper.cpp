@@ -1015,15 +1015,13 @@ void ClapAsAAX::setupAudioBusses(const clap_plugin_t *plugin,
 
 void ClapAsAAX::setupMIDIBusses(const clap_plugin_t *plugin, const clap_plugin_note_ports_t *noteports)
 {
-  if (noteports->count(plugin, true) > 0)
-  {
-    clap_note_port_info_t info;
-    if (noteports->get(plugin, 0, true, &info))
-    {
-      this->_midi_first_portid = info.id;
-      this->_midi_prefer_mididialect = (info.preferred_dialect & CLAP_NOTE_DIALECT_MIDI);
-    }
-  }
+  // by the rule the descriptor registered the MIDI nodes with
+  CLAPAAX::plugin_bus_info_t info;
+  CLAPAAX::getMidiNodes(CLAPAAX::getAAXInfo(_library, plugin->desc->id), plugin, noteports, info);
+  _midi.inputNode = info.has_midi_in;
+  _midi.outputNode = info.has_midi_out;
+  _midi.portIndex = info.midi_in_port_index;
+  _midi.preferMidiDialect = info.midi_in_prefers_midi;
 }
 
 // The name a parameter is shown with: its module path, then its own name.
@@ -1443,8 +1441,8 @@ bool ClapAsAAX::activatePlugin()
     _processAdapter = std::make_unique<AAXProcessAdapter>();
     _processAdapter->setupProcessing(_plugin->_plugin, _plugin->getSampleRate(), _plugin->_ext._params,
                                      _plugin->_ext._audioports, this, _gesturedparameters,
-                                     _paramsToProcess, _midi_first_portid, _midi_prefer_mididialect,
-                                     placeholderInChannels, placeholderOutChannels, _aax_ctrl);
+                                     _paramsToProcess, _midi, placeholderInChannels,
+                                     placeholderOutChannels, _aax_ctrl);
 
     adapterLock.unlock();
     // Latch on the plugin's answer, not ahead of it: CLAP forbids deactivate()

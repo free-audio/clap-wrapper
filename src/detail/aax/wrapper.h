@@ -77,15 +77,25 @@ class AAXProcessAdapter
 
   clap_process_t _process;  // process_t for clap
 
+  // The local MIDI nodes the component registered. Only those fields of the
+  // render context are MIDI nodes; the descriptor fills the others with
+  // placeholder private data, which must never be called into.
+  struct MidiSetup
+  {
+    bool inputNode = false;
+    bool outputNode = false;
+    uint16_t portIndex = 0;  // the note port the input node feeds
+    bool preferMidiDialect = true;
+  };
+
   ~AAXProcessAdapter();
   void applyBusSetting(const clap_plugin_t *plugin, const char *buslayout,
                        const clap_plugin_configurable_audio_ports_t *ext);
   void setupProcessing(const clap_plugin_t *plugin, double samplerate,
                        const clap_plugin_params_t *ext_param, const clap_plugin_audio_ports *ext_audio,
                        Clap::IAutomation *automation, std::vector<clap_id> &gesturedParameters,
-                       ParamChangeQueue &inqueue, uint32_t midiportid, bool preferMIDI,
-                       uint32_t placeholderInChannels, uint32_t placeholderOutChannels,
-                       const AAX_IController *controller);
+                       ParamChangeQueue &inqueue, const MidiSetup &midi, uint32_t placeholderInChannels,
+                       uint32_t placeholderOutChannels, const AAX_IController *controller);
   void process(SAAX_Wrapper_AlgorithmicContext *context);
   // Zero every output channel of this render context. Used in place of
   // process() when CLAP does not allow the plugin to be rendered.
@@ -167,12 +177,12 @@ class AAXProcessAdapter
                                                               uint32_t index);
 
   // MIDI
-  uint32_t _midi_first_portid = 0;
-  bool _midi_prefer_mididialect = true;
+  MidiSetup _midi;
 
   // Local MIDI output node for the current process() call, captured from the
-  // AAX algorithm context. Only valid for the duration of process(); reset to
-  // nullptr afterwards so a stale node can never be posted to.
+  // AAX algorithm context when the component registered one. Only valid for
+  // the duration of process(); reset to nullptr afterwards so a stale node can
+  // never be posted to.
   AAX_IMIDINode *_outputNode = nullptr;
 
   // Placeholder-stem passthrough: a pure-MIDI CLAP (no audio ports) is wrapped
@@ -362,8 +372,8 @@ class ClapAsAAX : public AAX_CEffectParameters,
 
   std::vector<clap_audio_port_configuration_request> _configuration_requests;
 
-  uint32_t _midi_first_portid = 0;
-  bool _midi_prefer_mididialect = true;
+  // the local MIDI nodes the component registered, see setupMIDIBusses()
+  AAXProcessAdapter::MidiSetup _midi;
 
   ParamChangeQueue _paramsToProcess;
 

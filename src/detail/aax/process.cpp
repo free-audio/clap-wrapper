@@ -124,14 +124,11 @@ void AAXProcessAdapter::applyBusSetting(const clap_plugin_t *plugin, const char 
     // (2) apply setup to plugin
   }
 }
-void AAXProcessAdapter::setupProcessing(const clap_plugin_t *plugin, double samplerate,
-                                        const clap_plugin_params_t *ext_param,
-                                        const clap_plugin_audio_ports *ext_audio,
-                                        Clap::IAutomation *automation,
-                                        std::vector<clap_id> &gesturedparameters,
-                                        ParamChangeQueue &inqueue, uint32_t midiportid, bool preferMIDI,
-                                        uint32_t placeholderInChannels, uint32_t placeholderOutChannels,
-                                        const AAX_IController *controller)
+void AAXProcessAdapter::setupProcessing(
+    const clap_plugin_t *plugin, double samplerate, const clap_plugin_params_t *ext_param,
+    const clap_plugin_audio_ports *ext_audio, Clap::IAutomation *automation,
+    std::vector<clap_id> &gesturedparameters, ParamChangeQueue &inqueue, const MidiSetup &midi,
+    uint32_t placeholderInChannels, uint32_t placeholderOutChannels, const AAX_IController *controller)
 {
   _plugin = plugin;
   _ext_param = ext_param;
@@ -139,8 +136,7 @@ void AAXProcessAdapter::setupProcessing(const clap_plugin_t *plugin, double samp
   _inqueue = &inqueue;
   _gesturedparameters = &gesturedparameters;
 
-  _midi_first_portid = midiportid;
-  _midi_prefer_mididialect = preferMIDI;
+  _midi = midi;
 
   _placeholderInChannels = placeholderInChannels;
   _placeholderOutChannels = placeholderOutChannels;
@@ -284,7 +280,8 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
   // capture the MIDI output node for this cycle. enqueueOutputEvent() posts to
   // it directly while the plugin is inside _plugin->process() (the CLAP event
   // buffers are only guaranteed valid during that call). Reset afterwards.
-  _outputNode = context->mOutputNode;
+  // Without a registered node the field holds placeholder private data.
+  _outputNode = _midi.outputNode ? context->mOutputNode : nullptr;
 
   // this clears the vectors (which do not resize to smaller)
   this->_events.clear();
@@ -346,7 +343,7 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
   drainParameterQueue();
 
   // check MIDI IN
-  if (context->mInputNode)
+  if (_midi.inputNode && context->mInputNode)
   {
     auto midiInputStream = context->mInputNode->GetNodeBuffer();
     const AAX_CMidiPacket *midiInPacketPtr = midiInputStream->mBuffer;
@@ -362,23 +359,23 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
       n.note.header.time = midiInPacketPtr->mTimestamp;
       n.note.header.size = sizeof(clap_event_note);
 
-      if (AAX::IsNoteOff(midiInPacketPtr) && !_midi_prefer_mididialect)
+      if (AAX::IsNoteOff(midiInPacketPtr) && !_midi.preferMidiDialect)
       {
         n.note.header.type = CLAP_EVENT_NOTE_OFF;
         n.note.channel = midiInPacketPtr->mData[0] & 0x0F;  // channel
         n.note.note_id = -1;
-        n.note.port_index = _midi_first_portid;
+        n.note.port_index = (int16_t)_midi.portIndex;
         n.note.velocity = midiInPacketPtr->mData[2];
         n.note.key = midiInPacketPtr->mData[1];
         _eventindices.push_back(_events.size());
         _events.emplace_back(n);
       }
-      else if (AAX::IsNoteOn(midiInPacketPtr) && !_midi_prefer_mididialect)
+      else if (AAX::IsNoteOn(midiInPacketPtr) && !_midi.preferMidiDialect)
       {
         n.note.header.type = CLAP_EVENT_NOTE_ON;
         n.note.channel = midiInPacketPtr->mData[0] & 0x0F;  // channel
         n.note.note_id = -1;
-        n.note.port_index = _midi_first_portid;
+        n.note.port_index = (int16_t)_midi.portIndex;
         n.note.velocity = midiInPacketPtr->mData[2];
         n.note.key = midiInPacketPtr->mData[1];
         _eventindices.push_back(_events.size());
@@ -388,7 +385,7 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
       {
         n.midi.header.type = CLAP_EVENT_MIDI;
         n.note.note_id = -1;
-        n.note.port_index = _midi_first_portid;
+        n.note.port_index = (int16_t)_midi.portIndex;
         n.midi.data[0] = midiInPacketPtr->mData[0];
         n.midi.data[1] = midiInPacketPtr->mData[1];
         n.midi.data[2] = midiInPacketPtr->mData[2];
