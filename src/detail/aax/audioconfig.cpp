@@ -262,7 +262,7 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
           for (uint32_t i = 0; i < numout; ++i)
           {
             clap_audio_port_info_t info;
-            if (ext_aud->get(tmpplug, i, true, &info))
+            if (ext_aud->get(tmpplug, i, false, &info))
             {
               // {false, 0, 1, CLAP_PORT_MONO, nullptr},
               requests.emplace_back(clap_audio_port_configuration_request{false, i, info.channel_count,
@@ -317,7 +317,7 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
           uint32_t informat = 0, outformat = 0;
           if (numinputs > 0)
           {
-            ext_aud->get(tmpplug, 0, false, &p);
+            ext_aud->get(tmpplug, 0, true, &p);
             switch (p.channel_count)
             {
               case 1:
