@@ -84,7 +84,8 @@ class AAXProcessAdapter
                        const clap_plugin_params_t *ext_param, const clap_plugin_audio_ports *ext_audio,
                        Clap::IAutomation *automation, std::vector<clap_id> &gesturedParameters,
                        ParamChangeQueue &inqueue, uint32_t midiportid, bool preferMIDI,
-                       uint32_t placeholderInChannels, uint32_t placeholderOutChannels);
+                       uint32_t placeholderInChannels, uint32_t placeholderOutChannels,
+                       const AAX_IController *controller);
   void process(SAAX_Wrapper_AlgorithmicContext *context);
   // Zero every output channel of this render context. Used in place of
   // process() when CLAP does not allow the plugin to be rendered.
@@ -125,8 +126,18 @@ class AAXProcessAdapter
   std::vector<clap_multi_event_t> _events;
   std::vector<size_t> _eventindices;
   double _samplerate = 44100;
-  float *_silent_input = nullptr;
-  float *_silent_output = nullptr;
+
+  // The channel pointers the ports hand out, port after port. The host only
+  // supplies the main stem, so only the first channels of the main ports are
+  // its own, refreshed every render; any other channel reads silence or writes
+  // to scratch, both allocated at setup.
+  std::vector<float *> _inputChannels;
+  std::vector<float *> _outputChannels;
+  std::vector<float> _silentInputs;
+  std::vector<float> _scratchOutputs;
+  uint32_t _hostOutChannels = 0;    // channels of the output stem
+  uint32_t _mappedInChannels = 0;   // host channels the main input port reads
+  uint32_t _mappedOutChannels = 0;  // host channels the main output port writes
 
   ParamChangeQueue *_inqueue;
 

@@ -2,6 +2,7 @@
 
 #include "wrapper.h"
 
+#include "AAX_IController.h"
 #include "AAX_MIDIUtilities.h"
 
 #include "../shared/midi_translation.h"
@@ -88,20 +89,11 @@ void AAXProcessAdapter::silenceOutputs(SAAX_Wrapper_AlgorithmicContext *context)
   if (!context->mAudioOutputs || !context->mNumSamples) return;
   const size_t bytes = sizeof(float) * (size_t)*(context->mNumSamples);
 
-  // The CLAP's own output ports, walked across the AAX channel array in the
-  // same order process() distributes the pointers.
-  uint32_t channel = 0;
-  for (uint32_t i = 0; i < _proc.audio_outputs_count; ++i)
-  {
-    for (uint32_t c = 0; c < _output_ports[i].channel_count; ++c, ++channel)
-    {
-      if (context->mAudioOutputs[channel]) memset(context->mAudioOutputs[channel], 0, bytes);
-    }
-  }
-
-  // A pure-MIDI CLAP has no audio ports at all, but the AAX component still
-  // carries a placeholder stem which process() writes from channel 0.
-  for (uint32_t c = 0; c < _placeholderOutChannels; ++c)
+  // Every channel of the output stem, and no more: that is all the host's
+  // array holds, whatever ports the plugin has. A pure-MIDI CLAP has no ports
+  // at all but still sits on a placeholder stem.
+  const uint32_t channels = std::max<uint32_t>(_hostOutChannels, _placeholderOutChannels);
+  for (uint32_t c = 0; c < channels; ++c)
   {
     if (context->mAudioOutputs[c]) memset(context->mAudioOutputs[c], 0, bytes);
   }
@@ -119,8 +111,6 @@ inline clap_sectime doubleToSecTime(double t)
 
 AAXProcessAdapter::~AAXProcessAdapter()
 {
-  delete[] _silent_input;
-  delete[] _silent_output;
   delete[] _input_ports;
   delete[] _output_ports;
 }
@@ -140,7 +130,8 @@ void AAXProcessAdapter::setupProcessing(const clap_plugin_t *plugin, double samp
                                         Clap::IAutomation *automation,
                                         std::vector<clap_id> &gesturedparameters,
                                         ParamChangeQueue &inqueue, uint32_t midiportid, bool preferMIDI,
-                                        uint32_t placeholderInChannels, uint32_t placeholderOutChannels)
+                                        uint32_t placeholderInChannels, uint32_t placeholderOutChannels,
+                                        const AAX_IController *controller)
 {
   _plugin = plugin;
   _ext_param = ext_param;
@@ -216,6 +207,55 @@ void AAXProcessAdapter::setupProcessing(const clap_plugin_t *plugin, double samp
       LOGDETAIL(fmt::format("input port info for port {} can not be requested", i));
       _output_ports[i] = {nullptr, nullptr, 0, 0, 0};
     }
+  }
+
+  // The host's channels go to the main ports only, at most as many as its
+  // stems have: the component declares no side-chain or aux stems, so the
+  // host's arrays end there.
+  AAX_EStemFormat stemIn = AAX_eStemFormat_None, stemOut = AAX_eStemFormat_None;
+  if (controller)
+  {
+    controller->GetInputStemFormat(&stemIn);
+    controller->GetOutputStemFormat(&stemOut);
+  }
+  const uint32_t hostInChannels = AAX_STEM_FORMAT_CHANNEL_COUNT(stemIn);
+  _hostOutChannels = AAX_STEM_FORMAT_CHANNEL_COUNT(stemOut);
+  _mappedInChannels =
+      numinputs > 0 ? std::min<uint32_t>(_input_ports[0].channel_count, hostInChannels) : 0;
+  _mappedOutChannels =
+      numoutputs > 0 ? std::min<uint32_t>(_output_ports[0].channel_count, _hostOutChannels) : 0;
+
+  uint32_t totalIn = 0, totalOut = 0;
+  for (uint32_t i = 0; i < numinputs; ++i) totalIn += _input_ports[i].channel_count;
+  for (uint32_t i = 0; i < numoutputs; ++i) totalOut += _output_ports[i].channel_count;
+
+  // every other channel gets a buffer of its own, so a plugin writing into one
+  // cannot leak into another
+  const size_t block = gAAXMaxBlockSizeInSamples;
+  _silentInputs.assign((totalIn - _mappedInChannels) * block, 0.f);
+  _scratchOutputs.assign((totalOut - _mappedOutChannels) * block, 0.f);
+  _inputChannels.assign(totalIn, nullptr);
+  _outputChannels.assign(totalOut, nullptr);
+  for (uint32_t c = _mappedInChannels; c < totalIn; ++c)
+  {
+    _inputChannels[c] = _silentInputs.data() + (c - _mappedInChannels) * block;
+  }
+  for (uint32_t c = _mappedOutChannels; c < totalOut; ++c)
+  {
+    _outputChannels[c] = _scratchOutputs.data() + (c - _mappedOutChannels) * block;
+  }
+
+  uint32_t offset = 0;
+  for (uint32_t i = 0; i < numinputs; ++i)
+  {
+    _input_ports[i].data32 = _inputChannels.data() + offset;
+    offset += _input_ports[i].channel_count;
+  }
+  offset = 0;
+  for (uint32_t i = 0; i < numoutputs; ++i)
+  {
+    _output_ports[i].data32 = _outputChannels.data() + offset;
+    offset += _output_ports[i].channel_count;
   }
 
   // setup process structure
@@ -369,20 +409,13 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
 
   _proc.frames_count = *(context->mNumSamples);
 
-  // distribute the pointers to the audio channels pointer arrays to the
-  // appropriate audio ports
-  uint32_t offset = 0;
-  for (uint32_t i = 0; i < _proc.audio_inputs_count; ++i)
-  {
-    this->_input_ports[i].data32 = context->mAudioInputs + offset;
-    offset += this->_input_ports[i].channel_count;
-  }
-  offset = 0;
-  for (uint32_t i = 0; i < _proc.audio_outputs_count; ++i)
-  {
-    this->_output_ports[i].data32 = context->mAudioOutputs + offset;
-    offset += this->_output_ports[i].channel_count;
-  }
+  // the host's channels for this render; all others were set up once
+  for (uint32_t c = 0; c < _mappedInChannels; ++c) _inputChannels[c] = context->mAudioInputs[c];
+  for (uint32_t c = 0; c < _mappedOutChannels; ++c) _outputChannels[c] = context->mAudioOutputs[c];
+
+  // a plugin may have written into an input it was given; silence stays silent
+  const size_t bytes = sizeof(float) * _proc.frames_count;
+  for (size_t c = _mappedInChannels; c < _inputChannels.size(); ++c) memset(_inputChannels[c], 0, bytes);
 
   // sort all indices
   sortEventIndices();
@@ -392,13 +425,7 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
   {
     case CLAP_PROCESS_ERROR:
       // erase the output buffers on error - signal error how?
-      for (uint32_t i = 0; i < _proc.audio_outputs_count; ++i)
-      {
-        for (uint32_t c = 0; c < _output_ports[i].channel_count; ++c)
-        {
-          memset(_output_ports[i].data32[c], 0, sizeof(float) * (_proc.frames_count));
-        }
-      }
+      silenceOutputs(context);
       break;
 
       // Processing succeeded, keep processing.
@@ -412,6 +439,16 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
       // until the next event or variation in audio input.
     case CLAP_PROCESS_SLEEP:
       break;
+  }
+
+  // Output channels of the stem beyond the plugin's main port: nothing wrote
+  // them, and the host does not clear its buffers between renders.
+  if (_placeholderOutChannels == 0 && context->mAudioOutputs)
+  {
+    for (uint32_t c = _mappedOutChannels; c < _hostOutChannels; ++c)
+    {
+      if (context->mAudioOutputs[c]) memset(context->mAudioOutputs[c], 0, bytes);
+    }
   }
 
   // Placeholder-stem passthrough: for a pure-MIDI CLAP the component still

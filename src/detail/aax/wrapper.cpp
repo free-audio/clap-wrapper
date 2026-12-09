@@ -1444,7 +1444,7 @@ bool ClapAsAAX::activatePlugin()
     _processAdapter->setupProcessing(_plugin->_plugin, _plugin->getSampleRate(), _plugin->_ext._params,
                                      _plugin->_ext._audioports, this, _gesturedparameters,
                                      _paramsToProcess, _midi_first_portid, _midi_prefer_mididialect,
-                                     placeholderInChannels, placeholderOutChannels);
+                                     placeholderInChannels, placeholderOutChannels, _aax_ctrl);
 
     adapterLock.unlock();
     // Latch on the plugin's answer, not ahead of it: CLAP forbids deactivate()
