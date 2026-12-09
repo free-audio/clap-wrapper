@@ -512,15 +512,34 @@ ClapAsAAX::ClapAsAAX(const char *effectid, int busconfig)
 
 ClapAsAAX::~ClapAsAAX()
 {
-  // Pro Tools does not shut down properly when closed via [X], so we must clean up
-  // defensively. Guard on _plugin: if EffectInit never completed the shared_ptr is
-  // null and calling into stop/deactivate would dereference it.
-  if (_plugin)
-  {
-    this->stopProcessing();
-    this->deactivatePlugin();
-  }
+  // an instance init call from now on finds nothing to remove
   ClapAsAAXRegistry::Unregister(this);
+
+  // Pro Tools does not shut down properly when closed via [X] and may skip
+  // Uninitialize(), so we must clean up defensively.
+  releasePlugin();
+}
+
+AAX_Result ClapAsAAX::Uninitialize()
+{
+  // The base class deletes the controller _aax_ctrl points to and removes the
+  // parameters, and the plugin may still call into both while it is
+  // deactivated and destroyed.
+  releasePlugin();
+  auto result = AAX_CEffectParameters::Uninitialize();
+  _aax_ctrl = nullptr;
+  return result;
+}
+
+void ClapAsAAX::releasePlugin()
+{
+  if (!_plugin) return;
+
+  stopProcessing();
+  deactivatePlugin();
+  _processAdapter.reset();
+  // CLAP destroy(); the plugin may call back into this host while it runs
+  _plugin.reset();
 }
 
 static void build_config_request(clap_audio_port_configuration_request *req, uint32_t numchannels,
@@ -990,7 +1009,7 @@ AAX_Result ClapAsAAX::NotificationReceived(AAX_CTypeID inNotificationType,
     case AAX_eNotificationEvent_SignalLatencyChanged:
     {
       int32_t newLatency;
-      if (_aax_ctrl->GetSignalLatency(&newLatency) == AAX_SUCCESS)
+      if (_aax_ctrl && _aax_ctrl->GetSignalLatency(&newLatency) == AAX_SUCCESS)
       {
         // from now on, the new latency is active
       }

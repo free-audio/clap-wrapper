@@ -188,6 +188,7 @@ class ClapAsAAX : public AAX_CEffectParameters,
   ClapAsAAX(const char *effectid, int busconfig);
   virtual ~ClapAsAAX();
   AAX_Result EffectInit() override;
+  AAX_Result Uninitialize() override;
   AAX_Result ResetFieldData(AAX_CFieldIndex iFieldIndex, void *oData, uint32_t iDataSize) const override;
   AAX_Result TimerWakeup() override;
   AAX_Result GetParameterIsAutomatable(AAX_CParamID iParameterID, AAX_CBoolean *itIs) const override;
@@ -286,7 +287,6 @@ class ClapAsAAX : public AAX_CEffectParameters,
 
  protected:
   Clap::Library *_library = nullptr;
-  std::shared_ptr<Clap::Plugin> _plugin;
 
   void *_creationcontext = nullptr;  // context from the CLAP library
   os::State _os_attached;
@@ -338,12 +338,20 @@ class ClapAsAAX : public AAX_CEffectParameters,
 
   ParamChangeQueue _paramsToProcess;
 
+  // Declared after everything it calls back into, so that it is destroyed
+  // first even when releasePlugin() did not run; clap_host_t::name points into
+  // _wrapper_hostname.
+  std::shared_ptr<Clap::Plugin> _plugin;
+
  private:
   std::string _predetermined_effectid;
   int _predetermined_busconfig = 0;
 
   // the chunk is the plugin's clap.state, not the base class's parameter chunk
   bool hasClapState() const;
+
+  // stops, deactivates and destroys the plugin; does nothing once it is gone
+  void releasePlugin();
 
   // from Clap::IAutomation
   std::vector<clap_id> _gesturedparameters;
