@@ -50,7 +50,8 @@ void AAXWrappedParameterInfo::notePosted(double aaxvalue)
 static void advanceTo(std::atomic<uint64_t> &count, uint64_t n)
 {
   uint64_t c = count.load(std::memory_order_relaxed);
-  while (c < n && !count.compare_exchange_weak(c, n, std::memory_order_acq_rel, std::memory_order_relaxed))
+  while (c < n &&
+         !count.compare_exchange_weak(c, n, std::memory_order_acq_rel, std::memory_order_relaxed))
   {
   }
 }

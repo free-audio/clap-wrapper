@@ -434,8 +434,8 @@ AAX_Result GetEffectDescriptions(AAX_ICollection *outCollection)
     // first plugin's, as its members are optional
     auto &plug = factory->plugins[0];
     const auto *info = factory->_pluginFactoryAAXInfo;
-    const char *manufacturer = (info && info->package_manufacturer) ? info->package_manufacturer
-                                                                     : plug->vendor;
+    const char *manufacturer =
+        (info && info->package_manufacturer) ? info->package_manufacturer : plug->vendor;
     const char *package = (info && info->package_name) ? info->package_name : plug->name;
     outCollection->SetManufacturerName(manufacturer ? manufacturer : "");
     outCollection->AddPackageName(package ? package : "");

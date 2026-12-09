@@ -288,7 +288,8 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
       std::string name = steminfo->name
                              ? steminfo->name
                              : fmt::format("{}/{}", steminfo->format_in, steminfo->format_out);
-      result.stemformats.push_back({name, steminfo->format_in, steminfo->format_out, steminfo->plugin_id});
+      result.stemformats.push_back(
+          {name, steminfo->format_in, steminfo->format_out, steminfo->plugin_id});
     }
     getMidiNodes(plug_aax_info, nullptr, nullptr, result);
     return result;
@@ -305,11 +306,11 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
       [](const clap_host_t *host, uint32_t flags) -> void {}};
   // a plugin may make its GUI depend on the host having one
   static const clap_host_gui_t micro_gui = {
-      [](const clap_host_t *host) -> void {},
-      [](const clap_host_t *host, uint32_t width, uint32_t height) -> bool { return false; },
-      [](const clap_host_t *host) -> bool { return false; },
-      [](const clap_host_t *host) -> bool { return false; },
-      [](const clap_host_t *host, bool was_destroyed) -> void {}};
+      [](const clap_host_t *) -> void {},                                     // resize_hints_changed
+      [](const clap_host_t *, uint32_t, uint32_t) -> bool { return false; },  // request_resize
+      [](const clap_host_t *) -> bool { return false; },                      // request_show
+      [](const clap_host_t *) -> bool { return false; },                      // request_hide
+      [](const clap_host_t *, bool) -> void {}};                              // closed
   static const clap_wrapper_host_information_t micro_wrapper_info = {
       [](const clap_host_t *host) -> const char * { return CLAP_WRAPPER_HOST_FLAVOR_AAX; },
       [](const clap_host_t *host) -> const char * { return nullptr; }};
