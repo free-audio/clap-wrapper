@@ -107,6 +107,8 @@ class Library
 #endif
 
   void setupPluginsFromPluginEntry(const char *p);
+  // deinit()s the entry if it is owed, releases the binary and forgets everything in it
+  void unload();
   bool _selfcontained = false;
   // init() succeeded, so deinit() is owed; CLAP allows it only then
   bool _initialized = false;
