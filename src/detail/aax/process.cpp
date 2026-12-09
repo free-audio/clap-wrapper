@@ -281,7 +281,7 @@ void AAXProcessAdapter::setupProcessing(
 void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
 {
   // transport
-  auto aax_transport = context->mTransportNode->GetTransport();
+  auto aax_transport = context->mTransportNode ? context->mTransportNode->GetTransport() : nullptr;
 
   // capture the MIDI output node for this cycle. enqueueOutputEvent() posts to
   // it directly while the plugin is inside _plugin->process() (the CLAP event
@@ -375,10 +375,11 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
   // to NOTE_ONs
   drainParameterQueue();
 
-  // check MIDI IN
-  if (_midi.inputNode && context->mInputNode)
+  // check MIDI IN; a node may have no buffer for this render
+  auto midiInputStream =
+      (_midi.inputNode && context->mInputNode) ? context->mInputNode->GetNodeBuffer() : nullptr;
+  if (midiInputStream)
   {
-    auto midiInputStream = context->mInputNode->GetNodeBuffer();
     const AAX_CMidiPacket *midiInPacketPtr = midiInputStream->mBuffer;
     auto numevents = midiInputStream->mBufferSize;
 
