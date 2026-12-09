@@ -338,4 +338,7 @@ class ClapAsAAX : public AAX_CEffectParameters,
   void onBeginEdit(clap_id id) override;
   void onPerformEdit(const clap_event_param_value_t *value) override;
   void onEndEdit(clap_id id) override;
+
+  // ends the touches of gestures the plugin left open
+  void releaseOpenGestures();
 };

@@ -10,7 +10,9 @@
 #include <vector>
 #include <memory>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <limits>
 
 // TODO: REmove
 #include "AAX_CLinearTaperDelegate.h"
@@ -42,6 +44,15 @@ typedef struct AAXWrappedParameterInfo
   std::string _aax_identifier;  // someone has to keep the buffer
   std::vector<AAX_CString> _names;
   int32_t _paramAAXIndex = 0;
+
+  // Pro Tools confirms every value the plugin posts through UpdateParameterNormalizedValue,
+  // with the same update source as a control surface. These two tell the confirmations
+  // apart from news. The audio thread (the plugin's edits) and host threads (changes for
+  // the plugin) both write them, so they are atomics.
+  // The plugin holds a gesture open on this parameter.
+  std::atomic<bool> _inGesture{false};
+  // The normalized value the plugin is known to hold, NaN while unknown.
+  std::atomic<double> _pluginValue{std::numeric_limits<double>::quiet_NaN()};
 
   inline bool isAutomatable() const
   {
@@ -81,6 +92,19 @@ typedef struct AAXWrappedParameterInfo
     double v = clapvalue;
     if (isStepped()) v = std::round(v);
     return std::clamp((v - _clap_param_info.min_value) / range, 0.0, 1.0);
+  }
+
+  // Whether two normalized values are the same value to the plugin. A host may carry a
+  // value as a float, so continuous values compare within a tolerance.
+  inline bool sameValue(double a, double b) const
+  {
+    if (isStepped()) return asClapValue(a) == asClapValue(b);
+    return std::fabs(a - b) <= 1e-7;
+  }
+  inline bool pluginHolds(double aaxvalue) const
+  {
+    const double known = _pluginValue.load();
+    return !std::isnan(known) && sameValue(aaxvalue, known);
   }
 
   // The plugin's text for a normalized value, and the normalized value for a text.

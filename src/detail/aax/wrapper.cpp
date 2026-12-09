@@ -797,11 +797,22 @@ AAX_Result ClapAsAAX::UpdateParameterNormalizedValue(AAX_CParamID iParameterID, 
   if (p == _parameterMap.end()) return AAX_ERROR_INVALID_PARAMETER_ID;
   auto *ptr = p->second.get();
 
-  _paramsToProcess.push(
-      {ptr->_clap_param_info.id, ptr->asClapValue(iValue), ptr->_clap_param_info.cookie});
-  // the next render takes it; while Pro Tools pauses the plugin, a flush does
-  _flushRequested.store(true);
+  // Pro Tools confirms every value the plugin posts itself, several blocks later. Handed
+  // back, those would drag a control the plugin is still moving back to older values.
+  // While the plugin's gesture runs, every update is such a confirmation, and outside of
+  // one a value the plugin already holds is no news to it either.
+  if (!ptr->_inGesture.load() && !ptr->pluginHolds(iValue))
+  {
+    if (_paramsToProcess.push(
+            {ptr->_clap_param_info.id, ptr->asClapValue(iValue), ptr->_clap_param_info.cookie}))
+    {
+      ptr->_pluginValue.store(iValue);
+      // the next render takes it; while Pro Tools pauses the plugin, a flush does
+      _flushRequested.store(true);
+    }
+  }
 
+  // AAX's own value and its listeners follow every update, the plugin's own ones included;
   // calling the base class makes sure that things like numParameterChanges are being updated
   return AAX_CEffectParameters::UpdateParameterNormalizedValue(iParameterID, iValue, iSource);
 }
@@ -1297,6 +1308,7 @@ void ClapAsAAX::deactivatePlugin()
     _plugin->deactivate();
     _processAdapter.reset();
   }
+  releaseOpenGestures();
 }
 
 void ClapAsAAX::startProcessing()
@@ -1326,31 +1338,52 @@ void ClapAsAAX::stopProcessing()
   }
 }
 
+// The three edit callbacks run on the audio thread (from process() or a flush in its stead),
+// while the host confirms on its own threads: they share only the atomics of the parameter.
+// A parameter can be missing in AAX's manager once the host has uninitialized the effect.
+
 void ClapAsAAX::onBeginEdit(clap_id id)
 {
   auto p = _parameterMapCLAP.find(id);
-  if (p != _parameterMapCLAP.end())
-  {
-    mParameterManager.GetParameter(p->second->_paramAAXIndex)->Touch();
-  }
+  if (p == _parameterMapCLAP.end()) return;
+
+  // a second begin without an end would leave a touch behind that no release ends
+  if (p->second->_inGesture.exchange(true)) return;
+  if (auto *param = mParameterManager.GetParameter(p->second->_paramAAXIndex)) param->Touch();
 }
 
 void ClapAsAAX::onPerformEdit(const clap_event_param_value_t *value)
 {
   auto p = _parameterMapCLAP.find(value->param_id);
-  if (p != _parameterMapCLAP.end())
+  if (p == _parameterMapCLAP.end()) return;
+
+  auto *info = p->second.get();
+  const double normalized = info->asAAXValue(value->value);
+  // before the post: the host may confirm before SetNormalizedValue() returns
+  info->_pluginValue.store(normalized);
+  if (auto *param = mParameterManager.GetParameter(info->_paramAAXIndex))
   {
-    auto *param = p->second.get();
-    mParameterManager.GetParameter(param->_paramAAXIndex)
-        ->SetNormalizedValue(param->asAAXValue(value->value));
+    param->SetNormalizedValue(normalized);
   }
 }
 
 void ClapAsAAX::onEndEdit(clap_id id)
 {
   auto p = _parameterMapCLAP.find(id);
-  if (p != _parameterMapCLAP.end())
+  if (p == _parameterMapCLAP.end()) return;
+
+  if (!p->second->_inGesture.exchange(false)) return;
+  if (auto *param = mParameterManager.GetParameter(p->second->_paramAAXIndex)) param->Release();
+}
+
+void ClapAsAAX::releaseOpenGestures()
+{
+  // A plugin deactivated in the middle of a gesture never sends its end. Pro Tools would
+  // keep the parameter touched, and every host change to it would be taken for a
+  // confirmation of the plugin's own edits.
+  for (auto &p : _parameterMapCLAP)
   {
-    mParameterManager.GetParameter(p->second->_paramAAXIndex)->Release();
+    if (!p.second->_inGesture.exchange(false)) continue;
+    if (auto *param = mParameterManager.GetParameter(p.second->_paramAAXIndex)) param->Release();
   }
 }
