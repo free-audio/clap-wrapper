@@ -98,17 +98,13 @@ AAXWrapper_inInstanceInitProc(const SAAX_Wrapper_AlgorithmicContext *inInstanceC
       // The instance is still reported as created: Pro Tools has no documented
       // handling for a failed instance init, and the render path answers with
       // silence for as long as the plugin stays down.
-      if (self->activatePlugin())
-      {
-        self->startProcessing();
-      }
+      self->addInstance();
       break;
     case AAX_eComponentInstanceInitAction_RemovingInstance:
       LOGDETAIL("removing instance");
       if (ClapAsAAXRegistry::Exists(self))
       {
-        self->stopProcessing();
-        self->deactivatePlugin();
+        self->removeInstance();
       }
       else
       {
@@ -529,11 +525,17 @@ void ClapAsAAX::releasePlugin()
 {
   // no idle tick may reach the plugin from here on
   _os_attached.off();
+
+  std::lock_guard<std::recursive_mutex> lifecycle(_lifecycleLock);
   if (!_plugin) return;
 
   stopProcessing();
   deactivatePlugin();
-  _processAdapter.reset();
+  {
+    // a render may still be under way
+    ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
+    _processAdapter.reset();
+  }
   // CLAP destroy(); the plugin may call back into this host while it runs
   _plugin.reset();
 }
@@ -1259,7 +1261,9 @@ bool ClapAsAAX::gui_request_hide()
 void ClapAsAAX::latency_changed()
 {
   if (!_plugin || !_plugin->_ext._latency || !_aax_ctrl) return;
-  _aax_ctrl->SetSignalLatency(_plugin->_ext._latency->get(_plugin->_plugin));
+  // activatePlugin() publishes again only what differs from _latency
+  _latency = _plugin->_ext._latency->get(_plugin->_plugin);
+  _aax_ctrl->SetSignalLatency(_latency);
   // will be signalled from the host with a latency notification
   // see AAX_eNotificationEvent_SignalLatencyChanged
 }
@@ -1279,12 +1283,14 @@ void ClapAsAAX::mark_dirty()
 
 void ClapAsAAX::restartPlugin()
 {
+  // AAX has no restart of its own; onIdle() deactivates and reactivates the
+  // plugin on the main thread.
+  _restartRequested.store(true);
 }
 
 void ClapAsAAX::request_process()
 {
-  // AAX has no host-facing way to ask for processing to start, the same as
-  // restartPlugin() above.
+  // AAX has no host-facing way to ask for processing to start.
 }
 
 bool ClapAsAAX::register_timer(uint32_t period_ms, clap_id *timer_id)
@@ -1403,6 +1409,8 @@ void ClapAsAAX::onIdle()
     _plugin->_plugin->on_main_thread(_plugin->_plugin);
   }
 
+  restartIfRequested();
+
   // CLAP timers are main-thread, and _timerObjects is only touched here and by
   // register_timer()/unregister_timer(), which are main-thread too
   if (_plugin->_ext._timer)
@@ -1447,12 +1455,16 @@ bool ClapAsAAX::activatePlugin()
       placeholderOutChannels = (uint32_t)AAX_STEM_FORMAT_CHANNEL_COUNT(stem_out);
     }
 
+    // process() renders and silences through the adapter, so on a restart it
+    // is replaced between two renders
+    std::unique_lock<ClapWrapper::detail::shared::SpinLock> adapterLock(_processOrFlushLock);
     _processAdapter = std::make_unique<AAXProcessAdapter>();
     _processAdapter->setupProcessing(_plugin->_plugin, _plugin->getSampleRate(), _plugin->_ext._params,
                                      _plugin->_ext._audioports, this, _gesturedparameters,
                                      _paramsToProcess, _midi_first_portid, _midi_prefer_mididialect,
                                      placeholderInChannels, placeholderOutChannels);
 
+    adapterLock.unlock();
     // Latch on the plugin's answer, not ahead of it: CLAP forbids deactivate()
     // on a plugin that never activated, and _activated is what deactivatePlugin()
     // and the destructor decide that from. The adapter stays: Pro Tools renders
@@ -1484,7 +1496,7 @@ void ClapAsAAX::deactivatePlugin()
   {
     _activated = false;
     _plugin->deactivate();
-    _processAdapter.reset();
+    // the adapter stays: process() silences through it until an activation replaces it
   }
   releaseOpenGestures();
 }
@@ -1495,6 +1507,8 @@ void ClapAsAAX::startProcessing()
   // can now legitimately have left it deactivated.
   if (!_activated) return;
 
+  // [audio-thread]: in its stead, between two renders of this instance
+  ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
   if (!_processing)
   {
     // Latch the flag on the plugin's answer, not ahead of it. CLAP is explicit
@@ -1509,10 +1523,74 @@ void ClapAsAAX::startProcessing()
 
 void ClapAsAAX::stopProcessing()
 {
+  // [audio-thread]: in its stead, between two renders of this instance
+  ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
   if (_processing)
   {
     _processing = false;
     _plugin->stop_processing();
+  }
+}
+
+namespace
+{
+// counts the instance init calls under way on the thread that holds _lifecycleLock
+struct InitCallScope
+{
+  int &depth;
+  explicit InitCallScope(int &d) : depth(d)
+  {
+    ++depth;
+  }
+  ~InitCallScope()
+  {
+    --depth;
+  }
+};
+}  // namespace
+
+bool ClapAsAAX::addInstance()
+{
+  std::lock_guard<std::recursive_mutex> lifecycle(_lifecycleLock);
+  InitCallScope scope(_initCallDepth);
+  // A plugin that refuses to activate must not be asked to start processing.
+  if (!activatePlugin()) return false;
+  startProcessing();
+  return true;
+}
+
+void ClapAsAAX::removeInstance()
+{
+  std::lock_guard<std::recursive_mutex> lifecycle(_lifecycleLock);
+  InitCallScope scope(_initCallDepth);
+  stopProcessing();
+  deactivatePlugin();
+}
+
+void ClapAsAAX::restartIfRequested()
+{
+  if (!_restartRequested.exchange(false)) return;
+
+  // Not while an instance init call is busy with the plugin, on another thread
+  // or - when the plugin runs a modal loop in there - further up this one.
+  std::unique_lock<std::recursive_mutex> lifecycle(_lifecycleLock, std::try_to_lock);
+  if (!lifecycle.owns_lock() || _initCallDepth > 0)
+  {
+    _restartRequested.store(true);
+    return;
+  }
+
+  // A plugin that is not active has nothing to restart: its next activation
+  // picks the change up.
+  if (!_activated) return;
+
+  // Pro Tools goes on rendering the instance meanwhile, and process() answers
+  // with silence until the plugin processes again.
+  stopProcessing();
+  deactivatePlugin();
+  if (activatePlugin())
+  {
+    startProcessing();
   }
 }
 

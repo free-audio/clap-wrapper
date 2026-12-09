@@ -282,6 +282,12 @@ class ClapAsAAX : public AAX_CEffectParameters,
   void startProcessing();
   void stopProcessing();
 
+  // AAX_eComponentInstanceInitAction_AddingNewInstance; false when the plugin
+  // refused to activate
+  bool addInstance();
+  // AAX_eComponentInstanceInitAction_RemovingInstance
+  void removeInstance();
+
   void process(SAAX_Wrapper_AlgorithmicContext *context);
 
  protected:
@@ -316,6 +322,13 @@ class ClapAsAAX : public AAX_CEffectParameters,
   std::atomic<bool> _wants_on_main_thread = false;
   bool _inIdle = false;  // main thread only
   std::atomic<bool> _flushRequested = false;
+  std::atomic<bool> _restartRequested = false;
+  // Serialises activation changes: the instance init callbacks, a restart and
+  // the teardown may come from different threads. Recursive, so that an init
+  // callback a host makes from inside one of them on the same thread cannot
+  // deadlock.
+  std::recursive_mutex _lifecycleLock;
+  int _initCallDepth = 0;  // guarded by _lifecycleLock
   // CLAP forbids params.flush() concurrently with process(); also guards the
   // reading side of _paramsToProcess
   ClapWrapper::detail::shared::SpinLock _processOrFlushLock;
@@ -352,6 +365,9 @@ class ClapAsAAX : public AAX_CEffectParameters,
 
   // stops, deactivates and destroys the plugin; does nothing once it is gone
   void releasePlugin();
+
+  // the plugin's request_restart(), carried out from onIdle()
+  void restartIfRequested();
 
   // from Clap::IAutomation
   std::vector<clap_id> _gesturedparameters;

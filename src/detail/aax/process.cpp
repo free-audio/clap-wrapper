@@ -59,6 +59,10 @@ void AAX_CALLBACK AAXWrapper_AlgorithmProcessProc(
 
 void ClapAsAAX::process(SAAX_Wrapper_AlgorithmicContext *context)
 {
+  // Taken for the silent path too: a restart replaces the adapter and changes
+  // the processing state under this lock while Pro Tools goes on rendering.
+  ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
+
   if (!_processAdapter) return;
 
   // CLAP forbids process() on a plugin that is not processing, which is where a
@@ -71,8 +75,6 @@ void ClapAsAAX::process(SAAX_Wrapper_AlgorithmicContext *context)
     _processAdapter->silenceOutputs(context);
     return;
   }
-
-  ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
 
   // this render delivers whatever a flush would have
   _flushRequested.store(false);
