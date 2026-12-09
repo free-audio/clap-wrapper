@@ -707,8 +707,7 @@ AAX_Result ClapAsAAX::GetParameterNumberOfSteps(AAX_CParamID iParameterID, int32
     return AAX_CEffectParameters::GetParameterNumberOfSteps(iParameterID, aNumSteps);
   }
 
-  auto &info = n->second->_clap_param_info;
-  if (!(info.flags & CLAP_PARAM_IS_STEPPED))
+  if (!n->second->isStepped())
   {
     // A continuous CLAP parameter has no step count of its own, but AAX still
     // requires a positive one: AAX_IParameter::SetNumberOfSteps documents that
@@ -975,6 +974,7 @@ void ClapAsAAX::setupParameters(const clap_plugin_t *plugin, const clap_plugin_p
   auto numparams = params->count(plugin);
   _paramsToProcess.init(numparams * 4);
 
+  bool hasMasterBypass = false;
   for (decltype(numparams) i = 0; i < numparams; ++i)
   {
     clap_param_info info;
@@ -996,7 +996,18 @@ void ClapAsAAX::setupParameters(const clap_plugin_t *plugin, const clap_plugin_p
       }
       paramname.append(info.name);
 
-      auto id = createAAXId(info.id);
+      // Pro Tools' bypass button drives the parameter that has the SDK's master bypass id
+      // (AAX_CEffectParameters::GetMasterBypassParameter()); the first bypass gets it.
+      std::string id;
+      if ((info.flags & CLAP_PARAM_IS_BYPASS) && !hasMasterBypass)
+      {
+        id = cDefaultMasterBypassID;
+        hasMasterBypass = true;
+      }
+      else
+      {
+        id = createAAXId(info.id);
+      }
 
       auto wrappedParam = std::make_shared<AAXWrappedParameterInfo_t>(plugin, params, info, id);
 

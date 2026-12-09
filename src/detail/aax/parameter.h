@@ -63,9 +63,10 @@ typedef struct AAXWrappedParameterInfo
   {
     return (_clap_param_info.flags & CLAP_PARAM_IS_AUTOMATABLE) != 0 && !isReadOnly();
   }
+  // CLAP_PARAM_IS_BYPASS implies a stepped parameter
   inline bool isStepped() const
   {
-    return (_clap_param_info.flags & CLAP_PARAM_IS_STEPPED) != 0;
+    return (_clap_param_info.flags & (CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_BYPASS)) != 0;
   }
   // A stepped parameter covers every integer in [min, max], so min=0 max=1 is 2 steps.
   inline uint32_t stepCount() const
