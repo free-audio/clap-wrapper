@@ -108,6 +108,8 @@ class Library
 
   void setupPluginsFromPluginEntry(const char *p);
   bool _selfcontained = false;
+  // init() succeeded, so deinit() is owed; CLAP allows it only then
+  bool _initialized = false;
 };
 
 }  // namespace Clap

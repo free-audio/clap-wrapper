@@ -179,7 +179,7 @@ bool Library::load(const fs::path &path)
 #if WIN
   if (_handle && !_selfcontained)
   {
-    if (_pluginEntry)
+    if (_pluginEntry && _initialized)
     {
       _pluginEntry->deinit();
     }
@@ -187,6 +187,7 @@ bool Library::load(const fs::path &path)
   }
   _handle = nullptr;
   _pluginEntry = nullptr;
+  _initialized = false;
   _handle = LoadLibraryW(path.native().c_str());
   if (_handle)
   {
@@ -285,8 +286,8 @@ void Library::useStaticEntry(const clap_plugin_entry_t *entry, const char *path)
   // entry under STATICALLY_LINKED_CLAP_ENTRY). clap_entry->init() must only
   // run once per deinit and the descriptor list must not accumulate
   // duplicates, so a repeated call with an already-initialized entry is a
-  // no-op. _pluginFactory is only set after a successful init.
-  if (_pluginEntry == entry && _pluginFactory) return;
+  // no-op.
+  if (_pluginEntry == entry && _initialized) return;
   _pluginEntry = entry;
   _selfcontained = true;
   setupPluginsFromPluginEntry(path ? path : "");
@@ -294,10 +295,13 @@ void Library::useStaticEntry(const clap_plugin_entry_t *entry, const char *path)
 
 void Library::setupPluginsFromPluginEntry(const char *path)
 {
+  // the flag belongs to the entry set now; an incompatible one gets no init()
+  _initialized = false;
   if (clap_version_is_compatible(_pluginEntry->clap_version))
   {
     if (_pluginEntry->init(path))
     {
+      _initialized = true;
       _pluginFactory =
           static_cast<const clap_plugin_factory *>(_pluginEntry->get_factory(CLAP_PLUGIN_FACTORY_ID));
       // prefer the newer version of the vst3 factory info, fall back to version 0
@@ -444,7 +448,7 @@ Library::Library()
 
 Library::~Library()
 {
-  if (_pluginEntry)
+  if (_pluginEntry && _initialized)
   {
     _pluginEntry->deinit();
   }
