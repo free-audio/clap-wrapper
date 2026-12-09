@@ -150,7 +150,8 @@ function(target_add_aax_wrapper)
 
         macos_include_clap_in_bundle(TARGET ${AX_TARGET}
                 MACOS_EMBEDDED_CLAP_LOCATION ${AX_MACOS_EMBEDDED_CLAP_LOCATION})
-        macos_bundle_flag(TARGET ${AX_TARGET})
+        macos_bundle_flag(TARGET ${AX_TARGET}
+                PKGINFO ${CLAP_WRAPPER_CMAKE_CURRENT_SOURCE_DIR}/cmake/aaxBundlePkgInfo)
     endif()
     if(WIN32)
         message(STATUS "clap-wrapper: Building AAX Bundle Folder")
