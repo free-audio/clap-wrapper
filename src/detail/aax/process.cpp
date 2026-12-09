@@ -115,15 +115,6 @@ AAXProcessAdapter::~AAXProcessAdapter()
   delete[] _output_ports;
 }
 
-void AAXProcessAdapter::applyBusSetting(const clap_plugin_t *plugin, const char *buslayout,
-                                        const clap_plugin_configurable_audio_ports_t *ext)
-{
-  if (ext)
-  {
-    // (1) convert buslayout to config
-    // (2) apply setup to plugin
-  }
-}
 void AAXProcessAdapter::setupProcessing(
     const clap_plugin_t *plugin, double samplerate, const clap_plugin_params_t *ext_param,
     const clap_plugin_audio_ports *ext_audio, Clap::IAutomation *automation,
