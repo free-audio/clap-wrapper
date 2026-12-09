@@ -147,6 +147,49 @@ static sAAXStemIndexToClapMap_t aaxchannelmaps[] = {
     {"9_1_6", AAX_eStemFormat_9_1_6, aax2clap_9_1_6, sizeof(aax2clap_9_1_6)},
 };
 
+void buildStemRequest(clap_audio_port_configuration_request &req, bool is_input, uint32_t port_index,
+                      uint32_t aaxStemformat)
+{
+  req.is_input = is_input;
+  req.port_index = port_index;
+  req.channel_count = AAX_STEM_FORMAT_CHANNEL_COUNT(aaxStemformat);
+  req.port_type = nullptr;  // unspecified, for a stem the table below does not know
+  req.port_details = nullptr;
+  switch (req.channel_count)
+  {
+    case 1:
+      req.port_type = CLAP_PORT_MONO;
+      break;
+    case 2:
+      req.port_type = CLAP_PORT_STEREO;
+      break;
+    default:
+      for (const auto &m : aaxchannelmaps)
+      {
+        if (m.aaxStemformat == aaxStemformat)
+        {
+          req.port_type = CLAP_PORT_SURROUND;
+          req.port_details = m.clapmap;
+          break;
+        }
+      }
+      break;
+  }
+}
+
+// Only the main ports follow the stem: the component declares no side-chain or
+// aux stems, so the host has no buffers for any other port, and CLAP leaves a
+// port that no request names as it is.
+static bool canApplyStems(const clap_plugin_configurable_audio_ports_t *ext, const clap_plugin_t *plugin,
+                          bool hasInput, bool hasOutput, uint32_t stemIn, uint32_t stemOut)
+{
+  clap_audio_port_configuration_request requests[2];
+  uint32_t n = 0;
+  if (hasInput) buildStemRequest(requests[n++], true, 0, stemIn);
+  if (hasOutput) buildStemRequest(requests[n++], false, 0, stemOut);
+  return n > 0 && ext->can_apply_configuration(plugin, requests, n);
+}
+
 // this function retrieves a list of available bus configurations that a plugin supports
 // when the
 plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
@@ -161,8 +204,6 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
     plug_aax_info = factory->_pluginFactoryAAXInfo->get_aax_info(factory->_pluginFactoryAAXInfo, index);
   }
   // -------------------------------------------------------------------------
-
-  using configrequests_t = std::vector<clap_audio_port_configuration_request>;
 
   if (plug_aax_info)
   {
@@ -234,71 +275,19 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
       auto ext_notes =
           (const clap_plugin_note_ports_t *)(tmpplug->get_extension(tmpplug, CLAP_EXT_NOTE_PORTS));
 
-      // build a bus setting ------------------
-      configrequests_t requests;
-      // bool standardconfig_is_mono_or_stereo = true;
-
       if (ext_aud)
       {
         if (ext_cap)
         {
-          // collect input and output definitions for each audio bus
-          // build a structure that reflects those busses and re use
-          // them the check of each stem formats.
+          const bool hasInput = ext_aud->count(tmpplug, true) > 0;
+          const bool hasOutput = ext_aud->count(tmpplug, false) > 0;
 
-          uint32_t numins = ext_aud->count(tmpplug, true);
-          uint32_t numout = ext_aud->count(tmpplug, false);
-          for (uint32_t i = 0; i < numins; ++i)
-          {
-            clap_audio_port_info_t info;
-            if (ext_aud->get(tmpplug, i, true, &info))
-            {
-              // {true, 0, 1, CLAP_PORT_MONO, nullptr},
-              requests.emplace_back(clap_audio_port_configuration_request{true, i, info.channel_count,
-                                                                          info.port_type, nullptr});
-            }
-          }
-          // collect output definition for each audio bus
-          for (uint32_t i = 0; i < numout; ++i)
-          {
-            clap_audio_port_info_t info;
-            if (ext_aud->get(tmpplug, i, false, &info))
-            {
-              // {false, 0, 1, CLAP_PORT_MONO, nullptr},
-              requests.emplace_back(clap_audio_port_configuration_request{false, i, info.channel_count,
-                                                                          info.port_type, nullptr});
-            }
-          }
-
-          // the config array is set, now go through the stem formats and check
-          // if their CLAP equivalents are valid.
+          // go through the stem formats and check if their CLAP equivalents are valid
           result.stemformats.clear();
           for (const auto &i : aaxchannelmaps)
           {
             // input and output have the same format
-            for (auto &c : requests)
-            {
-              // c.port_index and c.is_input is already set, now apply channel count and (optionally) surround channel map
-              c.channel_count = AAX_STEM_FORMAT_CHANNEL_COUNT(i.aaxStemformat);
-              switch (AAX_STEM_FORMAT_CHANNEL_COUNT(i.aaxStemformat))
-              {
-                case 1:
-                  c.port_type = CLAP_PORT_MONO;
-                  c.port_details = nullptr;
-                  break;
-                case 2:
-                  c.port_type = CLAP_PORT_STEREO;
-                  c.port_details = nullptr;
-                  break;
-                default:
-                  // assert(c.channel_count == i.mapsize);
-                  c.port_type = CLAP_PORT_SURROUND;
-                  c.port_details = i.clapmap;
-                  break;
-              }
-            }
-            // now check if the plugin accepts this
-            if (ext_cap->can_apply_configuration(tmpplug, &requests[0], (uint32_t)requests.size()))
+            if (canApplyStems(ext_cap, tmpplug, hasInput, hasOutput, i.aaxStemformat, i.aaxStemformat))
             {
               std::string configname = fmt::format("{}/{}", i.aaxStemformat, i.aaxStemformat);
 

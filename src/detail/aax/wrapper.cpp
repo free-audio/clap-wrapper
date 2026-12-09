@@ -544,27 +544,6 @@ void ClapAsAAX::releasePlugin()
   _plugin.reset();
 }
 
-static void build_config_request(clap_audio_port_configuration_request *req, uint32_t numchannels,
-                                 uint32_t index, bool is_input)
-{
-  req->is_input = is_input;
-  req->port_index = index;
-  req->channel_count = numchannels;
-  req->port_details = nullptr;  // will be updated if necessary
-  switch (numchannels)
-  {
-    case 1:
-      req->port_type = CLAP_PORT_MONO;
-      break;
-    case 2:
-      req->port_type = CLAP_PORT_STEREO;
-      break;
-    default:
-      req->port_type = "unknown";
-      break;
-  }
-}
-
 AAX_Result ClapAsAAX::EffectInit()
 {
   using namespace Clap;
@@ -611,31 +590,26 @@ AAX_Result ClapAsAAX::EffectInit()
           auto numOutChannels = AAX_STEM_FORMAT_CHANNEL_COUNT(stem_out);
           auto audioports = _plugin->_ext._audioports;
 
-          auto numInPorts = audioports->count(_plugin->_plugin, true);
-          auto numOutPorts = audioports->count(_plugin->_plugin, false);
+          auto numInPorts = audioports ? audioports->count(_plugin->_plugin, true) : 0;
+          auto numOutPorts = audioports ? audioports->count(_plugin->_plugin, false) : 0;
 
-          // building configuration requests for all ports, but configure it with the STEM format
-          for (uint32_t i = 0; i < numInPorts; ++i)
+          // The stem configures the main ports only: the component declares no
+          // side-chain or aux stems, and CLAP leaves the other ports as they are.
+          // Built like the scan's probe, so a stem it accepted applies here too.
+          clap_audio_port_configuration_request rq;
+          if (numInPorts > 0)
           {
-            // get the port info
-            //clap_audio_port_info_t p;
-            //audioports->get(_plugin->_plugin, i, true, &p); <- since port_index is not port.id, the port info is not needed
-            clap_audio_port_configuration_request rq;
-            build_config_request(&rq, numInChannels, i, true);
+            CLAPAAX::buildStemRequest(rq, true, 0, stem_in);
+            _configuration_requests.emplace_back(rq);
+          }
+          if (numOutPorts > 0)
+          {
+            CLAPAAX::buildStemRequest(rq, false, 0, stem_out);
             _configuration_requests.emplace_back(rq);
           }
 
-          for (uint32_t i = 0; i < numOutPorts; ++i)
-          {
-            // get the port info
-            clap_audio_port_info_t p;
-            audioports->get(_plugin->_plugin, i, false, &p);
-            clap_audio_port_configuration_request rq;
-            build_config_request(&rq, numOutChannels, i, false);
-            _configuration_requests.emplace_back(rq);
-          }
-
-          if (!_plugin->_ext._configurable_audio_ports->apply_configuration(
+          if (!_configuration_requests.empty() &&
+              !_plugin->_ext._configurable_audio_ports->apply_configuration(
                   _plugin->_plugin, _configuration_requests.data(),
                   (uint32_t)_configuration_requests.size()))
           {
