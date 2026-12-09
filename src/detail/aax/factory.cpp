@@ -16,9 +16,17 @@ namespace
 // clap_entry.deinit() from a static destructor aborts the host.
 Clap::Library *gClapLibrary = nullptr;
 
+// Whether this binary exports clap_entry itself. The constructor takes _pluginEntry from
+// that export even when its init() fails, so this is known before anything else is loaded.
+bool gOwnEntry = false;
+
 Clap::Library &clapLibrary()
 {
-  if (!gClapLibrary) gClapLibrary = new Clap::Library();
+  if (!gClapLibrary)
+  {
+    gClapLibrary = new Clap::Library();
+    gOwnEntry = gClapLibrary->_pluginEntry != nullptr;
+  }
   return *gClapLibrary;
 }
 }  // namespace
@@ -80,8 +88,10 @@ Clap::Library *guarantee_clap()
   // if there is no ClapLibrary yet
   if (!lib._pluginFactory)
   {
-    // if this binary does not already contain a CLAP entrypoint
-    if (!lib.hasEntryPoint())
+    // if this binary does not already contain a CLAP entrypoint - one that does uses that
+    // or nothing: when its init() fails or it has no plugins, a separately installed .clap
+    // of the same name must not stand in for it
+    if (!gOwnEntry && !lib.hasEntryPoint())
     {
       // try to find a clap which filename stem matches our own
       auto kx = os::getParentFolderName();
