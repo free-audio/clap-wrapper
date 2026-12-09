@@ -338,16 +338,18 @@ void Library::setupPluginsFromPluginEntry(const char *path)
         _pluginFactoryVst3InfoIsV1 = false;
         _pluginFactoryAUv2Info = nullptr;
         _pluginFactoryAUv2Legacy = nullptr;
+        _pluginFactoryAAXInfo = nullptr;
         _pluginFactoryARAInfo = nullptr;
         _pluginFactoryPresetDiscovery = nullptr;
       }
 
-      auto count = _pluginFactory->get_plugin_count(_pluginFactory);
+      // an entry without a plugin factory has no plugins
+      auto count = _pluginFactory ? _pluginFactory->get_plugin_count(_pluginFactory) : 0;
 
       for (decltype(count) i = 0; i < count; ++i)
       {
         auto desc = _pluginFactory->get_plugin_descriptor(_pluginFactory, i);
-        if (clap_version_is_compatible(desc->clap_version))
+        if (desc && clap_version_is_compatible(desc->clap_version))
         {
           plugins.push_back(desc);
         }
