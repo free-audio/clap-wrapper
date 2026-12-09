@@ -268,8 +268,14 @@ void AAXProcessAdapter::setupProcessing(
 
   _samplerate = samplerate;
 
-  _events.reserve(256);  // reserve enough  events for most things
-  _eventindices.reserve(_events.capacity());
+  // A render hands over the host's queued parameter changes and its MIDI. The
+  // queue is sized from the parameter count (four changes each, rounded up to
+  // a power of two), so twice that covers it; changes beyond what is reserved
+  // wait for the next render. process() and flush() never allocate.
+  _maxParamEvents = ext_param ? (size_t)ext_param->count(plugin) * 8 : 0;
+  _maxEvents = _maxParamEvents + kMaxMidiEvents;
+  _events.reserve(_maxEvents);
+  _eventindices.reserve(_maxEvents);
 
   _sysexIn.assign(kMaxSysExSize, 0);
   _sysexPool.assign(kSysExPoolSize, 0);
@@ -386,8 +392,7 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
         n.note.port_index = (int16_t)_midi.portIndex;
         n.note.velocity = midiInPacketPtr->mData[2] / 127.0;  // CLAP's velocity is 0..1
         n.note.key = midiInPacketPtr->mData[1];
-        _eventindices.push_back(_events.size());
-        _events.emplace_back(n);
+        pushEvent(n);
       }
       else if (status >= 0x80 && status < 0xF0)
       {
@@ -399,8 +404,7 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
         // program change and channel pressure have no second data byte
         n.midi.data[2] = midi1CVLength(status) > 2 ? midiInPacketPtr->mData[2] : 0;
 
-        _eventindices.push_back(_events.size());
-        _events.emplace_back(n);
+        pushEvent(n);
       }
       // system common and real-time messages are not passed on
 
@@ -487,16 +491,24 @@ void AAXProcessAdapter::drainParameterQueue()
   n.param.channel = -1;
   n.param.key = -1;
 
+  // what does not fit stays queued for the next render or flush
   ParamChange c;
-  while (_inqueue->pop(c))
+  while (_events.size() < _maxParamEvents && _inqueue->pop(c))
   {
     n.param.param_id = c.paramID;
     n.param.value = c.value;
     n.param.cookie = c.cookie;
 
-    _eventindices.push_back(_events.size());
-    _events.emplace_back(n);
+    pushEvent(n);
   }
+}
+
+void AAXProcessAdapter::pushEvent(const clap_multi_event_t &event)
+{
+  // never past what setupProcessing() reserved: no allocation on the audio thread
+  if (_events.size() >= _maxEvents) return;
+  _eventindices.push_back(_events.size());
+  _events.push_back(event);
 }
 
 bool AAXProcessAdapter::collectSysEx(const AAX_CMidiPacket *packet)
@@ -555,8 +567,7 @@ void AAXProcessAdapter::emitSysEx()
   n.sysex.port_index = _midi.portIndex;
   n.sysex.buffer = buffer;
   n.sysex.size = (uint32_t)_sysexInSize;
-  _eventindices.push_back(_events.size());
-  _events.emplace_back(n);
+  pushEvent(n);
 }
 
 void AAXProcessAdapter::flush()

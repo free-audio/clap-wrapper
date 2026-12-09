@@ -135,6 +135,12 @@ class AAXProcessAdapter
 
   std::vector<clap_multi_event_t> _events;
   std::vector<size_t> _eventindices;
+  // the events one render can hand over, reserved at setup; MIDI beyond its
+  // share is dropped, parameter changes beyond theirs stay queued
+  static constexpr size_t kMaxMidiEvents = 1024;
+  size_t _maxParamEvents = 0;
+  size_t _maxEvents = 0;
+  void pushEvent(const clap_multi_event_t &event);
   double _samplerate = 44100;
 
   // The channel pointers the ports hand out, port after port. The host only
