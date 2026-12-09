@@ -1270,7 +1270,10 @@ void ClapAsAAX::restartPlugin()
 
 void ClapAsAAX::request_process()
 {
-  // AAX has no host-facing way to ask for processing to start.
+  // AAX has no host-facing way to ask for processing to start. The next render clears
+  // this; while Pro Tools renders none, onIdle() flushes, so a plugin woken by something
+  // other than audio can still exchange its parameter events.
+  _flushRequested.store(true);
 }
 
 bool ClapAsAAX::register_timer(uint32_t period_ms, clap_id *timer_id)
