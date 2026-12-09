@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <mutex>
 
 // TODO: REmove
 #include "AAX_CLinearTaperDelegate.h"
@@ -42,7 +43,6 @@ typedef struct AAXWrappedParameterInfo
   const clap_plugin_params_t *_ext_params = nullptr;
   clap_param_info_t _clap_param_info;
   std::string _aax_identifier;  // someone has to keep the buffer
-  std::vector<AAX_CString> _names;
   int32_t _paramAAXIndex = 0;
 
   // Pro Tools confirms every value the plugin posts through UpdateParameterNormalizedValue,
@@ -118,9 +118,15 @@ typedef struct AAXWrappedParameterInfo
   bool textToValue(const char *text, double *aaxvalue) const;
 
   // The full name, and the longest of the names that has at most maxLength bytes (a
-  // negative maxLength sets no limit).
+  // negative maxLength sets no limit). The host asks from its own threads while a
+  // rescan on the main thread may replace the names, hence the lock.
   std::string fullName() const;
   std::string nameOfLength(int32_t maxLength) const;
+  void setNames(std::vector<AAX_CString> names);
+
+ private:
+  mutable std::mutex _namesLock;
+  std::vector<AAX_CString> _names;  // the full name first
 
 } AAXWrappedParameterInfo_t;
 

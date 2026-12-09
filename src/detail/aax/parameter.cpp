@@ -29,14 +29,16 @@ bool AAXWrappedParameterInfo::textToValue(const char *text, double *aaxvalue) co
 
 std::string AAXWrappedParameterInfo::fullName() const
 {
+  std::lock_guard<std::mutex> lock(_namesLock);
   return _names.empty() ? std::string(_clap_param_info.name) : _names.front().StdString();
 }
 
 std::string AAXWrappedParameterInfo::nameOfLength(int32_t maxLength) const
 {
+  std::lock_guard<std::mutex> lock(_namesLock);
   if (maxLength < 0 || _names.empty())
   {
-    std::string name = fullName();
+    std::string name = _names.empty() ? std::string(_clap_param_info.name) : _names.front().StdString();
     if (maxLength >= 0) truncateUTF8(name, (size_t)maxLength);
     return name;
   }
@@ -56,6 +58,12 @@ std::string AAXWrappedParameterInfo::nameOfLength(int32_t maxLength) const
   std::string name = shortest->StdString();
   truncateUTF8(name, limit);
   return name;
+}
+
+void AAXWrappedParameterInfo::setNames(std::vector<AAX_CString> names)
+{
+  std::lock_guard<std::mutex> lock(_namesLock);
+  _names = std::move(names);
 }
 
 AAX_ClapParamDisplayDelegate::AAX_ClapParamDisplayDelegate(

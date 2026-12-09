@@ -341,4 +341,7 @@ class ClapAsAAX : public AAX_CEffectParameters,
 
   // ends the touches of gestures the plugin left open
   void releaseOpenGestures();
+  // [main-thread] sets the AAX parameters to the values the plugin holds, after it loaded a
+  // state or asked for a value rescan
+  void syncParameterValuesFromPlugin();
 };

@@ -894,6 +894,7 @@ AAX_Result ClapAsAAX::SetChunk(AAX_CTypeID iChunkID, const AAX_SPlugInChunk *iCh
   _state.setData(data, iChunk->fSize);
   if (_plugin->_ext._state->load(_plugin->_plugin, _state))
   {
+    syncParameterValuesFromPlugin();
     return AAX_SUCCESS;
   }
   return AAX_ERROR_MALFORMED_CHUNK;
@@ -967,6 +968,35 @@ void ClapAsAAX::setupMIDIBusses(const clap_plugin_t *plugin, const clap_plugin_n
   }
 }
 
+// The name a parameter is shown with: its module path, then its own name.
+static std::string parameterName(const clap_param_info_t &info)
+{
+  std::string paramname;
+
+  if (info.module[0])
+  {
+    // ignore leading '/'
+    if (info.module[0] == '/')
+      paramname = info.module + 1;
+    else
+      paramname = info.module;
+
+    paramname.push_back('/');
+  }
+  paramname.append(info.name);
+  return paramname;
+}
+
+static std::vector<AAX_CString> shortNames(const std::string &name)
+{
+  std::vector<AAX_CString> names;
+  for (const auto &n : generateShortStrings(name))
+  {
+    names.emplace_back(n);
+  }
+  return names;
+}
+
 void ClapAsAAX::setupParameters(const clap_plugin_t *plugin, const clap_plugin_params_t *params)
 {
   if (!params) return;
@@ -982,19 +1012,7 @@ void ClapAsAAX::setupParameters(const clap_plugin_t *plugin, const clap_plugin_p
     {
       if (info.flags & CLAP_PARAM_IS_HIDDEN) continue;
 
-      std::string paramname;
-
-      if (info.module[0])
-      {
-        // ignore leading '/'
-        if (info.module[0] == '/')
-          paramname = info.module + 1;
-        else
-          paramname = info.module;
-
-        paramname.push_back('/');
-      }
-      paramname.append(info.name);
+      const std::string paramname = parameterName(info);
 
       // Pro Tools' bypass button drives the parameter that has the SDK's master bypass id
       // (AAX_CEffectParameters::GetMasterBypassParameter()); the first bypass gets it.
@@ -1010,13 +1028,7 @@ void ClapAsAAX::setupParameters(const clap_plugin_t *plugin, const clap_plugin_p
       }
 
       auto wrappedParam = std::make_shared<AAXWrappedParameterInfo_t>(plugin, params, info, id);
-
-      auto n = generateShortStrings(paramname);
-      wrappedParam->_names.reserve(n.size());
-      for (const auto &i : n)
-      {
-        wrappedParam->_names.emplace_back(AAX_CString(i));
-      }
+      wrappedParam->setNames(shortNames(paramname));
 
       // now to the lookup maps
       _parameterMap[id] = wrappedParam;
@@ -1044,32 +1056,82 @@ void ClapAsAAX::setupParameters(const clap_plugin_t *plugin, const clap_plugin_p
 
 void ClapAsAAX::param_rescan(clap_param_rescan_flags flags)
 {
-  // AAX does not support adding/removing parameters at runtime, so only the TEXT
-  // flag (display name changes) can be honoured — via AAX_CParameter::SetName(),
-  // which calls mAutomationDelegate->ParameterNameChanged() internally and triggers
-  // Pro Tools to refresh the name everywhere it is displayed.
-  if (!(flags & CLAP_PARAM_RESCAN_TEXT)) return;
-
+  // AAX cannot add or remove parameters at runtime, so ALL refreshes the ones there are.
+  // A rescan before setupParameters() (from the plugin's init()) finds none of them.
   if (!_plugin || !_plugin->_ext._params) return;
+  const bool all = (flags & CLAP_PARAM_RESCAN_ALL) != 0;
 
-  uint32_t count = _plugin->_ext._params->count(_plugin->_plugin);
-  for (uint32_t i = 0; i < count; ++i)
+  if (all || (flags & CLAP_PARAM_RESCAN_INFO))
   {
-    clap_param_info_t info;
-    if (!_plugin->_ext._params->get_info(_plugin->_plugin, i, &info)) continue;
+    // a name or module changed
+    auto *ext = _plugin->_ext._params;
+    const uint32_t count = ext->count(_plugin->_plugin);
+    for (uint32_t i = 0; i < count; ++i)
+    {
+      clap_param_info_t info;
+      if (!ext->get_info(_plugin->_plugin, i, &info)) continue;
 
-    auto it = _parameterMapCLAP.find(info.id);
-    if (it == _parameterMapCLAP.end()) continue;
+      auto it = _parameterMapCLAP.find(info.id);
+      if (it == _parameterMapCLAP.end()) continue;
 
-    auto &wrapped = *it->second;
+      auto &wrapped = *it->second;
+      const std::string name = parameterName(info);
+      if (name == wrapped.fullName()) continue;
 
-    // Update our cached copy so display delegates stay consistent.
-    strncpy(wrapped._clap_param_info.name, info.name, CLAP_NAME_SIZE - 1);
-    wrapped._clap_param_info.name[CLAP_NAME_SIZE - 1] = '\0';
+      // SetName() tells the host, which then asks for the names again
+      wrapped.setNames(shortNames(name));
+      if (auto *param = mParameterManager.GetParameter(wrapped._paramAAXIndex))
+      {
+        param->SetName(AAX_CString(name));
+      }
+    }
+  }
 
-    // Notify AAX; SetName() calls mAutomationDelegate->ParameterNameChanged() internally.
-    AAX_IParameter *aaxParam = mParameterManager.GetParameterByID(wrapped._aax_identifier.c_str());
-    if (aaxParam) aaxParam->SetName(AAX_CString(info.name));
+  if (all || (flags & CLAP_PARAM_RESCAN_TEXT))
+  {
+    // The value texts are not cached, the host asks whenever it shows one. Posting the
+    // current values makes its views ask again, as AAX_CParameter does when its display
+    // delegate changes. Ahead of a value sync, so that the newer values are posted last.
+    if (auto *delegate = AutomationDelegate())
+    {
+      for (auto &p : _parameterMapCLAP)
+      {
+        if (auto *param = mParameterManager.GetParameter(p.second->_paramAAXIndex))
+        {
+          delegate->PostCurrentValue(param->Identifier(), param->GetNormalizedValue());
+        }
+      }
+    }
+  }
+
+  if (all || (flags & CLAP_PARAM_RESCAN_VALUES))
+  {
+    syncParameterValuesFromPlugin();
+  }
+}
+
+void ClapAsAAX::syncParameterValuesFromPlugin()
+{
+  if (!_plugin || !_plugin->_ext._params) return;
+  auto *ext = _plugin->_ext._params;
+
+  for (auto &p : _parameterMapCLAP)
+  {
+    auto *info = p.second.get();
+    double value;
+    if (!ext->get_value(_plugin->_plugin, info->_clap_param_info.id, &value)) continue;
+
+    const double normalized = info->asAAXValue(value);
+    // as in onPerformEdit(): the host's confirmation is then no news to the plugin
+    info->_pluginValue.store(normalized);
+
+    // Only the values that moved. Each set touches the parameter, as the SDK's own
+    // AAX_CEffectParameters::SetChunk() does when it restores values.
+    auto *param = mParameterManager.GetParameter(info->_paramAAXIndex);
+    if (param && !info->sameValue(param->GetNormalizedValue(), normalized))
+    {
+      param->SetNormalizedValue(normalized);
+    }
   }
 }
 
