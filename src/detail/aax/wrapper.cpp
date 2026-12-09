@@ -718,9 +718,7 @@ AAX_Result ClapAsAAX::GetParameterNumberOfSteps(AAX_CParamID iParameterID, int32
     return AAX_CEffectParameters::GetParameterNumberOfSteps(iParameterID, aNumSteps);
   }
 
-  // A stepped parameter covers every integer in [min, max], so min=0 max=1 is 2 steps.
-  const double steps = std::floor(info.max_value) - std::ceil(info.min_value) + 1.0;
-  *aNumSteps = (int32_t)std::clamp(steps, 1.0, 2147483647.0);
+  *aNumSteps = (int32_t)n->second->stepCount();
   return AAX_SUCCESS;
 }
 
@@ -1004,6 +1002,13 @@ void ClapAsAAX::setupParameters(const clap_plugin_t *plugin, const clap_plugin_p
           _parameterMap[id]->_aax_identifier.c_str(), AAX_CString(paramname),
           wrappedParam->asAAXValue(info.default_value), AAX_CLinearTaperDelegate<double>(0, 1),
           AAX_ClapParamDisplayDelegate(wrappedParam), info.flags & CLAP_PARAM_IS_AUTOMATABLE);
+      if (wrappedParam->isStepped())
+      {
+        // a discrete parameter jumps between automation breakpoints instead of ramping
+        // through the values in between
+        p->SetType(AAX_eParameterType_Discrete);
+        p->SetNumberOfSteps(wrappedParam->stepCount());
+      }
       mParameterManager.AddParameter(p);
 
       // get the index and store it for fast retrieval

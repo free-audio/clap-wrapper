@@ -51,6 +51,13 @@ typedef struct AAXWrappedParameterInfo
   {
     return (_clap_param_info.flags & CLAP_PARAM_IS_STEPPED) != 0;
   }
+  // A stepped parameter covers every integer in [min, max], so min=0 max=1 is 2 steps.
+  inline uint32_t stepCount() const
+  {
+    const double steps =
+        std::floor(_clap_param_info.max_value) - std::ceil(_clap_param_info.min_value) + 1.0;
+    return (uint32_t)std::clamp(steps, 1.0, 2147483647.0);
+  }
 
   // AAX hands us a normalized [0, 1]; CLAP wants a value in [min_value, max_value].
   // A stepped parameter is discrete in CLAP, so the result is rounded to the nearest
