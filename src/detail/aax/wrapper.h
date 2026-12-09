@@ -190,7 +190,6 @@ class ClapAsAAX : public AAX_CEffectParameters,
   AAX_Result EffectInit() override;
   AAX_Result Uninitialize() override;
   AAX_Result ResetFieldData(AAX_CFieldIndex iFieldIndex, void *oData, uint32_t iDataSize) const override;
-  AAX_Result TimerWakeup() override;
   AAX_Result GetParameterIsAutomatable(AAX_CParamID iParameterID, AAX_CBoolean *itIs) const override;
   AAX_Result GetParameterNumberOfSteps(AAX_CParamID iParameterID, int32_t *aNumSteps) const override;
   AAX_Result GetParameterValueString(AAX_CParamID iParameterID, AAX_IString *oValueString,

@@ -704,24 +704,6 @@ AAX_Result ClapAsAAX::ResetFieldData(AAX_CFieldIndex iFieldIndex, void *oData, u
   return AAX_CEffectParameters::ResetFieldData(iFieldIndex, oData, iDataSize);
 }
 
-AAX_Result ClapAsAAX::TimerWakeup()
-{
-  // Fire any CLAP timers whose period has elapsed.
-  if (_plugin && _plugin->_ext._timer)
-  {
-    auto now = os::getTickInMS();
-    for (auto &to : _timerObjects)
-    {
-      if (to.period_ms > 0 && to.nexttick <= now)
-      {
-        to.nexttick = now + to.period_ms;
-        _plugin->_ext._timer->on_timer(_plugin->_plugin, to.timer_id);
-      }
-    }
-  }
-  return AAX_CEffectParameters::TimerWakeup();
-}
-
 AAX_Result ClapAsAAX::GetParameterIsAutomatable(AAX_CParamID iParameterID, AAX_CBoolean *itIs) const
 {
   auto n = this->_parameterMap.find(iParameterID);
@@ -1307,7 +1289,7 @@ void ClapAsAAX::request_process()
 
 bool ClapAsAAX::register_timer(uint32_t period_ms, clap_id *timer_id)
 {
-  // AAX TimerWakeup fires at roughly 30ms; clamp period to that minimum.
+  // the idle tick that fires the timers runs every 10-20 ms; clamp to 30 ms as the VST3 wrapper does
   if (period_ms < 30) period_ms = 30;
 
   auto now = os::getTickInMS();
@@ -1419,6 +1401,22 @@ void ClapAsAAX::onIdle()
     // this IS the main thread
     auto fo = _plugin->AlwaysMainThread();
     _plugin->_plugin->on_main_thread(_plugin->_plugin);
+  }
+
+  // CLAP timers are main-thread, and _timerObjects is only touched here and by
+  // register_timer()/unregister_timer(), which are main-thread too
+  if (_plugin->_ext._timer)
+  {
+    auto now = os::getTickInMS();
+    // by index: on_timer() may register a timer and grow the vector
+    for (size_t i = 0; i < _timerObjects.size(); ++i)
+    {
+      if (_timerObjects[i].period_ms > 0 && _timerObjects[i].nexttick <= now)
+      {
+        _timerObjects[i].nexttick = now + _timerObjects[i].period_ms;
+        _plugin->_ext._timer->on_timer(_plugin->_plugin, _timerObjects[i].timer_id);
+      }
+    }
   }
 
   _inIdle = false;
