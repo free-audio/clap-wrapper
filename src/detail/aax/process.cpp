@@ -484,7 +484,7 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
 void AAXProcessAdapter::drainParameterQueue()
 {
   clap_multi_event_t n;  // re-using the event, initializing everything we don't need twice
-  n.header = {sizeof(clap_multi_event_t), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0};
+  n.header = {sizeof(clap_event_param_value), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0};
   // AAX can not distinct between all of this, so set all to wildcard
   n.param.note_id = -1;
   n.param.port_index = -1;
