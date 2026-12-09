@@ -50,7 +50,8 @@ endfunction(can_build_aax)
 
 can_build_aax(CLAP_WRAPPER_CAN_BUILD_AAX)
 if (NOT PROJECT_IS_TOP_LEVEL)
-    set(CLAP_WRAPPER_CAN_BUILD_AAX TRUE PARENT_SCOPE)
+    # the wrapper functions run in the parent's scope, so hand it the result
+    set(CLAP_WRAPPER_CAN_BUILD_AAX ${CLAP_WRAPPER_CAN_BUILD_AAX} PARENT_SCOPE)
 endif()
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
