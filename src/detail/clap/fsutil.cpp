@@ -151,9 +151,10 @@ std::vector<fs::path> getValidCLAPSearchPaths()
 
 bool Library::load(const fs::path &path)
 {
-#if MAC
-  _pluginEntry = nullptr;
+  // what an earlier call loaded is done with
+  unload();
 
+#if MAC
   auto u8path = path.u8string();
   auto cs = CFStringCreateWithBytes(kCFAllocatorDefault, (uint8_t *)u8path.data(), u8path.size(),
                                     kCFStringEncodingUTF8, false);
@@ -169,34 +170,22 @@ bool Library::load(const fs::path &path)
   }
 
   auto db = CFBundleGetDataPointerForName(_bundle, CFSTR("clap_entry"));
+  if (!db)
+  {
+    // not a CLAP: nothing of it is kept
+    unload();
+    return false;
+  }
 
   _pluginEntry = (const clap_plugin_entry *)db;
 
   setupPluginsFromPluginEntry(u8path.c_str());
-  return _pluginEntry != nullptr;
+  return true;
 #endif
 
 #if WIN
-  if (_handle && !_selfcontained)
-  {
-    if (_pluginEntry)
-    {
-      _pluginEntry->deinit();
-    }
-    FreeLibrary(_handle);
-  }
-  _handle = nullptr;
-  _pluginEntry = nullptr;
   _handle = LoadLibraryW(path.native().c_str());
-  if (_handle)
-  {
-    if (!getEntryFunction(_handle, path.u8string().c_str()))
-    {
-      FreeLibrary(_handle);
-      _handle = nullptr;
-    }
-  }
-  else
+  if (!_handle)
   {
     auto err = ::GetLastError();
     if (err == ERROR_BAD_EXE_FORMAT)
@@ -207,27 +196,82 @@ bool Library::load(const fs::path &path)
     {
       OutputDebugStringA("Unable to load CLAP plugin via LoadLibrary\n");
     }
-    FreeLibrary(_handle);
-    _pluginEntry = nullptr;
+    return false;
   }
 
-  return _handle != nullptr;
+  if (!getEntryFunction(_handle, path.u8string().c_str()))
+  {
+    // deinit()s an entry that has no plugins, and leaves no pointer into the unloaded binary
+    unload();
+    return false;
+  }
+  return true;
 #endif
 
 #if LIN
-  int *iptr;
-
   auto u8path = path.u8string();
   _handle = dlopen(u8path.c_str(), RTLD_LOCAL | RTLD_LAZY);
   if (!_handle) return false;
 
-  iptr = (int *)dlsym(_handle, "clap_entry");
-  if (!iptr) return false;
+  auto iptr = dlsym(_handle, "clap_entry");
+  if (!iptr)
+  {
+    // not a CLAP: nothing of it is kept
+    unload();
+    return false;
+  }
 
   _pluginEntry = (const clap_plugin_entry_t *)iptr;
   setupPluginsFromPluginEntry(u8path.c_str());
   return true;
 #endif
+}
+
+void Library::unload()
+{
+  if (_pluginEntry && _initialized)
+  {
+    _pluginEntry->deinit();
+  }
+  _initialized = false;
+
+  // all of these point into the binary
+  _pluginEntry = nullptr;
+  _pluginFactory = nullptr;
+  _pluginFactoryVst3Info = nullptr;
+  _pluginFactoryVst3InfoIsV1 = false;
+  _pluginFactoryAUv2Info = nullptr;
+  _pluginFactoryAUv2Legacy = nullptr;
+  _pluginFactoryAAXInfo = nullptr;
+  _pluginFactoryARAInfo = nullptr;
+  _pluginFactoryPresetDiscovery = nullptr;
+  plugins.clear();
+
+#if MAC
+  if (_bundle)
+  {
+    CFRelease(_bundle);
+    _bundle = nullptr;
+  }
+#endif
+
+#if LIN
+  if (_handle)
+  {
+    dlclose(_handle);
+    _handle = nullptr;
+  }
+#endif
+
+#if WIN
+  // a binary that carries its own entry is not ours to unload
+  if (_handle && !_selfcontained)
+  {
+    FreeLibrary(_handle);
+  }
+  _handle = nullptr;
+#endif
+  _selfcontained = false;
 }
 
 // getting the information for a VST3 plugin at given index
@@ -285,8 +329,8 @@ void Library::useStaticEntry(const clap_plugin_entry_t *entry, const char *path)
   // entry under STATICALLY_LINKED_CLAP_ENTRY). clap_entry->init() must only
   // run once per deinit and the descriptor list must not accumulate
   // duplicates, so a repeated call with an already-initialized entry is a
-  // no-op. _pluginFactory is only set after a successful init.
-  if (_pluginEntry == entry && _pluginFactory) return;
+  // no-op.
+  if (_pluginEntry == entry && _initialized) return;
   _pluginEntry = entry;
   _selfcontained = true;
   setupPluginsFromPluginEntry(path ? path : "");
@@ -294,10 +338,13 @@ void Library::useStaticEntry(const clap_plugin_entry_t *entry, const char *path)
 
 void Library::setupPluginsFromPluginEntry(const char *path)
 {
+  // the flag belongs to the entry set now; an incompatible one gets no init()
+  _initialized = false;
   if (clap_version_is_compatible(_pluginEntry->clap_version))
   {
     if (_pluginEntry->init(path))
     {
+      _initialized = true;
       _pluginFactory =
           static_cast<const clap_plugin_factory *>(_pluginEntry->get_factory(CLAP_PLUGIN_FACTORY_ID));
       // prefer the newer version of the vst3 factory info, fall back to version 0
@@ -334,16 +381,18 @@ void Library::setupPluginsFromPluginEntry(const char *path)
         _pluginFactoryVst3InfoIsV1 = false;
         _pluginFactoryAUv2Info = nullptr;
         _pluginFactoryAUv2Legacy = nullptr;
+        _pluginFactoryAAXInfo = nullptr;
         _pluginFactoryARAInfo = nullptr;
         _pluginFactoryPresetDiscovery = nullptr;
       }
 
-      auto count = _pluginFactory->get_plugin_count(_pluginFactory);
+      // an entry without a plugin factory has no plugins
+      auto count = _pluginFactory ? _pluginFactory->get_plugin_count(_pluginFactory) : 0;
 
       for (decltype(count) i = 0; i < count; ++i)
       {
         auto desc = _pluginFactory->get_plugin_descriptor(_pluginFactory, i);
-        if (clap_version_is_compatible(desc->clap_version))
+        if (desc && clap_version_is_compatible(desc->clap_version))
         {
           plugins.push_back(desc);
         }
@@ -394,7 +443,8 @@ Library::Library()
     auto lhandle = dlopen(info.dli_fname, RTLD_LOCAL | RTLD_LAZY);
     if (lhandle)
     {
-      auto liptr = (int *)dlsym(_handle, "clap_entry");
+      // in this binary only: a null handle would search every library loaded globally
+      auto liptr = (int *)dlsym(lhandle, "clap_entry");
       if (liptr)
       {
         _handle = lhandle;  // as a result the Library dtor will dlclose me
@@ -402,6 +452,10 @@ Library::Library()
         _selfcontained = true;
 
         setupPluginsFromPluginEntry(info.dli_fname);
+      }
+      else
+      {
+        dlclose(lhandle);
       }
     }
   }
@@ -444,33 +498,7 @@ Library::Library()
 
 Library::~Library()
 {
-  if (_pluginEntry)
-  {
-    _pluginEntry->deinit();
-  }
-#if MAC
-  // FIXME keep the bundle ref and free it here
-  if (_bundle)
-  {
-    CFRelease(_bundle);
-    _bundle = nullptr;
-  }
-#endif
-
-#if LIN
-  if (_handle)
-  {
-    dlclose(_handle);
-    _handle = nullptr;
-  }
-#endif
-
-#if WIN
-  if (_handle && !_selfcontained)
-  {
-    FreeLibrary(_handle);
-  }
-#endif
+  unload();
 }
 
 }  // namespace Clap

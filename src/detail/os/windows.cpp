@@ -136,8 +136,8 @@ void WindowsHelper::init()
   wc.lpszClassName = className.c_str();
   RegisterClassExW(&wc);
 
+  // the class gives the window its procedure
   _msgWin = CreateWindowExW(0, className.c_str(), NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, 0, 0, 0);
-  SetWindowLongW(_msgWin, GWLP_WNDPROC, (LONG_PTR)&Wndproc);
   _timer = SetTimer(_msgWin, 0, 20, NULL);
 }
 
