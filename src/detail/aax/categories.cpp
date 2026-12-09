@@ -32,7 +32,7 @@ static const struct _translation
     {CLAP_PLUGIN_FEATURE_EQUALIZER        , AAX_ePlugInCategory_EQ},
     {CLAP_PLUGIN_FEATURE_DEESSER          , AAX_ePlugInCategory_NoiseReduction},
     {CLAP_PLUGIN_FEATURE_PHASE_VOCODER    , AAX_ePlugInCategory_Harmonic},
-    {CLAP_PLUGIN_FEATURE_GRANULAR         , AAX_ePlugInCategory_SWGenerators},
+    // granular: no entry, it is a technique, not a source; a granular instrument says "instrument"
     {CLAP_PLUGIN_FEATURE_FREQUENCY_SHIFTER, AAX_ePlugInCategory_Modulation},
     {CLAP_PLUGIN_FEATURE_PITCH_SHIFTER    , AAX_ePlugInCategory_PitchShift},
 
