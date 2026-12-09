@@ -194,15 +194,27 @@ function(target_copy_after_build)
         set(postfix "clap")
         set(macdir "CLAP")
         set(lindir ".clap")
+    elseif (${CAB_FLAVOR} STREQUAL "aax")
+        set(postfix "aaxplugin")
     endif ()
 
     if (APPLE)
+        set(macdest "~/Library/Audio/Plug-Ins/${macdir}")
+        if (${CAB_FLAVOR} STREQUAL "aax")
+            # AAX has no per-user folder, Pro Tools loads only from the system one. That is not
+            # created here: without it there is no Pro Tools to copy for
+            set(macdest "/Library/Application Support/Avid/Audio/Plug-Ins")
+            if (NOT EXISTS "${macdest}")
+                message(STATUS "clap-wrapper: not copying ${CAB_TARGET} after build, there is no ${macdest}")
+                return()
+            endif()
+        endif()
         message(STATUS "clap-wrapper: will copy ${CAB_TARGET} / ${CAB_FLAVOR} after build")
         set(input_bundle "$<TARGET_FILE_DIR:${CAB_TARGET}>/../../../$<TARGET_PROPERTY:${CAB_TARGET},LIBRARY_OUTPUT_NAME>.${postfix}")
         add_custom_command(TARGET ${CAB_TARGET} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E make_directory "~/Library/Audio/Plug-Ins/${macdir}"
-                COMMAND ${CMAKE_COMMAND} -E echo installing "${input_bundle}" "~/Library/Audio/Plug-Ins/${macdir}/$<TARGET_PROPERTY:${CAB_TARGET},LIBRARY_OUTPUT_NAME>.${postfix}"
-                COMMAND ${CMAKE_COMMAND} -E copy_directory "${input_bundle}" "~/Library/Audio/Plug-Ins/${macdir}/$<TARGET_PROPERTY:${CAB_TARGET},LIBRARY_OUTPUT_NAME>.${postfix}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${macdest}"
+                COMMAND ${CMAKE_COMMAND} -E echo installing "${input_bundle}" "${macdest}/$<TARGET_PROPERTY:${CAB_TARGET},LIBRARY_OUTPUT_NAME>.${postfix}"
+                COMMAND ${CMAKE_COMMAND} -E copy_directory "${input_bundle}" "${macdest}/$<TARGET_PROPERTY:${CAB_TARGET},LIBRARY_OUTPUT_NAME>.${postfix}"
                 )
     elseif (UNIX)
         message(STATUS "clap-wrapper: will copy ${CAB_TARGET} / ${CAB_FLAVOR} after build")
@@ -284,9 +296,15 @@ function(macos_app_category category result)
 endfunction(macos_app_category)
 
 # add a SetFile POST_BUILD for bundles if you aren't using xcode
+# PKGINFO: the PkgInfo file to copy, for a bundle that is not BNDL????; Xcode derives it from the
+# CFBundlePackageType and CFBundleSignature in the Info.plist instead
 function(macos_bundle_flag)
-    set(oneValueArgs TARGET)
+    set(oneValueArgs TARGET PKGINFO)
     cmake_parse_arguments(MBF "" "${oneValueArgs}" "" ${ARGN})
+
+    if ("${MBF_PKGINFO}" STREQUAL "")
+        set(MBF_PKGINFO ${CLAP_WRAPPER_CMAKE_CURRENT_SOURCE_DIR}/cmake/macBundlePkgInfo)
+    endif()
 
     if (NOT APPLE)
         message(WARNING "Calling macos_bundle_flag on non APPLE system. Is this intentional?")
@@ -297,7 +315,7 @@ function(macos_bundle_flag)
         add_custom_command(TARGET ${MBF_TARGET} POST_BUILD
             WORKING_DIRECTORY $<TARGET_PROPERTY:${MBF_TARGET},LIBRARY_OUTPUT_DIRECTORY>
             COMMAND ${CMAKE_COMMAND} -E copy
-                ${CLAP_WRAPPER_CMAKE_CURRENT_SOURCE_DIR}/cmake/macBundlePkgInfo
+                ${MBF_PKGINFO}
                 "$<TARGET_FILE_DIR:${MBF_TARGET}>/../PkgInfo")
     endif()
     set_target_properties(${MBF_TARGET}

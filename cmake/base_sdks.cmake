@@ -267,6 +267,10 @@ endfunction(guarantee_auv2sdk)
 function(guarantee_aaxsdk)
     MESSAGE("guarantee aax SDK")
     if (TARGET base-sdk-aax)
+        # every AAX target needs the root (target_add_aax_wrapper takes AAX_Exports.cpp from
+        # it), not only the one that set the SDK up - also when it was searched or downloaded
+        get_property(_aax_sdk_root GLOBAL PROPERTY CLAP_WRAPPER_AAX_SDK_ROOT)
+        set(AAX_SDK_ROOT "${_aax_sdk_root}" PARENT_SCOPE)
         return()
     endif()
 
@@ -288,7 +292,9 @@ function(guarantee_aaxsdk)
                 # GIT_SUBMODULES base public.sdk pluginterfaces cmake
                 SOURCE_DIR cpm/aaxsdk
         )
-        set(AAX_SDK_ROOT "${CMAKE_CURRENT_BINARY_DIR}/cpm/aaxsdk")
+        # where CPM put it: a CPM_aaxsdk_SOURCE override or an earlier add of the package
+        # is not in this directory
+        set(AAX_SDK_ROOT "${aaxsdk_SOURCE_DIR}")
 
     else()
         message(STATUS "searching sdk")
@@ -408,7 +414,8 @@ function(guarantee_aaxsdk)
 
     target_link_libraries(base-sdk-aax PUBLIC clap-wrapper-sanitizer-options)
 
-    # finally pass to parent scope
+    # finally pass to parent scope, and keep it for the next AAX target
+    set_property(GLOBAL PROPERTY CLAP_WRAPPER_AAX_SDK_ROOT "${AAX_SDK_ROOT}")
     set(AAX_SDK_ROOT ${AAX_SDK_ROOT} PARENT_SCOPE)
 
 endfunction(guarantee_aaxsdk)
