@@ -89,14 +89,13 @@ class AAXProcessAdapter
   };
 
   ~AAXProcessAdapter();
-  void applyBusSetting(const clap_plugin_t *plugin, const char *buslayout,
-                       const clap_plugin_configurable_audio_ports_t *ext);
   void setupProcessing(const clap_plugin_t *plugin, double samplerate,
                        const clap_plugin_params_t *ext_param, const clap_plugin_audio_ports *ext_audio,
                        Clap::IAutomation *automation, std::vector<clap_id> &gesturedParameters,
                        ParamChangeQueue &inqueue, const MidiSetup &midi, uint32_t placeholderInChannels,
                        uint32_t placeholderOutChannels, const AAX_IController *controller);
-  void process(SAAX_Wrapper_AlgorithmicContext *context);
+  // steadyTime: the samples of every render since the instance was created
+  void process(SAAX_Wrapper_AlgorithmicContext *context, int64_t steadyTime);
   // Zero every output channel of this render context. Used in place of
   // process() when CLAP does not allow the plugin to be rendered.
   void silenceOutputs(SAAX_Wrapper_AlgorithmicContext *context);
@@ -348,8 +347,14 @@ class ClapAsAAX : public AAX_CEffectParameters,
   // _parameterMap maps the AAX CParamID to the wrapped parameter
   std::map<std::string, std::shared_ptr<AAXWrappedParameterInfo_t>> _parameterMap;
   std::map<uint32_t, std::shared_ptr<AAXWrappedParameterInfo_t>> _parameterMapCLAP;
+  // the plugin as the parameters' string conversions reach it, see AAXPluginAccess
+  std::shared_ptr<AAXPluginAccess> _pluginAccess = std::make_shared<AAXPluginAccess>();
 
   Wrapped_AAX_GUI *_aax_view = nullptr;
+  // a size the plugin asked for off the main thread, width << 16 | height, that onIdle()
+  // applies; kNoResizeRequest when there is none
+  static constexpr uint32_t kNoResizeRequest = 0xffffffff;
+  std::atomic<uint32_t> _guiResizeRequest = kNoResizeRequest;
 
   AAX_IController *_aax_ctrl = nullptr;
 
@@ -381,6 +386,9 @@ class ClapAsAAX : public AAX_CEffectParameters,
   // CLAP forbids params.flush() concurrently with process(); also guards the
   // reading side of _paramsToProcess
   ClapWrapper::detail::shared::SpinLock _processOrFlushLock;
+  // clap_process::steady_time: the samples of every render so far, across restarts;
+  // render-side, under _processOrFlushLock
+  int64_t _steadyTime = 0;
   uint32_t _latency = 0;
 
   std::unique_ptr<AAXProcessAdapter> _processAdapter;
@@ -408,6 +416,8 @@ class ClapAsAAX : public AAX_CEffectParameters,
  private:
   std::string _predetermined_effectid;
   int _predetermined_busconfig = 0;
+  // this instance's registration, which the algorithm's private data carries
+  uint64_t _registrySerial = 0;
 
   // the chunk is the plugin's clap.state, not the base class's parameter chunk
   bool hasClapState() const;

@@ -21,6 +21,22 @@
 #include "AAX_CUnitDisplayDelegateDecorator.h"
 
 class ClapAsAAX;
+namespace Clap
+{
+class Plugin;
+}
+
+// The plugin as the parameters' string conversions reach it, shared by all parameters of an
+// instance. The host converts on its own threads and may still convert once the plugin is
+// destroyed, so a conversion runs under the lock, and the wrapper empties this under the
+// lock before the plugin's destroy(). Recursive, as the host may convert again on the same
+// thread from within a call into the plugin.
+struct AAXPluginAccess
+{
+  std::recursive_mutex lock;
+  Clap::Plugin *plugin = nullptr;
+  const clap_plugin_params_t *params = nullptr;
+};
 
 // Cuts text to at most maxBytes without splitting a UTF-8 sequence. AAX measures strings
 // in bytes (AAX_CString::Length()), and a limit kept in bytes holds in characters too.
@@ -34,25 +50,39 @@ inline void truncateUTF8(std::string &text, size_t maxBytes)
 
 typedef struct AAXWrappedParameterInfo
 {
-  AAXWrappedParameterInfo(const clap_plugin_t *plugin, const clap_plugin_params_t *ext_params,
-                          const clap_param_info_t &ci, const std::string identifier)
-    : _plugin(plugin), _ext_params(ext_params), _clap_param_info(ci), _aax_identifier(identifier)
+  AAXWrappedParameterInfo(std::shared_ptr<AAXPluginAccess> access, const clap_param_info_t &ci,
+                          const std::string identifier)
+    : _access(std::move(access)), _clap_param_info(ci), _aax_identifier(identifier)
   {
   }
-  const clap_plugin_t *_plugin;
-  const clap_plugin_params_t *_ext_params = nullptr;
+  std::shared_ptr<AAXPluginAccess> _access;
   clap_param_info_t _clap_param_info;
   std::string _aax_identifier;  // someone has to keep the buffer
   int32_t _paramAAXIndex = 0;
+  size_t _queueSlot = 0;  // its overflow slot in the queue to the render
 
   // Pro Tools confirms every value the plugin posts through UpdateParameterNormalizedValue,
-  // with the same update source as a control surface. These two tell the confirmations
-  // apart from news. The audio thread (the plugin's edits) and host threads (changes for
-  // the plugin) both write them, so they are atomics.
+  // with the same update source as a control surface, and several blocks later: after newer
+  // posts, and after the gesture they belong to. These tell the confirmations apart from
+  // news. The audio thread (the plugin's edits), the main thread (values read back from the
+  // plugin) and host threads (changes for the plugin) share them, so they are atomics.
   // The plugin holds a gesture open on this parameter.
   std::atomic<bool> _inGesture{false};
   // The normalized value the plugin is known to hold, NaN while unknown.
   std::atomic<double> _pluginValue{std::numeric_limits<double>::quiet_NaN()};
+  // The latest values posted for the plugin; those from _confirmedCount on await their
+  // confirmation. Older ones are forgotten, and their confirmations count as news.
+  static constexpr uint64_t kPostedValues = 16;
+  std::atomic<double> _posted[kPostedValues] = {};
+  std::atomic<uint64_t> _postedCount{0};
+  std::atomic<uint64_t> _confirmedCount{0};
+
+  // Records a value about to be posted to AAX for the plugin.
+  void notePosted(double aaxvalue);
+  // Whether an update confirms a posted value; it and the posts before it are then done with.
+  bool takeConfirmation(double aaxvalue);
+  // A change from the host overtakes the posts not confirmed yet.
+  void confirmAll();
 
   inline bool isReadOnly() const
   {

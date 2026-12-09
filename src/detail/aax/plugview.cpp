@@ -50,8 +50,8 @@ void Wrapped_AAX_GUI::CreateEffectView(void *inSystemWindow)
   auto params = this->GetEffectParameters();
   auto clap = dynamic_cast<ClapAsAAX *>(params);
 
-  // The AAX GUI is registered before there is a plugin to ask, so a plugin without a GUI,
-  // or with none that embeds into this kind of window, gets here too and shows nothing.
+  // The scan registers the AAX GUI only for a plugin that has one for this kind of window,
+  // but a plugin described by its aax-info is not scanned and can get here without one.
   auto gui = (clap && clap->_plugin) ? clap->_plugin->_ext._gui : nullptr;
   bool parented = false;
 
@@ -132,6 +132,12 @@ AAX_Result Wrapped_AAX_GUI::GetViewSize(AAX_Point *oEffectViewSize) const
   }
 
   return AAX_SUCCESS;
+}
+
+void Wrapped_AAX_GUI::releasePluginGui()
+{
+  // the same teardown, which leaves the host's container alone
+  DeleteViewContainer();
 }
 
 bool Wrapped_AAX_GUI::setWindowSize(uint32_t width, uint32_t height)

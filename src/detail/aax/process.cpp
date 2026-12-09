@@ -20,6 +20,30 @@ uint32_t midi1CVLength(uint8_t status)
   return (hi == 0xC0 || hi == 0xD0) ? 2 : 3;
 }
 
+// MIDI 1.0 system common and real-time message length from the status byte, 0 for the
+// undefined ones and for SysEx, which comes as a message of its own.
+uint32_t midi1SystemLength(uint8_t status)
+{
+  switch (status)
+  {
+    case 0xF2:  // song position pointer
+      return 3;
+    case 0xF1:  // MTC quarter frame
+    case 0xF3:  // song select
+      return 2;
+    case 0xF6:  // tune request
+    case 0xF8:  // timing clock
+    case 0xFA:  // start
+    case 0xFB:  // continue
+    case 0xFC:  // stop
+    case 0xFE:  // active sensing
+    case 0xFF:  // system reset
+      return 1;
+    default:
+      return 0;
+  }
+}
+
 // Pro Tools only routes a fixed set of channel-voice messages out of a plug-in
 // (per AAX_IMIDINode::PostMIDIPacket docs): note on/off, poly & channel pressure,
 // pitch bend, program change, and bank-select (controller #0). Everything else
@@ -71,9 +95,13 @@ void ClapAsAAX::process(SAAX_Wrapper_AlgorithmicContext *context)
   // not clear the algorithm's output buffers between renders, so hand it silence
   // rather than whatever they happened to hold. The flush request stays pending:
   // no render is going to carry those events, so onIdle() still owes them.
+  // the samples of every render pass, rendered or silenced, so that a plugin can tell how
+  // long it did not process
+  const int64_t frames = context->mNumSamples ? *context->mNumSamples : 0;
   if (!_processing)
   {
     _processAdapter->silenceOutputs(context);
+    _steadyTime += frames;
     return;
   }
 
@@ -81,7 +109,8 @@ void ClapAsAAX::process(SAAX_Wrapper_AlgorithmicContext *context)
   _flushRequested.store(false);
 
   // process
-  _processAdapter->process(context);
+  _processAdapter->process(context, _steadyTime);
+  _steadyTime += frames;
 }
 
 void AAXProcessAdapter::silenceOutputs(SAAX_Wrapper_AlgorithmicContext *context)
@@ -115,15 +144,6 @@ AAXProcessAdapter::~AAXProcessAdapter()
   delete[] _output_ports;
 }
 
-void AAXProcessAdapter::applyBusSetting(const clap_plugin_t *plugin, const char *buslayout,
-                                        const clap_plugin_configurable_audio_ports_t *ext)
-{
-  if (ext)
-  {
-    // (1) convert buslayout to config
-    // (2) apply setup to plugin
-  }
-}
 void AAXProcessAdapter::setupProcessing(
     const clap_plugin_t *plugin, double samplerate, const clap_plugin_params_t *ext_param,
     const clap_plugin_audio_ports *ext_audio, Clap::IAutomation *automation,
@@ -259,7 +279,7 @@ void AAXProcessAdapter::setupProcessing(
   }
 
   // setup process structure
-  _proc.steady_time = -1;  // change later
+  _proc.steady_time = 0;  // every render sets it
   _proc.frames_count =
       gAAXMaxBlockSizeInSamples;           // AAX usually uses 1024, may update during the process call
   _proc.transport = &_transport;           // point to transport field (updated during process call)
@@ -287,10 +307,12 @@ void AAXProcessAdapter::setupProcessing(
   _sysexInActive = false;
 }
 
-void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
+void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context, int64_t steadyTime)
 {
+  _proc.steady_time = steadyTime;
+
   // transport
-  auto aax_transport = context->mTransportNode->GetTransport();
+  auto aax_transport = context->mTransportNode ? context->mTransportNode->GetTransport() : nullptr;
 
   // capture the MIDI output node for this cycle. enqueueOutputEvent() posts to
   // it directly while the plugin is inside _plugin->process() (the CLAP event
@@ -384,10 +406,11 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
   // to NOTE_ONs
   drainParameterQueue();
 
-  // check MIDI IN
-  if (_midi.inputNode && context->mInputNode)
+  // check MIDI IN; a node may have no buffer for this render
+  auto midiInputStream =
+      (_midi.inputNode && context->mInputNode) ? context->mInputNode->GetNodeBuffer() : nullptr;
+  if (midiInputStream)
   {
-    auto midiInputStream = context->mInputNode->GetNodeBuffer();
     const AAX_CMidiPacket *midiInPacketPtr = midiInputStream->mBuffer;
     auto numevents = midiInputStream->mBufferSize;
 
@@ -432,7 +455,18 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
 
         pushEvent(n);
       }
-      // system common and real-time messages are not passed on
+      else if (const uint32_t length = midi1SystemLength(status))
+      {
+        // a CLAP_EVENT_MIDI is any MIDI 1.0 message of up to three bytes; unused ones are 0
+        n.midi.header.type = CLAP_EVENT_MIDI;
+        n.midi.header.size = sizeof(clap_event_midi);
+        n.midi.port_index = _midi.portIndex;
+        n.midi.data[0] = status;
+        n.midi.data[1] = length > 1 ? midiInPacketPtr->mData[1] : 0;
+        n.midi.data[2] = length > 2 ? midiInPacketPtr->mData[2] : 0;
+
+        pushEvent(n);
+      }
 
       ++midiInPacketPtr;
       --numevents;
