@@ -179,6 +179,23 @@ class AAXProcessAdapter
   // MIDI
   MidiSetup _midi;
 
+  // Incoming SysEx comes in packets of up to four bytes. A message is put
+  // together in _sysexIn and, once complete, copied to _sysexPool, which holds
+  // the messages handed to one process() call. Both are sized at setup; a
+  // message that does not fit is dropped.
+  static constexpr size_t kMaxSysExSize = 4096;
+  static constexpr size_t kSysExPoolSize = 4 * kMaxSysExSize;
+  std::vector<uint8_t> _sysexIn;
+  size_t _sysexInSize = 0;
+  bool _sysexInActive = false;  // between an 0xF0 and its 0xF7
+  uint32_t _sysexInTime = 0;
+  std::vector<uint8_t> _sysexPool;
+  size_t _sysexPoolUsed = 0;
+
+  // true for a packet that belongs to a SysEx message
+  bool collectSysEx(const AAX_CMidiPacket *packet);
+  void emitSysEx();
+
   // Local MIDI output node for the current process() call, captured from the
   // AAX algorithm context when the component registered one. Only valid for
   // the duration of process(); reset to nullptr afterwards so a stale node can

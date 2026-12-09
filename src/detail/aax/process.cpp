@@ -270,6 +270,11 @@ void AAXProcessAdapter::setupProcessing(
 
   _events.reserve(256);  // reserve enough  events for most things
   _eventindices.reserve(_events.capacity());
+
+  _sysexIn.assign(kMaxSysExSize, 0);
+  _sysexPool.assign(kSysExPoolSize, 0);
+  _sysexInSize = 0;
+  _sysexInActive = false;
 }
 
 void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
@@ -286,6 +291,11 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
   // this clears the vectors (which do not resize to smaller)
   this->_events.clear();
   this->_eventindices.clear();
+
+  // the SysEx of the last render has been delivered; a message still being
+  // put together started before this render
+  _sysexPoolUsed = 0;
+  _sysexInTime = 0;
 
   // check transport
   if (aax_transport)
@@ -361,8 +371,12 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
       n.header.time = midiInPacketPtr->mTimestamp;
       const uint8_t status = midiInPacketPtr->mData[0];
 
-      if ((AAX::IsNoteOn(midiInPacketPtr) || AAX::IsNoteOff(midiInPacketPtr)) &&
-          !_midi.preferMidiDialect)
+      if (collectSysEx(midiInPacketPtr))
+      {
+        // part of a SysEx message, handed on once complete
+      }
+      else if ((AAX::IsNoteOn(midiInPacketPtr) || AAX::IsNoteOff(midiInPacketPtr)) &&
+               !_midi.preferMidiDialect)
       {
         n.note.header.type = static_cast<uint16_t>(AAX::IsNoteOn(midiInPacketPtr) ? CLAP_EVENT_NOTE_ON
                                                                                   : CLAP_EVENT_NOTE_OFF);
@@ -375,7 +389,7 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
         _eventindices.push_back(_events.size());
         _events.emplace_back(n);
       }
-      else if ((status & 0xF0) < 0xF0)
+      else if (status >= 0x80 && status < 0xF0)
       {
         n.midi.header.type = CLAP_EVENT_MIDI;
         n.midi.header.size = sizeof(clap_event_midi);
@@ -388,10 +402,7 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
         _eventindices.push_back(_events.size());
         _events.emplace_back(n);
       }
-      else
-      {
-        // no sysex for now
-      }
+      // system common and real-time messages are not passed on
 
       ++midiInPacketPtr;
       --numevents;
@@ -486,6 +497,66 @@ void AAXProcessAdapter::drainParameterQueue()
     _eventindices.push_back(_events.size());
     _events.emplace_back(n);
   }
+}
+
+bool AAXProcessAdapter::collectSysEx(const AAX_CMidiPacket *packet)
+{
+  // AAX sends SysEx as a run of packets: the first starts with 0xF0, the ones
+  // after it with data bytes, and the last holds the 0xF7.
+  const uint8_t first = packet->mData[0];
+  if (first == 0xF0)
+  {
+    // a new message; an unfinished one before it is dropped
+    _sysexInActive = true;
+    _sysexInSize = 0;
+    _sysexInTime = packet->mTimestamp;
+  }
+  else if (first < 0x80 || first == 0xF7)
+  {
+    // the rest of a message, or of one already dropped
+    if (!_sysexInActive) return true;
+  }
+  else
+  {
+    // any other status but a real-time one ends a message unfinished
+    if (first < 0xF8) _sysexInActive = false;
+    return false;
+  }
+
+  const uint32_t length = std::min<uint32_t>(packet->mLength, 4);
+  for (uint32_t i = 0; i < length && _sysexInActive; ++i)
+  {
+    if (_sysexInSize == _sysexIn.size())
+    {
+      _sysexInActive = false;  // too long, dropped
+      break;
+    }
+    _sysexIn[_sysexInSize++] = packet->mData[i];
+    if (packet->mData[i] == 0xF7)
+    {
+      _sysexInActive = false;
+      emitSysEx();
+    }
+  }
+  return true;
+}
+
+void AAXProcessAdapter::emitSysEx()
+{
+  // the pool holds the messages of this render; with no room left, dropped
+  if (_sysexInSize > _sysexPool.size() - _sysexPoolUsed) return;
+  uint8_t *buffer = _sysexPool.data() + _sysexPoolUsed;
+  memcpy(buffer, _sysexIn.data(), _sysexInSize);
+  _sysexPoolUsed += _sysexInSize;
+
+  clap_multi_event_t n;
+  n.sysex.header = {sizeof(clap_event_midi_sysex), _sysexInTime, CLAP_CORE_EVENT_SPACE_ID,
+                    CLAP_EVENT_MIDI_SYSEX, 0};
+  n.sysex.port_index = _midi.portIndex;
+  n.sysex.buffer = buffer;
+  n.sysex.size = (uint32_t)_sysexInSize;
+  _eventindices.push_back(_events.size());
+  _events.emplace_back(n);
 }
 
 void AAXProcessAdapter::flush()
