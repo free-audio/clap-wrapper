@@ -20,6 +20,30 @@ uint32_t midi1CVLength(uint8_t status)
   return (hi == 0xC0 || hi == 0xD0) ? 2 : 3;
 }
 
+// MIDI 1.0 system common and real-time message length from the status byte, 0 for the
+// undefined ones and for SysEx, which comes as a message of its own.
+uint32_t midi1SystemLength(uint8_t status)
+{
+  switch (status)
+  {
+    case 0xF2:  // song position pointer
+      return 3;
+    case 0xF1:  // MTC quarter frame
+    case 0xF3:  // song select
+      return 2;
+    case 0xF6:  // tune request
+    case 0xF8:  // timing clock
+    case 0xFA:  // start
+    case 0xFB:  // continue
+    case 0xFC:  // stop
+    case 0xFE:  // active sensing
+    case 0xFF:  // system reset
+      return 1;
+    default:
+      return 0;
+  }
+}
+
 // Pro Tools only routes a fixed set of channel-voice messages out of a plug-in
 // (per AAX_IMIDINode::PostMIDIPacket docs): note on/off, poly & channel pressure,
 // pitch bend, program change, and bank-select (controller #0). Everything else
@@ -431,7 +455,18 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context, int64_
 
         pushEvent(n);
       }
-      // system common and real-time messages are not passed on
+      else if (const uint32_t length = midi1SystemLength(status))
+      {
+        // a CLAP_EVENT_MIDI is any MIDI 1.0 message of up to three bytes; unused ones are 0
+        n.midi.header.type = CLAP_EVENT_MIDI;
+        n.midi.header.size = sizeof(clap_event_midi);
+        n.midi.port_index = _midi.portIndex;
+        n.midi.data[0] = status;
+        n.midi.data[1] = length > 1 ? midiInPacketPtr->mData[1] : 0;
+        n.midi.data[2] = length > 2 ? midiInPacketPtr->mData[2] : 0;
+
+        pushEvent(n);
+      }
 
       ++midiInPacketPtr;
       --numevents;
