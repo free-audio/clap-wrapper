@@ -188,8 +188,8 @@ class ClapAsAAX : public AAX_CEffectParameters,
   ClapAsAAX(const char *effectid, int busconfig);
   virtual ~ClapAsAAX();
   AAX_Result EffectInit() override;
+  AAX_Result Uninitialize() override;
   AAX_Result ResetFieldData(AAX_CFieldIndex iFieldIndex, void *oData, uint32_t iDataSize) const override;
-  AAX_Result TimerWakeup() override;
   AAX_Result GetParameterIsAutomatable(AAX_CParamID iParameterID, AAX_CBoolean *itIs) const override;
   AAX_Result GetParameterNumberOfSteps(AAX_CParamID iParameterID, int32_t *aNumSteps) const override;
   AAX_Result GetParameterValueString(AAX_CParamID iParameterID, AAX_IString *oValueString,
@@ -212,6 +212,8 @@ class ClapAsAAX : public AAX_CEffectParameters,
   AAX_Result GetChunkSize(AAX_CTypeID iChunkID, uint32_t *oSize) const override;
   AAX_Result GetChunk(AAX_CTypeID iChunkID, AAX_SPlugInChunk *oChunk) const override;
   AAX_Result SetChunk(AAX_CTypeID iChunkID, const AAX_SPlugInChunk *iChunk) override;
+  AAX_Result CompareActiveChunk(const AAX_SPlugInChunk *iChunkP, AAX_CBoolean *oIsEqual) const override;
+  AAX_Result GetNumberOfChanges(int32_t *oNumChanges) const override;
 
   AAX_Result NotificationReceived(/* AAX_ENotificationEvent */ AAX_CTypeID inNotificationType,
                                   const void *inNotificationData,
@@ -280,11 +282,18 @@ class ClapAsAAX : public AAX_CEffectParameters,
   void startProcessing();
   void stopProcessing();
 
+  // AAX_eComponentInstanceInitAction_AddingNewInstance; false when the plugin
+  // refused to activate
+  bool addInstance();
+  // AAX_eComponentInstanceInitAction_RemovingInstance
+  void removeInstance();
+  // AAX_eComponentInstanceInitAction_ResetInstance
+  void resetInstance();
+
   void process(SAAX_Wrapper_AlgorithmicContext *context);
 
  protected:
   Clap::Library *_library = nullptr;
-  std::shared_ptr<Clap::Plugin> _plugin;
 
   void *_creationcontext = nullptr;  // context from the CLAP library
   os::State _os_attached;
@@ -300,12 +309,31 @@ class ClapAsAAX : public AAX_CEffectParameters,
 
   AAX_IController *_aax_ctrl = nullptr;
 
-  mutable Clap::StateMemento _state;
+  // The chunk calls may come from several threads; _chunkLock serialises them.
+  // _savedState is what GetChunkSize() measured and GetChunk() copies, _state
+  // the chunk SetChunk() loads from.
+  mutable std::mutex _chunkLock;
+  mutable Clap::StateMemento _savedState;
+  mutable bool _savedStateValid = false;
+  Clap::StateMemento _state;
+  // mark_dirty() calls, added to the base class's change count
+  std::atomic<uint32_t> _dirtyCount{0};
 
   std::atomic<bool> _activated{false};
   std::atomic<bool> _processing{false};
   std::atomic<bool> _wants_on_main_thread = false;
+  bool _inIdle = false;  // main thread only
   std::atomic<bool> _flushRequested = false;
+  std::atomic<bool> _restartRequested = false;
+  // Serialises activation changes: the instance init callbacks, a restart and
+  // the teardown may come from different threads. Recursive, so that an init
+  // callback a host makes from inside one of them on the same thread cannot
+  // deadlock.
+  std::recursive_mutex _lifecycleLock;
+  int _initCallDepth = 0;  // guarded by _lifecycleLock
+  // Pro Tools' offline bounce, for clap.render
+  std::atomic<clap_plugin_render_mode> _renderMode{CLAP_RENDER_REALTIME};
+  std::atomic<bool> _renderModePending = false;
   // CLAP forbids params.flush() concurrently with process(); also guards the
   // reading side of _paramsToProcess
   ClapWrapper::detail::shared::SpinLock _processOrFlushLock;
@@ -328,9 +356,27 @@ class ClapAsAAX : public AAX_CEffectParameters,
 
   ParamChangeQueue _paramsToProcess;
 
+  // Declared after everything it calls back into, so that it is destroyed
+  // first even when releasePlugin() did not run; clap_host_t::name points into
+  // _wrapper_hostname.
+  std::shared_ptr<Clap::Plugin> _plugin;
+
  private:
   std::string _predetermined_effectid;
   int _predetermined_busconfig = 0;
+
+  // the chunk is the plugin's clap.state, not the base class's parameter chunk
+  bool hasClapState() const;
+
+  // stops, deactivates and destroys the plugin; does nothing once it is gone
+  void releasePlugin();
+
+  // the plugin's request_restart(), carried out from onIdle()
+  void restartIfRequested();
+
+  // clap.render: applied at once on the main thread, otherwise from onIdle()
+  void setRenderMode(clap_plugin_render_mode mode);
+  void applyRenderMode();
 
   // from Clap::IAutomation
   std::vector<clap_id> _gesturedparameters;

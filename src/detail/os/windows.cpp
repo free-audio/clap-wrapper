@@ -48,6 +48,8 @@ class WindowsHelper
   static LRESULT Wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
   HWND _msgWin = 0;
   UINT_PTR _timer = 0;
+  // set when attach() created the window, which the last detach() then destroys
+  bool _createdOnAttach = false;
   std::vector<IPlugObject *> _plugs;
 } gWindowsHelper;
 
@@ -141,27 +143,46 @@ void WindowsHelper::init()
 
 void WindowsHelper::terminate()
 {
-  KillTimer(_msgWin, _timer);
-  DestroyWindow(_msgWin);
+  if (_msgWin)
+  {
+    KillTimer(_msgWin, _timer);
+    DestroyWindow(_msgWin);
+  }
   UnregisterClassW(helperClassName(ghInst).c_str(), ghInst);
+  _msgWin = 0;
+  _timer = 0;
 }
 
 void WindowsHelper::executeDefered()
 {
-  for (auto &&p : _plugs)
+  // By index: an onIdle() may run a modal loop, in which objects attach and detach.
+  for (size_t i = 0; i < _plugs.size(); ++i)
   {
-    if (p) p->onIdle();
+    if (auto p = _plugs[i]) p->onIdle();
   }
 }
 
 void WindowsHelper::attach(IPlugObject *plugobject)
 {
+  // A format that did not call init() from its entry point - DllMain is no
+  // place to create windows - gets the window here, on the thread that creates
+  // its instances, so that the timer belongs to that thread.
+  if (!_msgWin)
+  {
+    init();
+    _createdOnAttach = true;
+  }
   _plugs.push_back(plugobject);
 }
 
 void WindowsHelper::detach(IPlugObject *plugobject)
 {
   _plugs.erase(std::remove(_plugs.begin(), _plugs.end(), plugobject), _plugs.end());
+  if (_plugs.empty() && _createdOnAttach)
+  {
+    terminate();
+    _createdOnAttach = false;
+  }
 }
 
 // [UI Thread]

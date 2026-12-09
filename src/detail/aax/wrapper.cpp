@@ -66,14 +66,6 @@ class ClapAsAAXRegistry
     std::lock_guard<std::mutex> lock(GetMutex());
     GetSet().erase(instance);
   }
-  static void ForEach(const std::function<void(ClapAsAAX *)> &fn)
-  {
-    std::lock_guard<std::mutex> lock(GetMutex());
-    for (auto *inst : GetSet())
-    {
-      fn(inst);
-    }
-  }
   static bool Exists(ClapAsAAX *instance)
   {
     std::lock_guard<std::mutex> lock(GetMutex());
@@ -102,21 +94,17 @@ AAXWrapper_inInstanceInitProc(const SAAX_Wrapper_AlgorithmicContext *inInstanceC
   {
     case AAX_eComponentInstanceInitAction_AddingNewInstance:
       LOGDETAIL("adding new instance");
-      // A plugin that refuses to activate must not be asked to start processing.
-      // The instance is still reported as created: Pro Tools has no documented
-      // handling for a failed instance init, and the render path answers with
-      // silence for as long as the plugin stays down.
-      if (self->activatePlugin())
-      {
-        self->startProcessing();
-      }
+      // A non-zero return keeps Pro Tools from creating the instance
+      // (AAX_CInstanceInitProc), the answer to a plugin that refuses to
+      // activate. One whose start_processing() failed is still created, and
+      // the render path answers with silence while it stays down.
+      if (!self->addInstance()) return AAX_ERROR_NOT_INITIALIZED;
       break;
     case AAX_eComponentInstanceInitAction_RemovingInstance:
       LOGDETAIL("removing instance");
       if (ClapAsAAXRegistry::Exists(self))
       {
-        self->stopProcessing();
-        self->deactivatePlugin();
+        self->removeInstance();
       }
       else
       {
@@ -124,7 +112,11 @@ AAXWrapper_inInstanceInitProc(const SAAX_Wrapper_AlgorithmicContext *inInstanceC
       }
       break;
     case AAX_eComponentInstanceInitAction_ResetInstance:
-      LOGDETAIL("resetting instance!?");
+      LOGDETAIL("resetting instance");
+      if (ClapAsAAXRegistry::Exists(self))
+      {
+        self->resetInstance();
+      }
       break;
     default:
       break;
@@ -134,7 +126,9 @@ AAXWrapper_inInstanceInitProc(const SAAX_Wrapper_AlgorithmicContext *inInstanceC
 
 int32_t AAX_CALLBACK AAXWrapper_BackgroundProc()
 {
-  ClapAsAAXRegistry::ForEach([](ClapAsAAX *instance) { instance->onIdle(); });
+  // Pro Tools calls this on a thread of its own, while everything onIdle()
+  // does is main-thread work: the os layer's main-thread timer drives it (see
+  // EffectInit()).
   return AAX_SUCCESS;
 }
 
@@ -254,11 +248,6 @@ static void DescribeAlgorithmComponent(AAX_IComponentDescriptor *outDesc,
   err = properties->AddProperty(AAX_eProperty_CanBypass, true);
   // err = properties->AddProperty(AAX_eProperty_UsesClientGUI, true);  // true means that it uses auto-GUI by the host, CLAPs have their own UI
 
-  err = properties->AddProperty(AAX_eProperty_RequiresChunkCallsOnMainThread,
-                                true);  // for the CLAP this is mandatory
-  err = properties->AddProperty(AAX_eProperty_Constraint_Topology,
-                                AAX_eConstraintTopology_Monolithic);  // no separate UI and DSP
-
   // Stem format -specific properties
   err = properties->AddProperty(AAX_eProperty_InputStemFormat, stemformat.format_in);
   err = properties->AddProperty(AAX_eProperty_OutputStemFormat, stemformat.format_out);
@@ -346,6 +335,17 @@ static AAX_Result DescribeEffectFromClap(AAX_IEffectDescriptor *outDescriptor,
   {  // , or derive from feature string
     err = outDescriptor->AddCategory(clapCategoriesToAAX(clapDescriptor->features));
   }
+
+  // The SDK reads these two from the effect descriptor; in a ProcessProc's
+  // property map they are not applied.
+  AAX_IPropertyMap *const effectProperties = outDescriptor->NewPropertyMap();
+  if (!effectProperties) err = AAX_ERROR_NULL_OBJECT;
+  // clap.state is [main-thread]
+  err = effectProperties->AddProperty(AAX_eProperty_RequiresChunkCallsOnMainThread, true);
+  // no separate UI and DSP
+  err = effectProperties->AddProperty(AAX_eProperty_Constraint_Topology,
+                                      AAX_eConstraintTopology_Monolithic);
+  err = outDescriptor->SetProperties(effectProperties);
 
   // Effect components
 
@@ -506,15 +506,42 @@ ClapAsAAX::ClapAsAAX(const char *effectid, int busconfig)
 
 ClapAsAAX::~ClapAsAAX()
 {
-  // Pro Tools does not shut down properly when closed via [X], so we must clean up
-  // defensively. Guard on _plugin: if EffectInit never completed the shared_ptr is
-  // null and calling into stop/deactivate would dereference it.
-  if (_plugin)
-  {
-    this->stopProcessing();
-    this->deactivatePlugin();
-  }
+  // an instance init call from now on finds nothing to remove
   ClapAsAAXRegistry::Unregister(this);
+
+  // Pro Tools does not shut down properly when closed via [X] and may skip
+  // Uninitialize(), so we must clean up defensively.
+  releasePlugin();
+}
+
+AAX_Result ClapAsAAX::Uninitialize()
+{
+  // The base class deletes the controller _aax_ctrl points to and removes the
+  // parameters, and the plugin may still call into both while it is
+  // deactivated and destroyed.
+  releasePlugin();
+  auto result = AAX_CEffectParameters::Uninitialize();
+  _aax_ctrl = nullptr;
+  return result;
+}
+
+void ClapAsAAX::releasePlugin()
+{
+  // no idle tick may reach the plugin from here on
+  _os_attached.off();
+
+  std::lock_guard<std::recursive_mutex> lifecycle(_lifecycleLock);
+  if (!_plugin) return;
+
+  stopProcessing();
+  deactivatePlugin();
+  {
+    // a render may still be under way
+    ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
+    _processAdapter.reset();
+  }
+  // CLAP destroy(); the plugin may call back into this host while it runs
+  _plugin.reset();
 }
 
 static void build_config_request(clap_audio_port_configuration_request *req, uint32_t numchannels,
@@ -562,7 +589,10 @@ AAX_Result ClapAsAAX::EffectInit()
   if (AAX_SUCCESS == _aax_ctrl->GetHostName(&hostname)) _underlying_hostname = hostname.StdString();
 
   _library = CLAPAAX::guarantee_clap();
-  _plugin = Clap::Plugin::createInstance(_library->_pluginFactory, m.StdString(), this);
+  if (_library)
+  {
+    _plugin = Clap::Plugin::createInstance(_library->_pluginFactory, m.StdString(), this);
+  }
 
   if (_plugin)
   {
@@ -637,8 +667,23 @@ AAX_Result ClapAsAAX::EffectInit()
       // set signallatency
       _aax_ctrl->SetSignalLatency(0);
     }
+    else
+    {
+      _plugin.reset();
+    }
+  }
+
+  if (!_plugin)
+  {
+    // Pro Tools does not create an instance whose EffectInit() failed
+    LOGINFO("[ERROR] plugin '{}' could not be created", m.StdString());
+    return AAX_ERROR_NOT_INITIALIZED;
   }
   AAX_ASSERT(_activated == false);
+
+  // onIdle() from the os layer's timer on the main thread - the thread the
+  // plugin was just created on, and so the one clap_host_thread_check calls main
+  _os_attached.on();
   return AAX_SUCCESS;
 }
 
@@ -663,24 +708,6 @@ AAX_Result ClapAsAAX::ResetFieldData(AAX_CFieldIndex iFieldIndex, void *oData, u
 
   //Call into the base class to clear all other private data.
   return AAX_CEffectParameters::ResetFieldData(iFieldIndex, oData, iDataSize);
-}
-
-AAX_Result ClapAsAAX::TimerWakeup()
-{
-  // Fire any CLAP timers whose period has elapsed.
-  if (_plugin && _plugin->_ext._timer)
-  {
-    auto now = os::getTickInMS();
-    for (auto &to : _timerObjects)
-    {
-      if (to.period_ms > 0 && to.nexttick <= now)
-      {
-        to.nexttick = now + to.period_ms;
-        _plugin->_ext._timer->on_timer(_plugin->_plugin, to.timer_id);
-      }
-    }
-  }
-  return AAX_CEffectParameters::TimerWakeup();
 }
 
 AAX_Result ClapAsAAX::GetParameterIsAutomatable(AAX_CParamID iParameterID, AAX_CBoolean *itIs) const
@@ -820,16 +847,25 @@ AAX_Result ClapAsAAX::UpdateParameterNormalizedValue(AAX_CParamID iParameterID, 
 
 static const AAX_CTypeID CLAP_STATE_CHUNK_ID = 'clap';
 
+bool ClapAsAAX::hasClapState() const
+{
+  // Without clap.state the base class's chunk of the AAX parameter values
+  // stands in for it: that still restores every parameter.
+  return _plugin && _plugin->_ext._state;
+}
+
 AAX_Result ClapAsAAX::GetNumberOfChunks(int32_t *oNumChunks) const
 {
-  // TODO: Return 1 (and only 1) chunk
-  // return AAX_CEffectParameters::GetNumberOfChunks(oNumChunks);
+  if (!hasClapState()) return AAX_CEffectParameters::GetNumberOfChunks(oNumChunks);
+
   *oNumChunks = 1;
   return AAX_SUCCESS;
 }
 
 AAX_Result ClapAsAAX::GetChunkIDFromIndex(int32_t iIndex, AAX_CTypeID *oChunkID) const
 {
+  if (!hasClapState()) return AAX_CEffectParameters::GetChunkIDFromIndex(iIndex, oChunkID);
+
   if (iIndex != 0)
   {
     *oChunkID = AAX_CTypeID(0);
@@ -842,16 +878,20 @@ AAX_Result ClapAsAAX::GetChunkIDFromIndex(int32_t iIndex, AAX_CTypeID *oChunkID)
 
 AAX_Result ClapAsAAX::GetChunkSize(AAX_CTypeID iChunkID, uint32_t *oSize) const
 {
-  if (iChunkID != CLAP_STATE_CHUNK_ID) return AAX_ERROR_INVALID_CHUNK_ID;
+  if (iChunkID != CLAP_STATE_CHUNK_ID || !hasClapState())
+    return AAX_CEffectParameters::GetChunkSize(iChunkID, oSize);
 
   // This method is invoked every time a chunk is saved, therefore it is possible to have dynamically sized chunks.
   // However, note that each call to GetChunkSize() will correspond to a following call to GetChunk().
   // The chunk provided in GetChunk() must have the same size as the size provided by GetChunkSize().
+  // So GetChunk() copies the snapshot taken here, which nothing else writes to.
 
-  _state.clear();
-  if (_plugin->_ext._state->save(_plugin->_plugin, _state))
+  std::lock_guard<std::mutex> lock(_chunkLock);
+  _savedState.clear();
+  _savedStateValid = _plugin->_ext._state->save(_plugin->_plugin, _savedState);
+  if (_savedStateValid)
   {
-    *oSize = static_cast<uint32_t>(_state.size());
+    *oSize = static_cast<uint32_t>(_savedState.size());
     return AAX_SUCCESS;
   }
 
@@ -869,21 +909,29 @@ AAX_Result ClapAsAAX::GetChunk(AAX_CTypeID iChunkID, AAX_SPlugInChunk *oChunk) c
   // AAX_SPlugInChunk::fName (Optional)
   // AAX_SPlugInChunk::fSize (Data size only)
 
-  if (iChunkID != CLAP_STATE_CHUNK_ID) return AAX_ERROR_INVALID_CHUNK_ID;
+  if (iChunkID != CLAP_STATE_CHUNK_ID || !hasClapState())
+    return AAX_CEffectParameters::GetChunk(iChunkID, oChunk);
+
+  std::lock_guard<std::mutex> lock(_chunkLock);
+  // the host sized oChunk from GetChunkSize(); without its snapshot there is nothing that fits
+  if (!_savedStateValid) return AAX_ERROR_INCORRECT_CHUNK_SIZE;
 
   oChunk->fVersion = 1;
   memset(oChunk->fName, 0, 32);  //Just in case, lets make sure unused chars are null.
   memcpy(oChunk->fName, "clap-as-aax-state", 11);
-  oChunk->fSize = (int32_t)_state.size();
-  memcpy(oChunk->fData, _state.data(), _state.size());
+  oChunk->fSize = (int32_t)_savedState.size();
+  memcpy(oChunk->fData, _savedState.data(), _savedState.size());
 
   return AAX_SUCCESS;
 }
 
 AAX_Result ClapAsAAX::SetChunk(AAX_CTypeID iChunkID, const AAX_SPlugInChunk *iChunk)
 {
-  if (iChunkID != CLAP_STATE_CHUNK_ID) return AAX_ERROR_INVALID_CHUNK_ID;
+  if (iChunkID != CLAP_STATE_CHUNK_ID || !hasClapState())
+    return AAX_CEffectParameters::SetChunk(iChunkID, iChunk);
+  if (iChunk->fSize < 0) return AAX_ERROR_MALFORMED_CHUNK;
 
+  std::lock_guard<std::mutex> lock(_chunkLock);
   {
     // clear() moves the reading end, which process() and flush() own under this lock
     ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
@@ -898,6 +946,40 @@ AAX_Result ClapAsAAX::SetChunk(AAX_CTypeID iChunkID, const AAX_SPlugInChunk *iCh
     return AAX_SUCCESS;
   }
   return AAX_ERROR_MALFORMED_CHUNK;
+}
+
+AAX_Result ClapAsAAX::CompareActiveChunk(const AAX_SPlugInChunk *iChunkP, AAX_CBoolean *oIsEqual) const
+{
+  if (!iChunkP || !oIsEqual) return AAX_ERROR_NULL_ARGUMENT;
+  if (iChunkP->fChunkID != CLAP_STATE_CHUNK_ID || !hasClapState())
+    return AAX_CEffectParameters::CompareActiveChunk(iChunkP, oIsEqual);
+
+  // The state holds more than the parameters - a preset the plugin loaded
+  // from its own browser, for one - so compare all of it.
+  std::lock_guard<std::mutex> lock(_chunkLock);
+  Clap::StateMemento current;
+  if (!_plugin->_ext._state->save(_plugin->_plugin, current))
+  {
+    // nothing to compare with; like the base class, leave the compare light off
+    *oIsEqual = true;
+    return AAX_SUCCESS;
+  }
+
+  const auto size = current.size();
+  *oIsEqual = (iChunkP->fSize >= 0 && (size_t)iChunkP->fSize == size &&
+               (size == 0 || memcmp(current.data(), iChunkP->fData, size) == 0));
+  return AAX_SUCCESS;
+}
+
+AAX_Result ClapAsAAX::GetNumberOfChanges(int32_t *oNumChanges) const
+{
+  auto result = AAX_CEffectParameters::GetNumberOfChanges(oNumChanges);
+  if (result == AAX_SUCCESS)
+  {
+    // the base class counts the host's parameter changes, _dirtyCount the plugin's mark_dirty()
+    *oNumChanges = (int32_t)(((uint32_t)*oNumChanges + _dirtyCount.load()) & 0x7fffffff);
+  }
+  return result;
 }
 
 AAX_Result ClapAsAAX::NotificationReceived(AAX_CTypeID inNotificationType,
@@ -915,7 +997,7 @@ AAX_Result ClapAsAAX::NotificationReceived(AAX_CTypeID inNotificationType,
     case AAX_eNotificationEvent_SignalLatencyChanged:
     {
       int32_t newLatency;
-      if (_aax_ctrl->GetSignalLatency(&newLatency) == AAX_SUCCESS)
+      if (_aax_ctrl && _aax_ctrl->GetSignalLatency(&newLatency) == AAX_SUCCESS)
       {
         // from now on, the new latency is active
       }
@@ -928,8 +1010,10 @@ AAX_Result ClapAsAAX::NotificationReceived(AAX_CTypeID inNotificationType,
     case AAX_eNotificationEvent_SessionBeingOpened:
       break;
     case AAX_eNotificationEvent_EnteringOfflineMode:
+      setRenderMode(CLAP_RENDER_OFFLINE);
       break;
     case AAX_eNotificationEvent_ExitingOfflineMode:
+      setRenderMode(CLAP_RENDER_REALTIME);
       break;
     case AAX_eNotificationEvent_SessionPathChanged:
       break;
@@ -1182,7 +1266,10 @@ bool ClapAsAAX::gui_request_hide()
 
 void ClapAsAAX::latency_changed()
 {
-  _aax_ctrl->SetSignalLatency(_plugin->_ext._latency->get(_plugin->_plugin));
+  if (!_plugin || !_plugin->_ext._latency || !_aax_ctrl) return;
+  // activatePlugin() publishes again only what differs from _latency
+  _latency = _plugin->_ext._latency->get(_plugin->_plugin);
+  _aax_ctrl->SetSignalLatency(_latency);
   // will be signalled from the host with a latency notification
   // see AAX_eNotificationEvent_SignalLatencyChanged
 }
@@ -1194,23 +1281,27 @@ void ClapAsAAX::tail_changed()
 
 void ClapAsAAX::mark_dirty()
 {
-  // just pretending there is a change is enough for setting dirty
-  ++mNumPlugInChanges;
+  // Pro Tools asks CompareActiveChunk() once the change count moves.
+  // mNumPlugInChanges is a plain int the base class updates on the host's
+  // threads, so the plugin's changes are counted apart, see GetNumberOfChanges().
+  _dirtyCount.fetch_add(1);
 }
 
 void ClapAsAAX::restartPlugin()
 {
+  // AAX has no restart of its own; onIdle() deactivates and reactivates the
+  // plugin on the main thread.
+  _restartRequested.store(true);
 }
 
 void ClapAsAAX::request_process()
 {
-  // AAX has no host-facing way to ask for processing to start, the same as
-  // restartPlugin() above.
+  // AAX has no host-facing way to ask for processing to start.
 }
 
 bool ClapAsAAX::register_timer(uint32_t period_ms, clap_id *timer_id)
 {
-  // AAX TimerWakeup fires at roughly 30ms; clamp period to that minimum.
+  // the idle tick that fires the timers runs every 10-20 ms; clamp to 30 ms as the VST3 wrapper does
   if (period_ms < 30) period_ms = 30;
 
   auto now = os::getTickInMS();
@@ -1295,6 +1386,12 @@ void ClapAsAAX::request_callback()
 
 void ClapAsAAX::onIdle()
 {
+  // A plugin callback below may run a modal loop, which ticks this again.
+  if (!_plugin || _inIdle) return;
+  _inIdle = true;
+
+  applyRenderMode();
+
   if (_flushRequested.exchange(false))
   {
     // Never next to process(). A render that is running now does not
@@ -1319,10 +1416,32 @@ void ClapAsAAX::onIdle()
     auto fo = _plugin->AlwaysMainThread();
     _plugin->_plugin->on_main_thread(_plugin->_plugin);
   }
+
+  restartIfRequested();
+
+  // CLAP timers are main-thread, and _timerObjects is only touched here and by
+  // register_timer()/unregister_timer(), which are main-thread too
+  if (_plugin->_ext._timer)
+  {
+    auto now = os::getTickInMS();
+    // by index: on_timer() may register a timer and grow the vector
+    for (size_t i = 0; i < _timerObjects.size(); ++i)
+    {
+      if (_timerObjects[i].period_ms > 0 && _timerObjects[i].nexttick <= now)
+      {
+        _timerObjects[i].nexttick = now + _timerObjects[i].period_ms;
+        _plugin->_ext._timer->on_timer(_plugin->_plugin, _timerObjects[i].timer_id);
+      }
+    }
+  }
+
+  _inIdle = false;
 }
 
 bool ClapAsAAX::activatePlugin()
 {
+  if (!_plugin) return false;
+
   if (!_activated)
   {
     _gesturedparameters.reserve(8192);
@@ -1344,12 +1463,16 @@ bool ClapAsAAX::activatePlugin()
       placeholderOutChannels = (uint32_t)AAX_STEM_FORMAT_CHANNEL_COUNT(stem_out);
     }
 
+    // process() renders and silences through the adapter, so on a restart it
+    // is replaced between two renders
+    std::unique_lock<ClapWrapper::detail::shared::SpinLock> adapterLock(_processOrFlushLock);
     _processAdapter = std::make_unique<AAXProcessAdapter>();
     _processAdapter->setupProcessing(_plugin->_plugin, _plugin->getSampleRate(), _plugin->_ext._params,
                                      _plugin->_ext._audioports, this, _gesturedparameters,
                                      _paramsToProcess, _midi_first_portid, _midi_prefer_mididialect,
                                      placeholderInChannels, placeholderOutChannels);
 
+    adapterLock.unlock();
     // Latch on the plugin's answer, not ahead of it: CLAP forbids deactivate()
     // on a plugin that never activated, and _activated is what deactivatePlugin()
     // and the destructor decide that from. The adapter stays: Pro Tools renders
@@ -1363,9 +1486,9 @@ bool ClapAsAAX::activatePlugin()
       return false;
     }
 
-    // pass latency when activated
+    // pass latency when activated; a plugin without clap.latency has none
     auto scope = _plugin->AlwaysMainThread();
-    auto newlatency = _plugin->_ext._latency->get(_plugin->_plugin);
+    auto newlatency = _plugin->_ext._latency ? _plugin->_ext._latency->get(_plugin->_plugin) : 0;
     if (newlatency != _latency)
     {
       _latency = newlatency;
@@ -1381,7 +1504,7 @@ void ClapAsAAX::deactivatePlugin()
   {
     _activated = false;
     _plugin->deactivate();
-    _processAdapter.reset();
+    // the adapter stays: process() silences through it until an activation replaces it
   }
   releaseOpenGestures();
 }
@@ -1392,6 +1515,8 @@ void ClapAsAAX::startProcessing()
   // can now legitimately have left it deactivated.
   if (!_activated) return;
 
+  // [audio-thread]: in its stead, between two renders of this instance
+  ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
   if (!_processing)
   {
     // Latch the flag on the plugin's answer, not ahead of it. CLAP is explicit
@@ -1406,10 +1531,101 @@ void ClapAsAAX::startProcessing()
 
 void ClapAsAAX::stopProcessing()
 {
+  // [audio-thread]: in its stead, between two renders of this instance
+  ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
   if (_processing)
   {
     _processing = false;
     _plugin->stop_processing();
+  }
+}
+
+namespace
+{
+// counts the instance init calls under way on the thread that holds _lifecycleLock
+struct InitCallScope
+{
+  int &depth;
+  explicit InitCallScope(int &d) : depth(d)
+  {
+    ++depth;
+  }
+  ~InitCallScope()
+  {
+    --depth;
+  }
+};
+}  // namespace
+
+bool ClapAsAAX::addInstance()
+{
+  std::lock_guard<std::recursive_mutex> lifecycle(_lifecycleLock);
+  InitCallScope scope(_initCallDepth);
+  // A plugin that refuses to activate must not be asked to start processing.
+  if (!activatePlugin()) return false;
+  startProcessing();
+  return true;
+}
+
+void ClapAsAAX::removeInstance()
+{
+  std::lock_guard<std::recursive_mutex> lifecycle(_lifecycleLock);
+  InitCallScope scope(_initCallDepth);
+  stopProcessing();
+  deactivatePlugin();
+}
+
+void ClapAsAAX::resetInstance()
+{
+  // Never waits: a plugin whose activation is being changed right now -
+  // anywhere - comes out of that with fresh state anyway.
+  std::unique_lock<std::recursive_mutex> lifecycle(_lifecycleLock, std::try_to_lock);
+  if (!lifecycle.owns_lock() || _initCallDepth > 0 || !_activated) return;
+  InitCallScope scope(_initCallDepth);
+
+  // [audio-thread & active]: in its stead, between two renders of this instance
+  ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
+  _plugin->reset();
+}
+
+void ClapAsAAX::setRenderMode(clap_plugin_render_mode mode)
+{
+  _renderMode.store(mode);
+  _renderModePending.store(true);
+  // clap.render is [main-thread]; a notification on another thread leaves it to onIdle()
+  if (_plugin && _plugin->is_main_thread()) applyRenderMode();
+}
+
+void ClapAsAAX::applyRenderMode()
+{
+  if (!_renderModePending.exchange(false)) return;
+  if (_plugin && _plugin->_ext._render) _plugin->_ext._render->set(_plugin->_plugin, _renderMode.load());
+}
+
+void ClapAsAAX::restartIfRequested()
+{
+  if (!_restartRequested.exchange(false)) return;
+
+  // Not while an instance init call is busy with the plugin, on another thread
+  // or - when the plugin runs a modal loop in there - further up this one.
+  std::unique_lock<std::recursive_mutex> lifecycle(_lifecycleLock, std::try_to_lock);
+  if (!lifecycle.owns_lock() || _initCallDepth > 0)
+  {
+    _restartRequested.store(true);
+    return;
+  }
+
+  // A plugin that is not active has nothing to restart: its next activation
+  // picks the change up.
+  if (!_activated) return;
+
+  // Pro Tools goes on rendering the instance meanwhile, and process() answers
+  // with silence until the plugin processes again.
+  stopProcessing();
+  deactivatePlugin();
+  if (activatePlugin())
+  {
+    startProcessing();
   }
 }
 
