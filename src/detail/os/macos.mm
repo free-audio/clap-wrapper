@@ -58,9 +58,10 @@ void MacOSHelper::terminate()
 
 void MacOSHelper::executeDefered()
 {
-  for (auto p : _plugs)
+  // By index: an onIdle() may run a modal loop, in which objects attach and detach.
+  for (size_t i = 0; i < _plugs.size(); ++i)
   {
-    if (p) p->onIdle();
+    if (auto p = _plugs[i]) p->onIdle();
   }
 }
 

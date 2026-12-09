@@ -315,6 +315,7 @@ class ClapAsAAX : public AAX_CEffectParameters,
   std::atomic<bool> _activated{false};
   std::atomic<bool> _processing{false};
   std::atomic<bool> _wants_on_main_thread = false;
+  bool _inIdle = false;  // main thread only
   std::atomic<bool> _flushRequested = false;
   // CLAP forbids params.flush() concurrently with process(); also guards the
   // reading side of _paramsToProcess

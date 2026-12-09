@@ -66,14 +66,6 @@ class ClapAsAAXRegistry
     std::lock_guard<std::mutex> lock(GetMutex());
     GetSet().erase(instance);
   }
-  static void ForEach(const std::function<void(ClapAsAAX *)> &fn)
-  {
-    std::lock_guard<std::mutex> lock(GetMutex());
-    for (auto *inst : GetSet())
-    {
-      fn(inst);
-    }
-  }
   static bool Exists(ClapAsAAX *instance)
   {
     std::lock_guard<std::mutex> lock(GetMutex());
@@ -134,7 +126,9 @@ AAXWrapper_inInstanceInitProc(const SAAX_Wrapper_AlgorithmicContext *inInstanceC
 
 int32_t AAX_CALLBACK AAXWrapper_BackgroundProc()
 {
-  ClapAsAAXRegistry::ForEach([](ClapAsAAX *instance) { instance->onIdle(); });
+  // Pro Tools calls this on a thread of its own, while everything onIdle()
+  // does is main-thread work: the os layer's main-thread timer drives it (see
+  // EffectInit()).
   return AAX_SUCCESS;
 }
 
@@ -533,6 +527,8 @@ AAX_Result ClapAsAAX::Uninitialize()
 
 void ClapAsAAX::releasePlugin()
 {
+  // no idle tick may reach the plugin from here on
+  _os_attached.off();
   if (!_plugin) return;
 
   stopProcessing();
@@ -678,6 +674,10 @@ AAX_Result ClapAsAAX::EffectInit()
     return AAX_ERROR_NOT_INITIALIZED;
   }
   AAX_ASSERT(_activated == false);
+
+  // onIdle() from the os layer's timer on the main thread - the thread the
+  // plugin was just created on, and so the one clap_host_thread_check calls main
+  _os_attached.on();
   return AAX_SUCCESS;
 }
 
@@ -1392,7 +1392,9 @@ void ClapAsAAX::request_callback()
 
 void ClapAsAAX::onIdle()
 {
-  if (!_plugin) return;
+  // A plugin callback below may run a modal loop, which ticks this again.
+  if (!_plugin || _inIdle) return;
+  _inIdle = true;
 
   if (_flushRequested.exchange(false))
   {
@@ -1418,6 +1420,8 @@ void ClapAsAAX::onIdle()
     auto fo = _plugin->AlwaysMainThread();
     _plugin->_plugin->on_main_thread(_plugin->_plugin);
   }
+
+  _inIdle = false;
 }
 
 bool ClapAsAAX::activatePlugin()
