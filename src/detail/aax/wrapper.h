@@ -347,6 +347,8 @@ class ClapAsAAX : public AAX_CEffectParameters,
   // _parameterMap maps the AAX CParamID to the wrapped parameter
   std::map<std::string, std::shared_ptr<AAXWrappedParameterInfo_t>> _parameterMap;
   std::map<uint32_t, std::shared_ptr<AAXWrappedParameterInfo_t>> _parameterMapCLAP;
+  // the plugin as the parameters' string conversions reach it, see AAXPluginAccess
+  std::shared_ptr<AAXPluginAccess> _pluginAccess = std::make_shared<AAXPluginAccess>();
 
   Wrapped_AAX_GUI *_aax_view = nullptr;
   // a size the plugin asked for off the main thread, width << 16 | height, that onIdle()

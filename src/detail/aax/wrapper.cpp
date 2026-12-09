@@ -542,6 +542,12 @@ void ClapAsAAX::releasePlugin()
     ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
     _processAdapter.reset();
   }
+  {
+    // the parameters outlive the plugin, and a conversion may be running
+    std::lock_guard<std::recursive_mutex> lock(_pluginAccess->lock);
+    _pluginAccess->plugin = nullptr;
+    _pluginAccess->params = nullptr;
+  }
   // CLAP destroy(); the plugin may call back into this host while it runs
   _plugin.reset();
 }
@@ -1066,6 +1072,13 @@ void ClapAsAAX::setupParameters(const clap_plugin_t *plugin, const clap_plugin_p
   auto numparams = params->count(plugin);
   _paramsToProcess.init(numparams * 4);
 
+  {
+    // what the parameters' string conversions call
+    std::lock_guard<std::recursive_mutex> lock(_pluginAccess->lock);
+    _pluginAccess->plugin = _plugin.get();
+    _pluginAccess->params = params;
+  }
+
   bool hasMasterBypass = false;
   for (decltype(numparams) i = 0; i < numparams; ++i)
   {
@@ -1089,7 +1102,7 @@ void ClapAsAAX::setupParameters(const clap_plugin_t *plugin, const clap_plugin_p
         id = createAAXId(info.id);
       }
 
-      auto wrappedParam = std::make_shared<AAXWrappedParameterInfo_t>(plugin, params, info, id);
+      auto wrappedParam = std::make_shared<AAXWrappedParameterInfo_t>(_pluginAccess, info, id);
       wrappedParam->setNames(shortNames(paramname));
 
       // now to the lookup maps

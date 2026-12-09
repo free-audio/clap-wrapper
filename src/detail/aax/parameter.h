@@ -21,6 +21,22 @@
 #include "AAX_CUnitDisplayDelegateDecorator.h"
 
 class ClapAsAAX;
+namespace Clap
+{
+class Plugin;
+}
+
+// The plugin as the parameters' string conversions reach it, shared by all parameters of an
+// instance. The host converts on its own threads and may still convert once the plugin is
+// destroyed, so a conversion runs under the lock, and the wrapper empties this under the
+// lock before the plugin's destroy(). Recursive, as the host may convert again on the same
+// thread from within a call into the plugin.
+struct AAXPluginAccess
+{
+  std::recursive_mutex lock;
+  Clap::Plugin *plugin = nullptr;
+  const clap_plugin_params_t *params = nullptr;
+};
 
 // Cuts text to at most maxBytes without splitting a UTF-8 sequence. AAX measures strings
 // in bytes (AAX_CString::Length()), and a limit kept in bytes holds in characters too.
@@ -34,13 +50,12 @@ inline void truncateUTF8(std::string &text, size_t maxBytes)
 
 typedef struct AAXWrappedParameterInfo
 {
-  AAXWrappedParameterInfo(const clap_plugin_t *plugin, const clap_plugin_params_t *ext_params,
-                          const clap_param_info_t &ci, const std::string identifier)
-    : _plugin(plugin), _ext_params(ext_params), _clap_param_info(ci), _aax_identifier(identifier)
+  AAXWrappedParameterInfo(std::shared_ptr<AAXPluginAccess> access, const clap_param_info_t &ci,
+                          const std::string identifier)
+    : _access(std::move(access)), _clap_param_info(ci), _aax_identifier(identifier)
   {
   }
-  const clap_plugin_t *_plugin;
-  const clap_plugin_params_t *_ext_params = nullptr;
+  std::shared_ptr<AAXPluginAccess> _access;
   clap_param_info_t _clap_param_info;
   std::string _aax_identifier;  // someone has to keep the buffer
   int32_t _paramAAXIndex = 0;

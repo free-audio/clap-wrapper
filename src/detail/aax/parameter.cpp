@@ -4,10 +4,15 @@
 
 bool AAXWrappedParameterInfo::valueToText(double aaxvalue, std::string &text) const
 {
-  if (!_ext_params || !_ext_params->value_to_text) return false;
+  std::lock_guard<std::recursive_mutex> lock(_access->lock);
+  auto *params = _access->params;
+  if (!_access->plugin || !params || !params->value_to_text) return false;
 
+  // [main-thread] in CLAP, and the host asks on its own threads; the VST3 wrapper does alike
+  auto raise = _access->plugin->AlwaysMainThread();
   char buf[256] = {};
-  if (!_ext_params->value_to_text(_plugin, _clap_param_info.id, asClapValue(aaxvalue), buf, sizeof(buf)))
+  if (!params->value_to_text(_access->plugin->_plugin, _clap_param_info.id, asClapValue(aaxvalue), buf,
+                             sizeof(buf)))
   {
     return false;
   }
@@ -18,11 +23,19 @@ bool AAXWrappedParameterInfo::valueToText(double aaxvalue, std::string &text) co
 
 bool AAXWrappedParameterInfo::textToValue(const char *text, double *aaxvalue) const
 {
-  if (!_ext_params || !_ext_params->text_to_value || !text || !aaxvalue) return false;
+  if (!text || !aaxvalue) return false;
 
-  // the plugin answers in its own range, AAX wants it normalized
+  std::lock_guard<std::recursive_mutex> lock(_access->lock);
+  auto *params = _access->params;
+  if (!_access->plugin || !params || !params->text_to_value) return false;
+
+  // as in valueToText(); the plugin answers in its own range, AAX wants it normalized
+  auto raise = _access->plugin->AlwaysMainThread();
   double clapvalue = 0.0;
-  if (!_ext_params->text_to_value(_plugin, _clap_param_info.id, text, &clapvalue)) return false;
+  if (!params->text_to_value(_access->plugin->_plugin, _clap_param_info.id, text, &clapvalue))
+  {
+    return false;
+  }
   *aaxvalue = asAAXValue(clapvalue);
   return true;
 }
