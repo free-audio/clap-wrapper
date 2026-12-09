@@ -71,9 +71,13 @@ void ClapAsAAX::process(SAAX_Wrapper_AlgorithmicContext *context)
   // not clear the algorithm's output buffers between renders, so hand it silence
   // rather than whatever they happened to hold. The flush request stays pending:
   // no render is going to carry those events, so onIdle() still owes them.
+  // the samples of every render pass, rendered or silenced, so that a plugin can tell how
+  // long it did not process
+  const int64_t frames = context->mNumSamples ? *context->mNumSamples : 0;
   if (!_processing)
   {
     _processAdapter->silenceOutputs(context);
+    _steadyTime += frames;
     return;
   }
 
@@ -81,7 +85,8 @@ void ClapAsAAX::process(SAAX_Wrapper_AlgorithmicContext *context)
   _flushRequested.store(false);
 
   // process
-  _processAdapter->process(context);
+  _processAdapter->process(context, _steadyTime);
+  _steadyTime += frames;
 }
 
 void AAXProcessAdapter::silenceOutputs(SAAX_Wrapper_AlgorithmicContext *context)
@@ -250,7 +255,7 @@ void AAXProcessAdapter::setupProcessing(
   }
 
   // setup process structure
-  _proc.steady_time = -1;  // change later
+  _proc.steady_time = 0;  // every render sets it
   _proc.frames_count =
       gAAXMaxBlockSizeInSamples;           // AAX usually uses 1024, may update during the process call
   _proc.transport = &_transport;           // point to transport field (updated during process call)
@@ -278,8 +283,10 @@ void AAXProcessAdapter::setupProcessing(
   _sysexInActive = false;
 }
 
-void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
+void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context, int64_t steadyTime)
 {
+  _proc.steady_time = steadyTime;
+
   // transport
   auto aax_transport = context->mTransportNode ? context->mTransportNode->GetTransport() : nullptr;
 

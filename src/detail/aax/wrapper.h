@@ -94,7 +94,8 @@ class AAXProcessAdapter
                        Clap::IAutomation *automation, std::vector<clap_id> &gesturedParameters,
                        ParamChangeQueue &inqueue, const MidiSetup &midi, uint32_t placeholderInChannels,
                        uint32_t placeholderOutChannels, const AAX_IController *controller);
-  void process(SAAX_Wrapper_AlgorithmicContext *context);
+  // steadyTime: the samples of every render since the instance was created
+  void process(SAAX_Wrapper_AlgorithmicContext *context, int64_t steadyTime);
   // Zero every output channel of this render context. Used in place of
   // process() when CLAP does not allow the plugin to be rendered.
   void silenceOutputs(SAAX_Wrapper_AlgorithmicContext *context);
@@ -379,6 +380,9 @@ class ClapAsAAX : public AAX_CEffectParameters,
   // CLAP forbids params.flush() concurrently with process(); also guards the
   // reading side of _paramsToProcess
   ClapWrapper::detail::shared::SpinLock _processOrFlushLock;
+  // clap_process::steady_time: the samples of every render so far, across restarts;
+  // render-side, under _processOrFlushLock
+  int64_t _steadyTime = 0;
   uint32_t _latency = 0;
 
   std::unique_ptr<AAXProcessAdapter> _processAdapter;
