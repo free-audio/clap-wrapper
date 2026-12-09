@@ -256,23 +256,26 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
   plugin_bus_info_t result;
   const auto pdesc = factory->plugins[index];
 
-  // add an EffectDescription for each plugin available via factory
-  const clap_plugin_info_as_aax_t *plug_aax_info = nullptr;
-  if (factory->_pluginFactoryAAXInfo)
-  {
-    plug_aax_info = factory->_pluginFactoryAAXInfo->get_aax_info(factory->_pluginFactoryAAXInfo, index);
-  }
+  // add an EffectDescription for each plugin available via factory; nullptr unless the
+  // factory has aax-info with a get_aax_info()
+  const clap_plugin_info_as_aax_t *plug_aax_info = factory->get_aax_info(index);
   // -------------------------------------------------------------------------
 
   if (plug_aax_info)
   {
-    uint32_t N = plug_aax_info->get_num_stem_configs();
+    // a plugin without the stem functions offers no configuration
+    const bool hasStems = plug_aax_info->get_num_stem_configs && plug_aax_info->get_stem_config;
+    uint32_t N = hasStems ? plug_aax_info->get_num_stem_configs() : 0;
     LOGINFO("retrieving {} configs from plugin '{}'", N, pdesc->id);
     for (uint32_t i = 0; i < N; ++i)
     {
       auto *steminfo = plug_aax_info->get_stem_config(i);
-      result.stemformats.push_back(
-          {steminfo->name, steminfo->format_in, steminfo->format_out, steminfo->plugin_id});
+      if (!steminfo) continue;
+      // the name goes into the generated plugin id; without one, the formats stand in
+      std::string name = steminfo->name
+                             ? steminfo->name
+                             : fmt::format("{}/{}", steminfo->format_in, steminfo->format_out);
+      result.stemformats.push_back({name, steminfo->format_in, steminfo->format_out, steminfo->plugin_id});
     }
     getMidiNodes(plug_aax_info, nullptr, nullptr, result);
     return result;

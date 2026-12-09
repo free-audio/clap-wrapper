@@ -420,21 +420,16 @@ AAX_Result GetEffectDescriptions(AAX_ICollection *outCollection)
 
   if (!factory->plugins.empty())
   {
-    // setting up package format
-    if (factory->_pluginFactoryAAXInfo)
-    {
-      outCollection->SetManufacturerName(factory->_pluginFactoryAAXInfo->package_manufacturer);
-      outCollection->AddPackageName(factory->_pluginFactoryAAXInfo->package_name);
-      outCollection->SetPackageVersion(factory->_pluginFactoryAAXInfo->package_version);
-    }
-    else
-    {
-      // use the first plugin name as package name
-      auto &plug = factory->plugins[0];
-      outCollection->SetManufacturerName(plug->vendor);
-      outCollection->AddPackageName(plug->name);
-      outCollection->SetPackageVersion(1);
-    }
+    // setting up package format: the aax-info's names where it gives them, otherwise the
+    // first plugin's, as its members are optional
+    auto &plug = factory->plugins[0];
+    const auto *info = factory->_pluginFactoryAAXInfo;
+    const char *manufacturer = (info && info->package_manufacturer) ? info->package_manufacturer
+                                                                     : plug->vendor;
+    const char *package = (info && info->package_name) ? info->package_name : plug->name;
+    outCollection->SetManufacturerName(manufacturer ? manufacturer : "");
+    outCollection->AddPackageName(package ? package : "");
+    outCollection->SetPackageVersion(info ? info->package_version : 1);
 
     const uint32_t N = (uint32_t)factory->plugins.size();
     for (uint32_t i = 0; i < N; ++i)
