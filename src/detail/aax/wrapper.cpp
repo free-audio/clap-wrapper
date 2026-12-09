@@ -688,8 +688,9 @@ AAX_Result ClapAsAAX::GetParameterIsAutomatable(AAX_CParamID iParameterID, AAX_C
   auto n = this->_parameterMap.find(iParameterID);
   if (n != _parameterMap.end())
   {
-    auto &info = n->second->_clap_param_info;
-    *itIs = (info.flags & CLAP_PARAM_IS_AUTOMATABLE);
+    if (!itIs) return AAX_ERROR_NULL_ARGUMENT;
+    // a boolean, not the flag's bit
+    *itIs = n->second->isAutomatable() ? 1 : 0;
     return AAX_SUCCESS;
   }
   return AAX_ERROR_INVALID_PARAMETER_ID;
@@ -800,8 +801,9 @@ AAX_Result ClapAsAAX::UpdateParameterNormalizedValue(AAX_CParamID iParameterID, 
   // Pro Tools confirms every value the plugin posts itself, several blocks later. Handed
   // back, those would drag a control the plugin is still moving back to older values.
   // While the plugin's gesture runs, every update is such a confirmation, and outside of
-  // one a value the plugin already holds is no news to it either.
-  if (!ptr->_inGesture.load() && !ptr->pluginHolds(iValue))
+  // one a value the plugin already holds is no news to it either. A read-only parameter
+  // takes no changes from the host at all.
+  if (!ptr->isReadOnly() && !ptr->_inGesture.load() && !ptr->pluginHolds(iValue))
   {
     if (_paramsToProcess.push(
             {ptr->_clap_param_info.id, ptr->asClapValue(iValue), ptr->_clap_param_info.cookie}))
@@ -1012,7 +1014,7 @@ void ClapAsAAX::setupParameters(const clap_plugin_t *plugin, const clap_plugin_p
       auto p = new AAX_CParameter<double>(
           _parameterMap[id]->_aax_identifier.c_str(), AAX_CString(paramname),
           wrappedParam->asAAXValue(info.default_value), AAX_CLinearTaperDelegate<double>(0, 1),
-          AAX_ClapParamDisplayDelegate(wrappedParam), info.flags & CLAP_PARAM_IS_AUTOMATABLE);
+          AAX_ClapParamDisplayDelegate(wrappedParam), wrappedParam->isAutomatable());
       if (wrappedParam->isStepped())
       {
         // a discrete parameter jumps between automation breakpoints instead of ramping

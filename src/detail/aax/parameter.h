@@ -54,9 +54,14 @@ typedef struct AAXWrappedParameterInfo
   // The normalized value the plugin is known to hold, NaN while unknown.
   std::atomic<double> _pluginValue{std::numeric_limits<double>::quiet_NaN()};
 
+  inline bool isReadOnly() const
+  {
+    return (_clap_param_info.flags & CLAP_PARAM_IS_READONLY) != 0;
+  }
+  // the host must not write a read-only parameter, so it has no automation to play back
   inline bool isAutomatable() const
   {
-    return _clap_param_info.flags & CLAP_PARAM_IS_AUTOMATABLE;
+    return (_clap_param_info.flags & CLAP_PARAM_IS_AUTOMATABLE) != 0 && !isReadOnly();
   }
   inline bool isStepped() const
   {
