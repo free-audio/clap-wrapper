@@ -46,36 +46,42 @@
 #include <vector>
 #include <sstream>
 #include <algorithm>
-#include <unordered_set>
+#include <unordered_map>
 
 #include "audioconfig.h"
 
 // #include <mutex>
 // #include <functional>
 
+// The instances alive, each with the serial of its registration. An instance created after
+// another one was destroyed may get its address, so the address alone does not tell whether
+// a callback meant for the old one has found it.
 class ClapAsAAXRegistry
 {
  public:
-  static void Register(ClapAsAAX *instance)
+  static uint64_t Register(ClapAsAAX *instance)
   {
     std::lock_guard<std::mutex> lock(GetMutex());
-    GetSet().insert(instance);
+    static uint64_t lastSerial = 0;
+    GetSet()[instance] = ++lastSerial;
+    return lastSerial;
   }
   static void Unregister(ClapAsAAX *instance)
   {
     std::lock_guard<std::mutex> lock(GetMutex());
     GetSet().erase(instance);
   }
-  static bool Exists(ClapAsAAX *instance)
+  static bool Exists(ClapAsAAX *instance, uint64_t serial)
   {
     std::lock_guard<std::mutex> lock(GetMutex());
-    return GetSet().find(instance) != GetSet().end();
+    auto it = GetSet().find(instance);
+    return it != GetSet().end() && it->second == serial;
   }
 
  private:
-  static std::unordered_set<ClapAsAAX *> &GetSet()
+  static std::unordered_map<ClapAsAAX *, uint64_t> &GetSet()
   {
-    static std::unordered_set<ClapAsAAX *> set;
+    static std::unordered_map<ClapAsAAX *, uint64_t> set;
     return set;
   }
   static std::mutex &GetMutex()
@@ -90,6 +96,7 @@ AAXWrapper_inInstanceInitProc(const SAAX_Wrapper_AlgorithmicContext *inInstanceC
                               AAX_EComponentInstanceInitAction inAction)
 {
   auto self = inInstanceContextPtr->mPrivateData->wrapper;
+  const auto serial = inInstanceContextPtr->mPrivateData->serial;
   switch (inAction)
   {
     case AAX_eComponentInstanceInitAction_AddingNewInstance:
@@ -102,7 +109,7 @@ AAXWrapper_inInstanceInitProc(const SAAX_Wrapper_AlgorithmicContext *inInstanceC
       break;
     case AAX_eComponentInstanceInitAction_RemovingInstance:
       LOGDETAIL("removing instance");
-      if (ClapAsAAXRegistry::Exists(self))
+      if (ClapAsAAXRegistry::Exists(self, serial))
       {
         self->removeInstance();
       }
@@ -113,7 +120,7 @@ AAXWrapper_inInstanceInitProc(const SAAX_Wrapper_AlgorithmicContext *inInstanceC
       break;
     case AAX_eComponentInstanceInitAction_ResetInstance:
       LOGDETAIL("resetting instance");
-      if (ClapAsAAXRegistry::Exists(self))
+      if (ClapAsAAXRegistry::Exists(self, serial))
       {
         self->resetInstance();
       }
@@ -485,7 +492,7 @@ ClapAsAAX::ClapAsAAX()
   , os::IPlugObject()
   , _os_attached([this] { os::attach(this); }, [this] { os::detach(this); })
 {
-  ClapAsAAXRegistry::Register(this);
+  _registrySerial = ClapAsAAXRegistry::Register(this);
   _activated = false;
 }
 
@@ -498,7 +505,7 @@ ClapAsAAX::ClapAsAAX(const char *effectid, int busconfig)
   , _predetermined_effectid(effectid)
   , _predetermined_busconfig(busconfig)
 {
-  ClapAsAAXRegistry::Register(this);
+  _registrySerial = ClapAsAAXRegistry::Register(this);
   _activated = false;
 }
 
@@ -686,6 +693,7 @@ AAX_Result ClapAsAAX::ResetFieldData(AAX_CFieldIndex iFieldIndex, void *oData, u
     //Set all of the private data variables.
     SAAX_Wrapper_PrivateData *privatedata = static_cast<SAAX_Wrapper_PrivateData *>(oData);
     privatedata->wrapper = (ClapAsAAX *)this;  // wrap away the weird const of the function declaration
+    privatedata->serial = _registrySerial;
     return AAX_SUCCESS;
   }
 

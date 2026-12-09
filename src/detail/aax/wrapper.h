@@ -416,6 +416,8 @@ class ClapAsAAX : public AAX_CEffectParameters,
  private:
   std::string _predetermined_effectid;
   int _predetermined_busconfig = 0;
+  // this instance's registration, which the algorithm's private data carries
+  uint64_t _registrySerial = 0;
 
   // the chunk is the plugin's clap.state, not the base class's parameter chunk
   bool hasClapState() const;
