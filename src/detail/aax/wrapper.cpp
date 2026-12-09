@@ -586,8 +586,6 @@ AAX_Result ClapAsAAX::EffectInit()
           _aax_ctrl->GetInputStemFormat(&stem_in);
           _aax_ctrl->GetOutputStemFormat(&stem_out);
 
-          auto numInChannels = AAX_STEM_FORMAT_CHANNEL_COUNT(stem_in);
-          auto numOutChannels = AAX_STEM_FORMAT_CHANNEL_COUNT(stem_out);
           auto audioports = _plugin->_ext._audioports;
 
           auto numInPorts = audioports ? audioports->count(_plugin->_plugin, true) : 0;
@@ -615,7 +613,8 @@ AAX_Result ClapAsAAX::EffectInit()
           {
             LOGINFO(fmt::format(
                 "audio port configuration could not be applied. Ports {}/{} with {}/{} channels",
-                numInPorts, numOutPorts, numInChannels, numOutChannels));
+                numInPorts, numOutPorts, AAX_STEM_FORMAT_CHANNEL_COUNT(stem_in),
+                AAX_STEM_FORMAT_CHANNEL_COUNT(stem_out)));
             return AAX_ERROR_NOT_INITIALIZED;
           }
         }
