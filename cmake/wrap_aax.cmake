@@ -132,8 +132,8 @@ function(target_add_aax_wrapper)
             set(AX_BUNDLE_IDENTIFIER "org.cleveraudio.wrapper.${repout}.aax")
         endif()
 
-        if ("${CLAP_WRAPPER_BUNDLE_VERSION}" STREQUAL "")
-            set(CLAP_WRAPPER_BUNDLE_VERSION "1.0")
+        if ("${AX_BUNDLE_VERSION}" STREQUAL "")
+            set(AX_BUNDLE_VERSION "1.0")
         endif()
 
         target_link_libraries (${AX_TARGET} PUBLIC "-framework Foundation" "-framework CoreFoundation")
@@ -143,8 +143,8 @@ function(target_add_aax_wrapper)
                 LIBRARY_OUTPUT_NAME ${AX_OUTPUT_NAME}
                 MACOSX_BUNDLE_GUI_IDENTIFIER ${AX_BUNDLE_IDENTIFIER}
                 MACOSX_BUNDLE_BUNDLE_NAME ${AX_OUTPUT_NAME}
-                MACOSX_BUNDLE_BUNDLE_VERSION ${AX_BUNDLE_VERSION}
-                MACOSX_BUNDLE_SHORT_VERSION_STRING ${AX_BUNDLE_VERSION}
+                MACOSX_BUNDLE_BUNDLE_VERSION "${AX_BUNDLE_VERSION}"
+                MACOSX_BUNDLE_SHORT_VERSION_STRING "${AX_BUNDLE_VERSION}"
                 MACOSX_BUNDLE_INFO_PLIST ${CLAP_WRAPPER_CMAKE_CURRENT_SOURCE_DIR}/cmake/aax_Info.plist.in
                 )
 
