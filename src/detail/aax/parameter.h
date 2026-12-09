@@ -21,9 +21,9 @@ class ClapAsAAX;
 
 typedef struct AAXWrappedParameterInfo
 {
-  AAXWrappedParameterInfo(const clap_plugin_t *plugin, const clap_param_info_t &ci,
-                          const std::string identifier)
-    : _plugin(plugin), _clap_param_info(ci), _aax_identifier(identifier)
+  AAXWrappedParameterInfo(const clap_plugin_t *plugin, const clap_plugin_params_t *ext_params,
+                          const clap_param_info_t &ci, const std::string identifier)
+    : _plugin(plugin), _ext_params(ext_params), _clap_param_info(ci), _aax_identifier(identifier)
   {
   }
   const clap_plugin_t *_plugin;
@@ -66,10 +66,15 @@ typedef struct AAXWrappedParameterInfo
     return std::clamp((v - _clap_param_info.min_value) / range, 0.0, 1.0);
   }
 
+  // The plugin's text for a normalized value, and the normalized value for a text.
+  bool valueToText(double aaxvalue, std::string &text) const;
+  bool textToValue(const char *text, double *aaxvalue) const;
+
 } AAXWrappedParameterInfo_t;
 
 // we only know doubles:
 // the AAX_ClapParamDisplayDelegate will allow the translation between doubles and text values.
+// The parameter's taper is linear over [0, 1], so the values seen here are the normalized ones.
 class AAX_ClapParamDisplayDelegate : public AAX_IDisplayDelegate<double>
 {
  public:

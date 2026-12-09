@@ -734,22 +734,12 @@ AAX_Result ClapAsAAX::GetParameterValueFromString(AAX_CParamID iParameterID, dou
                                                   const AAX_IString &iValueString) const
 {
   auto n = this->_parameterMap.find(iParameterID);
-  if (n != _parameterMap.end())
-  {
-    if (n->second->_ext_params->text_to_value(_plugin->_plugin, n->second->_clap_param_info.id,
-                                              iValueString.Get(), oValuePtr))
-    {
-      return AAX_SUCCESS;
-    }
-    else
-    {
-      return AAX_ERROR_INVALID_STRING_CONVERSION;
-    }
-  }
-  else
-  {
-    return AAX_ERROR_INVALID_PARAMETER_ID;
-  }
+  if (n == _parameterMap.end()) return AAX_ERROR_INVALID_PARAMETER_ID;
+  if (!oValuePtr) return AAX_ERROR_NULL_ARGUMENT;
+
+  // AAX wants the normalized value here, as the base class returns it
+  if (!n->second->textToValue(iValueString.Get(), oValuePtr)) return AAX_ERROR_INVALID_STRING_CONVERSION;
+  return AAX_SUCCESS;
 }
 
 AAX_Result ClapAsAAX::GetParameterStringFromValue(AAX_CParamID iParameterID, double value,
@@ -1009,7 +999,7 @@ void ClapAsAAX::setupParameters(const clap_plugin_t *plugin, const clap_plugin_p
 
       auto id = createAAXId(info.id);
 
-      auto wrappedParam = std::make_shared<AAXWrappedParameterInfo_t>(this->_plugin->_plugin, info, id);
+      auto wrappedParam = std::make_shared<AAXWrappedParameterInfo_t>(plugin, params, info, id);
 
       auto n = generateShortStrings(paramname);
       wrappedParam->_names.reserve(n.size());
