@@ -212,6 +212,8 @@ class ClapAsAAX : public AAX_CEffectParameters,
   AAX_Result GetChunkSize(AAX_CTypeID iChunkID, uint32_t *oSize) const override;
   AAX_Result GetChunk(AAX_CTypeID iChunkID, AAX_SPlugInChunk *oChunk) const override;
   AAX_Result SetChunk(AAX_CTypeID iChunkID, const AAX_SPlugInChunk *iChunk) override;
+  AAX_Result CompareActiveChunk(const AAX_SPlugInChunk *iChunkP, AAX_CBoolean *oIsEqual) const override;
+  AAX_Result GetNumberOfChanges(int32_t *oNumChanges) const override;
 
   AAX_Result NotificationReceived(/* AAX_ENotificationEvent */ AAX_CTypeID inNotificationType,
                                   const void *inNotificationData,
@@ -307,6 +309,8 @@ class ClapAsAAX : public AAX_CEffectParameters,
   mutable Clap::StateMemento _savedState;
   mutable bool _savedStateValid = false;
   Clap::StateMemento _state;
+  // mark_dirty() calls, added to the base class's change count
+  std::atomic<uint32_t> _dirtyCount{0};
 
   std::atomic<bool> _activated{false};
   std::atomic<bool> _processing{false};

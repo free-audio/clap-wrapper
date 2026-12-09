@@ -941,6 +941,40 @@ AAX_Result ClapAsAAX::SetChunk(AAX_CTypeID iChunkID, const AAX_SPlugInChunk *iCh
   return AAX_ERROR_MALFORMED_CHUNK;
 }
 
+AAX_Result ClapAsAAX::CompareActiveChunk(const AAX_SPlugInChunk *iChunkP, AAX_CBoolean *oIsEqual) const
+{
+  if (!iChunkP || !oIsEqual) return AAX_ERROR_NULL_ARGUMENT;
+  if (iChunkP->fChunkID != CLAP_STATE_CHUNK_ID || !hasClapState())
+    return AAX_CEffectParameters::CompareActiveChunk(iChunkP, oIsEqual);
+
+  // The state holds more than the parameters - a preset the plugin loaded
+  // from its own browser, for one - so compare all of it.
+  std::lock_guard<std::mutex> lock(_chunkLock);
+  Clap::StateMemento current;
+  if (!_plugin->_ext._state->save(_plugin->_plugin, current))
+  {
+    // nothing to compare with; like the base class, leave the compare light off
+    *oIsEqual = true;
+    return AAX_SUCCESS;
+  }
+
+  const auto size = current.size();
+  *oIsEqual = (iChunkP->fSize >= 0 && (size_t)iChunkP->fSize == size &&
+               (size == 0 || memcmp(current.data(), iChunkP->fData, size) == 0));
+  return AAX_SUCCESS;
+}
+
+AAX_Result ClapAsAAX::GetNumberOfChanges(int32_t *oNumChanges) const
+{
+  auto result = AAX_CEffectParameters::GetNumberOfChanges(oNumChanges);
+  if (result == AAX_SUCCESS)
+  {
+    // the base class counts the host's parameter changes, _dirtyCount the plugin's mark_dirty()
+    *oNumChanges = (int32_t)(((uint32_t)*oNumChanges + _dirtyCount.load()) & 0x7fffffff);
+  }
+  return result;
+}
+
 AAX_Result ClapAsAAX::NotificationReceived(AAX_CTypeID inNotificationType,
                                            const void *inNotificationData,
                                            uint32_t inNotificationDataSize)
@@ -1236,8 +1270,10 @@ void ClapAsAAX::tail_changed()
 
 void ClapAsAAX::mark_dirty()
 {
-  // just pretending there is a change is enough for setting dirty
-  ++mNumPlugInChanges;
+  // Pro Tools asks CompareActiveChunk() once the change count moves.
+  // mNumPlugInChanges is a plain int the base class updates on the host's
+  // threads, so the plugin's changes are counted apart, see GetNumberOfChanges().
+  _dirtyCount.fetch_add(1);
 }
 
 void ClapAsAAX::restartPlugin()
