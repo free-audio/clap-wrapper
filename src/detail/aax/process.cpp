@@ -170,8 +170,9 @@ void AAXProcessAdapter::setupProcessing(const clap_plugin_t *plugin, double samp
 
   _out_events = {this, output_events_try_push};
 
-  auto numinputs = ext_audio->count(_plugin, true);
-  auto numoutputs = ext_audio->count(_plugin, false);
+  // a plugin without the audio-ports extension has no audio ports
+  uint32_t numinputs = ext_audio ? ext_audio->count(_plugin, true) : 0;
+  uint32_t numoutputs = ext_audio ? ext_audio->count(_plugin, false) : 0;
 
   LOGDETAIL(fmt::format("setting up audio for '{}' with {} inputs and {} outputs", _plugin->desc->name,
                         numinputs, numoutputs));
