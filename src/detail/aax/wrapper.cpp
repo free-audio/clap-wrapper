@@ -815,7 +815,8 @@ AAX_Result ClapAsAAX::UpdateParameterNormalizedValue(AAX_CParamID iParameterID, 
   if (!ptr->isReadOnly() && !ptr->_inGesture.load() && !ptr->pluginHolds(iValue))
   {
     if (_paramsToProcess.push(
-            {ptr->_clap_param_info.id, ptr->asClapValue(iValue), ptr->_clap_param_info.cookie}))
+            {ptr->_clap_param_info.id, ptr->asClapValue(iValue), ptr->_clap_param_info.cookie},
+            ptr->_queueSlot))
     {
       ptr->_pluginValue.store(iValue);
       // the next render takes it; while Pro Tools pauses the plugin, a flush does
@@ -1070,7 +1071,7 @@ void ClapAsAAX::setupParameters(const clap_plugin_t *plugin, const clap_plugin_p
   if (!params) return;
 
   auto numparams = params->count(plugin);
-  _paramsToProcess.init(numparams * 4);
+  _paramsToProcess.init(numparams * 4, numparams);
 
   {
     // what the parameters' string conversions call
@@ -1105,6 +1106,8 @@ void ClapAsAAX::setupParameters(const clap_plugin_t *plugin, const clap_plugin_p
       }
 
       auto wrappedParam = std::make_shared<AAXWrappedParameterInfo_t>(_pluginAccess, info, id);
+      wrappedParam->_queueSlot = i;
+      _paramsToProcess.setSlot(i, info.id, info.cookie);
       wrappedParam->setNames(shortNames(paramname));
 
       // now to the lookup maps

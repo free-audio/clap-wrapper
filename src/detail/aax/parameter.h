@@ -59,6 +59,7 @@ typedef struct AAXWrappedParameterInfo
   clap_param_info_t _clap_param_info;
   std::string _aax_identifier;  // someone has to keep the buffer
   int32_t _paramAAXIndex = 0;
+  size_t _queueSlot = 0;  // its overflow slot in the queue to the render
 
   // Pro Tools confirms every value the plugin posts through UpdateParameterNormalizedValue,
   // with the same update source as a control surface. These two tell the confirmations
