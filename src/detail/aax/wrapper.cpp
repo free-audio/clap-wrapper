@@ -890,8 +890,11 @@ AAX_Result ClapAsAAX::GetChunk(AAX_CTypeID iChunkID, AAX_SPlugInChunk *oChunk) c
   if (!_savedStateValid) return AAX_ERROR_INCORRECT_CHUNK_SIZE;
 
   oChunk->fVersion = 1;
-  memset(oChunk->fName, 0, 32);  //Just in case, lets make sure unused chars are null.
-  memcpy(oChunk->fName, "clap-as-aax-state", 11);
+  // the whole name, zero-padded: fName holds 32 bytes
+  static const char chunkName[] = "clap-as-aax-state";
+  static_assert(sizeof(chunkName) <= sizeof(oChunk->fName), "chunk name does not fit");
+  memset(oChunk->fName, 0, sizeof(oChunk->fName));
+  memcpy(oChunk->fName, chunkName, sizeof(chunkName));
   oChunk->fSize = (int32_t)_savedState.size();
   memcpy(oChunk->fData, _savedState.data(), _savedState.size());
 
