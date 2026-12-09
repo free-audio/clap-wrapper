@@ -350,46 +350,40 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
     auto numevents = midiInputStream->mBufferSize;
 
     clap_multi_event_t n;  // re-using the event
-    n.note.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+    n.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+    // AAX documents mIsImmediate as never set, and says nothing on whether a
+    // packet was played live, so no event is marked CLAP_EVENT_IS_LIVE
+    n.header.flags = 0;
 
     while ((0 < numevents) && (NULL != midiInPacketPtr))
     {
       // this is the same for all packets
-      n.note.header.flags = (midiInPacketPtr->mIsImmediate) ? CLAP_EVENT_IS_LIVE : 0;
-      n.note.header.time = midiInPacketPtr->mTimestamp;
-      n.note.header.size = sizeof(clap_event_note);
+      n.header.time = midiInPacketPtr->mTimestamp;
+      const uint8_t status = midiInPacketPtr->mData[0];
 
-      if (AAX::IsNoteOff(midiInPacketPtr) && !_midi.preferMidiDialect)
+      if ((AAX::IsNoteOn(midiInPacketPtr) || AAX::IsNoteOff(midiInPacketPtr)) &&
+          !_midi.preferMidiDialect)
       {
-        n.note.header.type = CLAP_EVENT_NOTE_OFF;
-        n.note.channel = midiInPacketPtr->mData[0] & 0x0F;  // channel
+        n.note.header.type = static_cast<uint16_t>(AAX::IsNoteOn(midiInPacketPtr) ? CLAP_EVENT_NOTE_ON
+                                                                                  : CLAP_EVENT_NOTE_OFF);
+        n.note.header.size = sizeof(clap_event_note);
+        n.note.channel = status & 0x0F;
         n.note.note_id = -1;
         n.note.port_index = (int16_t)_midi.portIndex;
-        n.note.velocity = midiInPacketPtr->mData[2];
+        n.note.velocity = midiInPacketPtr->mData[2] / 127.0;  // CLAP's velocity is 0..1
         n.note.key = midiInPacketPtr->mData[1];
         _eventindices.push_back(_events.size());
         _events.emplace_back(n);
       }
-      else if (AAX::IsNoteOn(midiInPacketPtr) && !_midi.preferMidiDialect)
-      {
-        n.note.header.type = CLAP_EVENT_NOTE_ON;
-        n.note.channel = midiInPacketPtr->mData[0] & 0x0F;  // channel
-        n.note.note_id = -1;
-        n.note.port_index = (int16_t)_midi.portIndex;
-        n.note.velocity = midiInPacketPtr->mData[2];
-        n.note.key = midiInPacketPtr->mData[1];
-        _eventindices.push_back(_events.size());
-        _events.emplace_back(n);
-      }
-      else if ((midiInPacketPtr->mData[0] & 0XF0) < 0xF0)
+      else if ((status & 0xF0) < 0xF0)
       {
         n.midi.header.type = CLAP_EVENT_MIDI;
-        n.note.note_id = -1;
-        n.note.port_index = (int16_t)_midi.portIndex;
-        n.midi.data[0] = midiInPacketPtr->mData[0];
+        n.midi.header.size = sizeof(clap_event_midi);
+        n.midi.port_index = _midi.portIndex;
+        n.midi.data[0] = status;
         n.midi.data[1] = midiInPacketPtr->mData[1];
-        n.midi.data[2] = midiInPacketPtr->mData[2];
-        // ignoring midiInPacketPtr->mData[4];
+        // program change and channel pressure have no second data byte
+        n.midi.data[2] = midi1CVLength(status) > 2 ? midiInPacketPtr->mData[2] : 0;
 
         _eventindices.push_back(_events.size());
         _events.emplace_back(n);
