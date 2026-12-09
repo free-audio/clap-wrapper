@@ -35,6 +35,10 @@ struct plugin_bus_info_t
   // the note port the MIDI input node feeds, and whether it prefers MIDI to CLAP notes
   uint16_t midi_in_port_index = 0;
   bool midi_in_prefers_midi = true;
+  // whether the plugin has a GUI that embeds into the host's window; without one, the
+  // component registers none and Pro Tools shows its own controls. Only the scan finds
+  // out, so a plugin described by its aax-info keeps the GUI.
+  bool has_gui = true;
 };
 
 plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index);

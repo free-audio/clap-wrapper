@@ -362,8 +362,11 @@ static AAX_Result DescribeEffectFromClap(AAX_IEffectDescriptor *outDescriptor,
   err = outDescriptor->AddProcPtr(reinterpret_cast<void *>(ClapAsAAX_Create),
                                   kAAX_ProcPtrID_Create_EffectParameters);
 
-  // GUI
-  err = outDescriptor->AddProcPtr((void *)Wrapped_AAX_GUI_Create, kAAX_ProcPtrID_Create_EffectGUI);
+  // GUI; without one, Pro Tools shows its generic controls instead of an empty window
+  if (businfo.has_gui)
+  {
+    err = outDescriptor->AddProcPtr((void *)Wrapped_AAX_GUI_Create, kAAX_ProcPtrID_Create_EffectGUI);
+  }
 
 #if 0
 	// Data model
