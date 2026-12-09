@@ -295,6 +295,14 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
               result.stemformats.push_back({configname, i.aaxStemformat, i.aaxStemformat});
             }
           }
+
+          // An effect with a stereo output on a mono track. The only asymmetric
+          // pair offered: every combination would clutter the host's plug-in menu.
+          const uint32_t mono = AAX_eStemFormat_Mono, stereo = AAX_eStemFormat_Stereo;
+          if (hasInput && hasOutput && canApplyStems(ext_cap, tmpplug, true, true, mono, stereo))
+          {
+            result.stemformats.push_back({fmt::format("{}/{}", mono, stereo), mono, stereo});
+          }
         }
         else
         {
