@@ -193,15 +193,27 @@ function(target_copy_after_build)
         set(postfix "clap")
         set(macdir "CLAP")
         set(lindir ".clap")
+    elseif (${CAB_FLAVOR} STREQUAL "aax")
+        set(postfix "aaxplugin")
     endif ()
 
     if (APPLE)
+        set(macdest "~/Library/Audio/Plug-Ins/${macdir}")
+        if (${CAB_FLAVOR} STREQUAL "aax")
+            # AAX has no per-user folder, Pro Tools loads only from the system one. That is not
+            # created here: without it there is no Pro Tools to copy for
+            set(macdest "/Library/Application Support/Avid/Audio/Plug-Ins")
+            if (NOT EXISTS "${macdest}")
+                message(STATUS "clap-wrapper: not copying ${CAB_TARGET} after build, there is no ${macdest}")
+                return()
+            endif()
+        endif()
         message(STATUS "clap-wrapper: will copy ${CAB_TARGET} / ${CAB_FLAVOR} after build")
         set(input_bundle "$<TARGET_FILE_DIR:${CAB_TARGET}>/../../../$<TARGET_PROPERTY:${CAB_TARGET},LIBRARY_OUTPUT_NAME>.${postfix}")
         add_custom_command(TARGET ${CAB_TARGET} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E make_directory "~/Library/Audio/Plug-Ins/${macdir}"
-                COMMAND ${CMAKE_COMMAND} -E echo installing "${input_bundle}" "~/Library/Audio/Plug-Ins/${macdir}/$<TARGET_PROPERTY:${CAB_TARGET},LIBRARY_OUTPUT_NAME>.${postfix}"
-                COMMAND ${CMAKE_COMMAND} -E copy_directory "${input_bundle}" "~/Library/Audio/Plug-Ins/${macdir}/$<TARGET_PROPERTY:${CAB_TARGET},LIBRARY_OUTPUT_NAME>.${postfix}"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${macdest}"
+                COMMAND ${CMAKE_COMMAND} -E echo installing "${input_bundle}" "${macdest}/$<TARGET_PROPERTY:${CAB_TARGET},LIBRARY_OUTPUT_NAME>.${postfix}"
+                COMMAND ${CMAKE_COMMAND} -E copy_directory "${input_bundle}" "${macdest}/$<TARGET_PROPERTY:${CAB_TARGET},LIBRARY_OUTPUT_NAME>.${postfix}"
                 )
     elseif (UNIX)
         message(STATUS "clap-wrapper: will copy ${CAB_TARGET} / ${CAB_FLAVOR} after build")
