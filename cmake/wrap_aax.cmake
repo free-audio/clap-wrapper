@@ -53,10 +53,17 @@ function(target_add_aax_wrapper)
             BUNDLE_VERSION
 
             ASSET_OUTPUT_DIRECTORY
+            # make_clapfirst_plugins passes it to every format; without it here, an
+            # empty ASSET_OUTPUT_DIRECTORY took the word RESOURCE_DIRECTORY as its value
+            RESOURCE_DIRECTORY
 
             MACOS_EMBEDDED_CLAP_LOCATION
             )
     cmake_parse_arguments(AX "" "${oneValueArgs}" "" ${ARGN} )
+
+    if (NOT "${AX_RESOURCE_DIRECTORY}" STREQUAL "")
+        message(WARNING "clap-wrapper: RESOURCE_DIRECTORY set, but not (yet) supported for AAX")
+    endif()
 
     message(STATUS "target add aax wrapper: ${CLAP_WRAPPER_OUTPUT_NAME}")
 
@@ -122,7 +129,7 @@ function(target_add_aax_wrapper)
     target_link_libraries(${AX_TARGET} PUBLIC ${AX_TARGET}-clap-wrapper-aax-lib )
 
     if (NOT "${AX_ASSET_OUTPUT_DIRECTORY}" STREQUAL "")
-        set_target_properties(${AAX_TARGET} PROPERTIES
+        set_target_properties(${AX_TARGET} PROPERTIES
                 LIBRARY_OUTPUT_DIRECTORY ${AX_ASSET_OUTPUT_DIRECTORY})
     endif()
 
@@ -154,15 +161,29 @@ function(target_add_aax_wrapper)
     endif()
     if(WIN32)
         message(STATUS "clap-wrapper: Building AAX Bundle Folder")
+
+        # the same layout as the VST3 bundle folder: in the asset output directory
+        # when one is given, otherwise in a Debug or Release folder of the build tree
+        if ("${AX_ASSET_OUTPUT_DIRECTORY}" STREQUAL "")
+            set(axroot "${CMAKE_BINARY_DIR}")
+            set(axroot_dor "$<IF:$<CONFIG:Debug>,Debug,Release>/")
+            set(axroot_d "Debug/")
+            set(axroot_r "Release/")
+        else()
+            set(axroot "${AX_ASSET_OUTPUT_DIRECTORY}")
+            set(axroot_dor "")
+            set(axroot_d "")
+            set(axroot_r "")
+        endif()
+
         add_custom_command(TARGET ${AX_TARGET} PRE_BUILD
-                WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-                COMMAND ${CMAKE_COMMAND} -E make_directory "$<IF:$<CONFIG:Debug>,Debug,Release>/${AX_OUTPUT_NAME}.aaxplugin/Contents/x64"
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${axroot}/${axroot_dor}${AX_OUTPUT_NAME}.aaxplugin/Contents/x64"
                 )
         set_target_properties(${AX_TARGET} PROPERTIES
                 LIBRARY_OUTPUT_NAME ${AX_OUTPUT_NAME}
-                LIBRARY_OUTPUT_DIRECTORY "$<IF:$<CONFIG:Debug>,Debug,Release>/${CMAKE_BINARY_DIR}/${AX_OUTPUT_NAME}.aaxplugin/Contents/x64"
-                LIBRARY_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/${AX_OUTPUT_NAME}.aaxplugin/Contents/x64"
-                LIBRARY_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/Release/${AX_OUTPUT_NAME}.aaxplugin/Contents/x64"
+                LIBRARY_OUTPUT_DIRECTORY "${axroot}/${axroot_dor}${AX_OUTPUT_NAME}.aaxplugin/Contents/x64"
+                LIBRARY_OUTPUT_DIRECTORY_DEBUG "${axroot}/${axroot_d}${AX_OUTPUT_NAME}.aaxplugin/Contents/x64"
+                LIBRARY_OUTPUT_DIRECTORY_RELEASE "${axroot}/${axroot_r}${AX_OUTPUT_NAME}.aaxplugin/Contents/x64"
                 SUFFIX ".aaxplugin")
 
     endif()
