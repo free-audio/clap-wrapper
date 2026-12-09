@@ -125,4 +125,16 @@ Clap::Library *guarantee_clap()
   return &lib;
 }
 
+void release_clap()
+{
+  // Only an entry whose init() succeeded may be deinit()ed, and only while its binary is
+  // still loaded - on Windows a failed load unloads the candidate again but keeps the
+  // pointers. Any other library is kept, so its entry is neither deinit()ed nor init()ed again.
+  if (!gClapLibrary || !gClapLibrary->_pluginFactory) return;
+  if (!gOwnEntry && !gClapLibrary->hasEntryPoint()) return;
+
+  delete gClapLibrary;
+  gClapLibrary = nullptr;
+}
+
 }  // namespace CLAPAAX

@@ -22,9 +22,19 @@
 
 // step 2: now we can hook in and locate the CLAP library and its entry point
 
+namespace
+{
+// from a successful AAXStartup until AAXShutdown
+bool gStarted = false;
+}  // namespace
+
 AAX_Result AAXRegisterPlugin(IACFUnknown *pUnkHost, IACFPluginDefinition **ppPluginDefinition)
 {
-  return AAXRegisterPlugin_Base(pUnkHost, ppPluginDefinition);
+  auto result = AAXRegisterPlugin_Base(pUnkHost, ppPluginDefinition);
+  // Registration comes without AAXStartup and AAXShutdown, and the host may unload the
+  // module right after it: the CLAP loaded to describe the plugins is deinit()ed now.
+  if (!gStarted) CLAPAAX::release_clap();
+  return result;
 }
 
 AAX_Result AAXStartup(IACFUnknown *pUnkHost)
@@ -39,13 +49,19 @@ AAX_Result AAXStartup(IACFUnknown *pUnkHost)
     return AAX_ERROR_NO_COMPONENTS;
   }
   LOGINFO("CLAP as AAX: plugin found");
-  return AAXStartup_Base(pUnkHost);
+  auto result = AAXStartup_Base(pUnkHost);
+  if (result == AAX_SUCCESS) gStarted = true;
+  return result;
 }
 
 AAX_Result AAXShutdown(IACFUnknown *pUnkHost)
 {
-  // unload our clap
-  return AAXShutdown_Base(pUnkHost);
+  auto result = AAXShutdown_Base(pUnkHost);
+  // unload our clap while the module is still loaded: plugins join their worker threads in
+  // deinit(). A later AAXStartup creates it anew.
+  CLAPAAX::release_clap();
+  gStarted = false;
+  return result;
 }
 
 #ifdef WIN32
