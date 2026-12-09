@@ -287,6 +287,8 @@ class ClapAsAAX : public AAX_CEffectParameters,
   bool addInstance();
   // AAX_eComponentInstanceInitAction_RemovingInstance
   void removeInstance();
+  // AAX_eComponentInstanceInitAction_ResetInstance
+  void resetInstance();
 
   void process(SAAX_Wrapper_AlgorithmicContext *context);
 
@@ -329,6 +331,9 @@ class ClapAsAAX : public AAX_CEffectParameters,
   // deadlock.
   std::recursive_mutex _lifecycleLock;
   int _initCallDepth = 0;  // guarded by _lifecycleLock
+  // Pro Tools' offline bounce, for clap.render
+  std::atomic<clap_plugin_render_mode> _renderMode{CLAP_RENDER_REALTIME};
+  std::atomic<bool> _renderModePending = false;
   // CLAP forbids params.flush() concurrently with process(); also guards the
   // reading side of _paramsToProcess
   ClapWrapper::detail::shared::SpinLock _processOrFlushLock;
@@ -368,6 +373,10 @@ class ClapAsAAX : public AAX_CEffectParameters,
 
   // the plugin's request_restart(), carried out from onIdle()
   void restartIfRequested();
+
+  // clap.render: applied at once on the main thread, otherwise from onIdle()
+  void setRenderMode(clap_plugin_render_mode mode);
+  void applyRenderMode();
 
   // from Clap::IAutomation
   std::vector<clap_id> _gesturedparameters;

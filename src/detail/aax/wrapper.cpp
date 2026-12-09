@@ -94,11 +94,11 @@ AAXWrapper_inInstanceInitProc(const SAAX_Wrapper_AlgorithmicContext *inInstanceC
   {
     case AAX_eComponentInstanceInitAction_AddingNewInstance:
       LOGDETAIL("adding new instance");
-      // A plugin that refuses to activate must not be asked to start processing.
-      // The instance is still reported as created: Pro Tools has no documented
-      // handling for a failed instance init, and the render path answers with
-      // silence for as long as the plugin stays down.
-      self->addInstance();
+      // A non-zero return keeps Pro Tools from creating the instance
+      // (AAX_CInstanceInitProc), the answer to a plugin that refuses to
+      // activate. One whose start_processing() failed is still created, and
+      // the render path answers with silence while it stays down.
+      if (!self->addInstance()) return AAX_ERROR_NOT_INITIALIZED;
       break;
     case AAX_eComponentInstanceInitAction_RemovingInstance:
       LOGDETAIL("removing instance");
@@ -112,7 +112,11 @@ AAXWrapper_inInstanceInitProc(const SAAX_Wrapper_AlgorithmicContext *inInstanceC
       }
       break;
     case AAX_eComponentInstanceInitAction_ResetInstance:
-      LOGDETAIL("resetting instance!?");
+      LOGDETAIL("resetting instance");
+      if (ClapAsAAXRegistry::Exists(self))
+      {
+        self->resetInstance();
+      }
       break;
     default:
       break;
@@ -1006,8 +1010,10 @@ AAX_Result ClapAsAAX::NotificationReceived(AAX_CTypeID inNotificationType,
     case AAX_eNotificationEvent_SessionBeingOpened:
       break;
     case AAX_eNotificationEvent_EnteringOfflineMode:
+      setRenderMode(CLAP_RENDER_OFFLINE);
       break;
     case AAX_eNotificationEvent_ExitingOfflineMode:
+      setRenderMode(CLAP_RENDER_REALTIME);
       break;
     case AAX_eNotificationEvent_SessionPathChanged:
       break;
@@ -1384,6 +1390,8 @@ void ClapAsAAX::onIdle()
   if (!_plugin || _inIdle) return;
   _inIdle = true;
 
+  applyRenderMode();
+
   if (_flushRequested.exchange(false))
   {
     // Never next to process(). A render that is running now does not
@@ -1565,6 +1573,33 @@ void ClapAsAAX::removeInstance()
   InitCallScope scope(_initCallDepth);
   stopProcessing();
   deactivatePlugin();
+}
+
+void ClapAsAAX::resetInstance()
+{
+  // Never waits: a plugin whose activation is being changed right now -
+  // anywhere - comes out of that with fresh state anyway.
+  std::unique_lock<std::recursive_mutex> lifecycle(_lifecycleLock, std::try_to_lock);
+  if (!lifecycle.owns_lock() || _initCallDepth > 0 || !_activated) return;
+  InitCallScope scope(_initCallDepth);
+
+  // [audio-thread & active]: in its stead, between two renders of this instance
+  ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
+  _plugin->reset();
+}
+
+void ClapAsAAX::setRenderMode(clap_plugin_render_mode mode)
+{
+  _renderMode.store(mode);
+  _renderModePending.store(true);
+  // clap.render is [main-thread]; a notification on another thread leaves it to onIdle()
+  if (_plugin && _plugin->is_main_thread()) applyRenderMode();
+}
+
+void ClapAsAAX::applyRenderMode()
+{
+  if (!_renderModePending.exchange(false)) return;
+  if (_plugin && _plugin->_ext._render) _plugin->_ext._render->set(_plugin->_plugin, _renderMode.load());
 }
 
 void ClapAsAAX::restartIfRequested()
