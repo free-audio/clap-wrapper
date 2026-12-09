@@ -443,7 +443,8 @@ Library::Library()
     auto lhandle = dlopen(info.dli_fname, RTLD_LOCAL | RTLD_LAZY);
     if (lhandle)
     {
-      auto liptr = (int *)dlsym(_handle, "clap_entry");
+      // in this binary only: a null handle would search every library loaded globally
+      auto liptr = (int *)dlsym(lhandle, "clap_entry");
       if (liptr)
       {
         _handle = lhandle;  // as a result the Library dtor will dlclose me
@@ -451,6 +452,10 @@ Library::Library()
         _selfcontained = true;
 
         setupPluginsFromPluginEntry(info.dli_fname);
+      }
+      else
+      {
+        dlclose(lhandle);
       }
     }
   }
