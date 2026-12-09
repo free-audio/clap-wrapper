@@ -151,6 +151,10 @@ void AAXProcessAdapter::setupProcessing(
       sizeof(clap_event_transport_t), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_TRANSPORT,
       0  // flags
   };
+  // what a plugin finds until the host tells otherwise
+  _transport.tempo = 120;
+  _transport.tsig_num = 4;
+  _transport.tsig_denom = 4;
 
   // setting up event communication structures
   _in_events = {this, input_events_size, input_events_get};
@@ -303,55 +307,77 @@ void AAXProcessAdapter::process(SAAX_Wrapper_AlgorithmicContext *context)
   _sysexPoolUsed = 0;
   _sysexInTime = 0;
 
-  // check transport
+  // check transport: built anew every render, flagging only what the host answered
+  _transport.flags = 0;
+  _transport.song_pos_beats = 0;
+  _transport.song_pos_seconds = 0;
+  _transport.loop_start_beats = 0;
+  _transport.loop_end_beats = 0;
+  _transport.loop_start_seconds = 0;
+  _transport.loop_end_seconds = 0;
+  _transport.bar_start = 0;
+  _transport.bar_number = 0;
   if (aax_transport)
   {
-    bool tmp;
-
-    if (aax_transport->GetCurrentTempo(&_transport.tempo) == AAX_SUCCESS)
+    double tempo = 0;
+    if (aax_transport->GetCurrentTempo(&tempo) == AAX_SUCCESS && tempo > 0)
+    {
+      _transport.tempo = tempo;
       _transport.flags |= CLAP_TRANSPORT_HAS_TEMPO;
-    if (aax_transport->IsTransportPlaying(&tmp) == AAX_SUCCESS)
+    }
+
+    bool playing = false;
+    if (aax_transport->IsTransportPlaying(&playing) == AAX_SUCCESS && playing)
       _transport.flags |= CLAP_TRANSPORT_IS_PLAYING;
 
+    int32_t numerator = 0, denominator = 0;
+    if (aax_transport->GetCurrentMeter(&numerator, &denominator) == AAX_SUCCESS && numerator > 0 &&
+        denominator > 0)
     {
-      int64_t samplelocation;
-      if (aax_transport->GetCurrentNativeSampleLocation(&samplelocation) == AAX_SUCCESS)
+      _transport.tsig_num = (uint16_t)numerator;
+      _transport.tsig_denom = (uint16_t)denominator;
+      _transport.flags |= CLAP_TRANSPORT_HAS_TIME_SIGNATURE;
+    }
+
+    // AAX ticks are 1/960000 of a quarter note, the beat of the CLAP timeline
+    constexpr double ticksPerQuarter = 960000.0;
+    int64_t ticks = 0;
+    const bool hasTicks = aax_transport->GetCurrentTickPosition(&ticks) == AAX_SUCCESS;
+    if (hasTicks)
+    {
+      _transport.song_pos_beats = doubleToBeatTime((double)ticks / ticksPerQuarter);
+      _transport.flags |= CLAP_TRANSPORT_HAS_BEATS_TIMELINE;
+    }
+
+    // the sample location is only known during playback
+    int64_t samplelocation = 0;
+    if (aax_transport->GetCurrentNativeSampleLocation(&samplelocation) == AAX_SUCCESS)
+    {
+      _transport.song_pos_seconds = doubleToSecTime((double)samplelocation / _samplerate);
+      _transport.flags |= CLAP_TRANSPORT_HAS_SECONDS_TIMELINE;
+
+      // How far into its bar the position is: beats count in units of the
+      // meter's denominator, display ticks at 960 per quarter note.
+      int32_t bars = 0, beats = 0;
+      int64_t displayticks = 0;
+      if (hasTicks && (_transport.flags & CLAP_TRANSPORT_HAS_TIME_SIGNATURE) &&
+          aax_transport->GetBarBeatPosition(&bars, &beats, &displayticks, samplelocation) == AAX_SUCCESS)
       {
-        double loc = (double)samplelocation;
-        _transport.song_pos_seconds = doubleToSecTime(loc / this->_samplerate);
-        _transport.flags |= CLAP_TRANSPORT_HAS_SECONDS_TIMELINE;
-        int32_t bars, beats;
-        int64_t displayticks;
-        if (aax_transport->GetBarBeatPosition(&bars, &beats, &displayticks, samplelocation) ==
-            AAX_SUCCESS)
-        {
-          int32_t numerator = 4, denominator = 4;
-          aax_transport->GetCurrentMeter(&numerator, &denominator);
-          // bars and beats from AAX are 1-based; convert to beat count from song start
-          double bar_start_beats = (double)(bars - 1) * numerator;
-          double song_pos_beats = bar_start_beats + (double)(beats - 1);
-          _transport.song_pos_beats = doubleToBeatTime(song_pos_beats);
-          _transport.bar_start = doubleToBeatTime(bar_start_beats);
-          _transport.bar_number = bars - 1;
-          _transport.tsig_num = (uint16_t)numerator;
-          _transport.tsig_denom = (uint16_t)denominator;
-          _transport.flags |= CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_HAS_TIME_SIGNATURE;
-        }
-        // loop position
-        bool loops;
-        int64_t loopstart, loopend;
-        if (aax_transport->GetCurrentLoopPosition(&loops, &loopstart, &loopend) == AAX_SUCCESS)
-        {
-          if (loops)
-          {
-            _transport.flags |= CLAP_TRANSPORT_IS_LOOP_ACTIVE;
-          }
-          _transport.loop_start_seconds = doubleToSecTime((double)(loopstart) / _samplerate);
-          _transport.loop_end_seconds = doubleToSecTime((double)(loopend) / _samplerate);
-        }
+        const double intoBar = (beats - 1) * 4.0 / denominator + (double)displayticks / 960.0;
+        _transport.bar_start = doubleToBeatTime((double)ticks / ticksPerQuarter - intoBar);
+        _transport.bar_number = bars - 1;  // AAX counts bars from 1
       }
     }
-    // TODO: More flags when appropriate
+
+    bool looping = false;
+    int64_t loopstart = 0, loopend = 0;
+    if (aax_transport->GetCurrentLoopPosition(&looping, &loopstart, &loopend) == AAX_SUCCESS)
+    {
+      if (looping) _transport.flags |= CLAP_TRANSPORT_IS_LOOP_ACTIVE;
+      // in ticks like the position; seconds would need the tempo map
+      _transport.loop_start_beats = doubleToBeatTime((double)loopstart / ticksPerQuarter);
+      _transport.loop_end_beats = doubleToBeatTime((double)loopend / ticksPerQuarter);
+    }
   }
 
   // check inserted automation events, we do this before the MIDI notes, so param changes are already applied
