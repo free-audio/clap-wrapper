@@ -235,36 +235,6 @@ static MIDIPortRef sMIDIInputPort = 0;
 
 - (void)doSetup
 {
-#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 101400
-  // Request microphone permission. Setup continues immediately (the TCC
-  // dialog is async), so on first launch the engine is built WITHOUT the
-  // input node — rebuild it once the user grants access, otherwise an
-  // effect processes silence until the app is relaunched.
-  switch ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio])
-  {
-    case AVAuthorizationStatusNotDetermined:
-    {
-      [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
-                               completionHandler:^(BOOL granted) {
-                                 if (!granted) return;
-                                 dispatch_async(dispatch_get_main_queue(), ^{
-                                   if (self->_engine && self->_avAudioUnit)
-                                   {
-                                     std::cout << "[auv3-standalone] microphone access granted — "
-                                                  "rebuilding engine with input"
-                                               << std::endl;
-                                     [self->_engine stop];
-                                     [self setupEngine];
-                                   }
-                                 });
-                               }];
-      break;
-    }
-    default:
-      break;
-  }
-#endif
-
   // Build the AudioComponentDescription from compile-time defines
   AudioComponentDescription desc;
   desc.componentType = fourCCFromString(AU_TYPE_STR);
@@ -479,6 +449,36 @@ static MIDIPortRef sMIDIInputPort = 0;
   BOOL inputUsable = NO;
   if (wantInput)
   {
+#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 101400
+    // Microphone permission is asked for only here, once the AU is known
+    // to take audio input: an instrument never opens an input, and asking
+    // anyway puts a permission dialog in front of every first launch of it.
+    // The TCC dialog is async, so on first launch the engine is built
+    // WITHOUT the input node — rebuild it once the user grants access,
+    // otherwise an effect processes silence until the app is relaunched.
+    // Never without a microphone usage text in the Info.plist: macOS ends
+    // an app that asks then. The input stays silent instead.
+    if ([[NSBundle mainBundle] objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"] &&
+        [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] ==
+            AVAuthorizationStatusNotDetermined)
+    {
+      [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
+                               completionHandler:^(BOOL granted) {
+                                 if (!granted) return;
+                                 dispatch_async(dispatch_get_main_queue(), ^{
+                                   if (self->_engine && self->_avAudioUnit)
+                                   {
+                                     std::cout << "[auv3-standalone] microphone access granted — "
+                                                  "rebuilding engine with input"
+                                               << std::endl;
+                                     [self->_engine stop];
+                                     [self setupEngine];
+                                   }
+                                 });
+                               }];
+    }
+#endif
+
     if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] ==
         AVAuthorizationStatusAuthorized)
     {
