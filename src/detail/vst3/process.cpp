@@ -247,6 +247,14 @@ void ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
     {
       _transport.loop_start_beats = doubleToBeatTime(_vstdata->processContext->cycleStartMusic);
       _transport.loop_end_beats = doubleToBeatTime(_vstdata->processContext->cycleEndMusic);
+      if ((_vstdata->processContext->state & Vst::ProcessContext::kTempoValid) && _transport.tempo > 0)
+      {
+        // VST3 gives the cycle in quarter notes only; derive seconds at the current tempo
+        _transport.loop_start_seconds =
+            doubleToSecTime(_vstdata->processContext->cycleStartMusic * 60.0 / _transport.tempo);
+        _transport.loop_end_seconds =
+            doubleToSecTime(_vstdata->processContext->cycleEndMusic * 60.0 / _transport.tempo);
+      }
     }
 
     _transport.tsig_num = 4;
