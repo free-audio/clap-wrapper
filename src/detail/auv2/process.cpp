@@ -921,4 +921,23 @@ size_t ProcessAdapter::transferPendingParametersTo(ProcessAdapter &other)
 
   return moved;
 }
+
+// For a state or preset load while the host is rendering: the next render would
+// deliver these after the load, over the values it set. Notes, MIDI and SysEx
+// stay queued for that render. Shrinks within capacity, so no allocation.
+size_t ProcessAdapter::dropPendingParameters()
+{
+  size_t kept = 0;
+  for (size_t i = 0; i < _events.size(); ++i)
+  {
+    if (!isParameterEvent(_events[i].header.type)) _events[kept++] = _events[i];
+  }
+  const size_t dropped = _events.size() - kept;
+
+  _events.resize(kept);
+  _eventindices.clear();
+  for (size_t i = 0; i < kept; ++i) _eventindices.emplace_back(i);
+
+  return dropped;
+}
 }  // namespace Clap::AUv2

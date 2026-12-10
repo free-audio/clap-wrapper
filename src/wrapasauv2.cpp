@@ -434,10 +434,13 @@ OSStatus WrapAsAUV2::NewFactoryPresetSet(const AUPreset &inNewFactoryPreset)
     return kAudioUnitErr_InvalidPropertyValue;
 
   auto guarantee_mainthread = _plugin->AlwaysMainThread();
-  if (!_plugin->loadPresetFromLocation(entry.locationKind,
-                                       entry.location.empty() ? nullptr : entry.location.c_str(),
-                                       entry.loadKey.empty() ? nullptr : entry.loadKey.c_str()))
-    return kAudioUnitErr_InvalidPropertyValue;
+  prepareParameterEventsForLoad();
+  const bool loaded = _plugin->loadPresetFromLocation(
+      entry.locationKind, entry.location.empty() ? nullptr : entry.location.c_str(),
+      entry.loadKey.empty() ? nullptr : entry.loadKey.c_str());
+  // Also after a refused load: a set dropped for it must not stay in the AU element.
+  refreshParameterValuesAfterLoad();
+  if (!loaded) return kAudioUnitErr_InvalidPropertyValue;
 
   // Only now is it the current preset. Doing this before the load would leave
   // a host showing a preset the plugin refused.
@@ -2366,13 +2369,16 @@ void WrapAsAUV2::flushParameters()
   }
 }
 
+bool WrapAsAUV2::hostIsRendering() const
+{
+  return _initialized && (_renderedSinceIdle || _idleTicksSinceRender < _idleTicksBeforeFlush);
+}
+
 void WrapAsAUV2::drainParameterEvents()
 {
-  // While a host renders, its next render delivers the queue, so a save or restore during playback
-  // can miss the last buffer's sets.
-  const bool rendering =
-      _initialized && (_renderedSinceIdle || _idleTicksSinceRender < _idleTicksBeforeFlush);
-  if (!_requestedFlush || rendering) return;
+  // While a host renders, its next render delivers the queue, so a save during playback can miss the
+  // last buffer's sets. A load does not leave it at that; see prepareParameterEventsForLoad().
+  if (!_requestedFlush || hostIsRendering()) return;
 
   ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
 
@@ -2387,6 +2393,37 @@ void WrapAsAUV2::drainParameterEvents()
   {
     flushParameters();
   }
+}
+
+void WrapAsAUV2::prepareParameterEventsForLoad()
+{
+  // Stopped or deactivated: deliver, so a set to a parameter the loaded state
+  // does not cover still reaches the plugin.
+  if (!hostIsRendering())
+  {
+    drainParameterEvents();
+    return;
+  }
+
+  // Rendering: the next render would deliver the queue after the load, over the
+  // values it set. Everything queued was set before the load, so the load
+  // supersedes it; refreshParameterValuesAfterLoad() puts the AU elements back
+  // in line with the plugin. Holding the lock costs a render that collides with
+  // it one silent block (Render() only try-locks), the same as a main-thread
+  // SetParameter. _requestedFlush stays set: the plugin may have asked for a
+  // flush of its own.
+  if (!_requestedFlush) return;
+  ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
+  if (_processAdapter) _processAdapter->dropPendingParameters();
+}
+
+void WrapAsAUV2::refreshParameterValuesAfterLoad()
+{
+  // A loaded state or preset can change any value, and not every plugin
+  // rescans after a host-initiated load. The values-only rescan re-reads each
+  // one into its AU element, updates _isBypassed, and notifies the host; a set
+  // dropped by prepareParameterEventsForLoad() is corrected here too.
+  param_rescan(CLAP_PARAM_RESCAN_VALUES);
 }
 
 OSStatus WrapAsAUV2::SaveState(CFPropertyListRef *ptPList)
@@ -2518,8 +2555,9 @@ OSStatus WrapAsAUV2::RestoreState(CFPropertyListRef plist)
       UInt8 *streamData = (UInt8 *)(CFDataGetBytePtr(juceData));
 
       chunk.setData(streamData, numBytes);
-      drainParameterEvents();
+      prepareParameterEventsForLoad();
       _plugin->_ext._state->load(_plugin->_plugin, chunk);
+      refreshParameterValuesAfterLoad();
     }
     return noErr;
   }
@@ -2536,8 +2574,9 @@ OSStatus WrapAsAUV2::RestoreState(CFPropertyListRef plist)
     {
       Clap::StateMemento chunk;
       chunk.setData(pData, lLen);
-      drainParameterEvents();
+      prepareParameterEventsForLoad();
       _plugin->_ext._state->load(_plugin->_plugin, chunk);
+      refreshParameterValuesAfterLoad();
     }
   }
   return noErr;

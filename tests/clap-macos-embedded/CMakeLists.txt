@@ -72,3 +72,35 @@ add_custom_target(check-musicdevice-key-zero
         DEPENDS musicdevice-key-zero musicdevice-test_auv2
         VERBATIM
 )
+
+# A state restore supersedes the parameter sets queued before it (#661).
+add_library(staterestore-test_clap MODULE state_restore.cpp)
+target_compile_definitions(staterestore-test_clap PRIVATE STATERESTORE_FIXTURE)
+target_link_libraries(staterestore-test_clap PRIVATE clap)
+target_add_clap_configuration(TARGET staterestore-test_clap
+        OUTPUT_NAME "staterestore-test"
+        BUNDLE_IDENTIFIER "org.free-audio.staterestore-test.clap"
+        BUNDLE_VERSION "1.0"
+)
+
+add_library(staterestore-test_auv2 MODULE)
+target_add_auv2_wrapper(TARGET staterestore-test_auv2
+        CLAP_TARGET_FOR_CONFIG staterestore-test_clap
+        BUNDLE_IDENTIFIER "org.free-audio.staterestore-test.auv2"
+        BUNDLE_VERSION "1.0"
+        MANUFACTURER_NAME "Free Audio"
+        MANUFACTURER_CODE "FrAD"
+        SUBTYPE_CODE "StRs"
+        INSTRUMENT_TYPE "aumu"
+        MACOS_EMBEDDED_CLAP_LOCATION "$<TARGET_BUNDLE_DIR:staterestore-test_clap>"
+)
+set_property(TARGET staterestore-test_auv2 APPEND PROPERTY LINK_DEPENDS
+        "$<TARGET_FILE:staterestore-test_clap>")
+
+add_executable(staterestore state_restore.cpp)
+target_link_libraries(staterestore PRIVATE clap "-framework AudioToolbox" "-framework CoreFoundation")
+add_custom_target(check-staterestore
+        COMMAND staterestore "$<TARGET_BUNDLE_DIR:staterestore-test_auv2>" "$<TARGET_FILE_NAME:staterestore-test_clap>"
+        DEPENDS staterestore staterestore-test_auv2
+        VERBATIM
+)
