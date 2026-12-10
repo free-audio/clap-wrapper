@@ -1293,13 +1293,6 @@ OSStatus WrapAsAUV2::GetProperty(AudioUnitPropertyID inID, AudioUnitScope inScop
         }
         return kAudioUnitErr_InvalidProperty;
         break;
-#ifdef DUAL_SCHEDULING_ENABLED
-      case kMusicDeviceProperty_DualSchedulingMode:
-        // yes we do
-        // *static_cast<UInt32*>(outData) = 1;
-        return noErr;
-        break;
-#endif
       case kMusicDeviceProperty_SupportsStartStopNote:
         // TODO: change this when figured out how the NoteParamsControlValue actually do work.
         *static_cast<UInt32 *>(outData) = 1;
@@ -1419,6 +1412,10 @@ OSStatus WrapAsAUV2::SetProperty(AudioUnitPropertyID inID, AudioUnitScope inScop
         auto x = *static_cast<const UInt32 *>(inData);
         if (x > 0) LOGINFO("Host supports DualSchedulung Mode");
         _midi_dualscheduling_mode = (x != 0);
+        // SetProperty runs on the main thread; the adapter reads the mode on
+        // the host's MIDI/render thread, hence the atomic inside it. Also
+        // handed over in activateCLAP() for an adapter built later.
+        if (_processAdapter) _processAdapter->setDualSchedulingMode(_midi_dualscheduling_mode);
         return noErr;
       }
       break;
@@ -1743,6 +1740,9 @@ bool WrapAsAUV2::activateCLAP()
                                        this, &_parametertree, this, maxSampleFrames,
                                        _midi_preferred_dialect, _midi_supported_dialects,
                                        clapAudioInputs, clapAudioOutputs);
+#ifdef DUAL_SCHEDULING_ENABLED
+      _processAdapter->setDualSchedulingMode(_midi_dualscheduling_mode);
+#endif
       // The deactivated-state flush adapter has no further use: its parameter
       // events have just been delivered, and the gestures it was tracking belong
       // to the real one now.

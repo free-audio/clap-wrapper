@@ -528,15 +528,25 @@ void ProcessAdapter::processOutputEvents()
 {
 }
 
+// AudioUnitProperties.h, kMusicDeviceProperty_DualSchedulingMode: once the host
+// has switched the mode on, the IsScheduled bit is set on events scheduled ahead
+// from a prerecorded track and clear on events sent in response to realtime
+// input. Without the mode the host makes no such distinction, so nothing is live.
+bool ProcessAdapter::isLive(UInt32 inOffsetSampleFrame) const
+{
+  return _dualSchedulingMode.load(std::memory_order_relaxed) &&
+         (inOffsetSampleFrame & kMusicDeviceSampleFrameMask_IsScheduled) == 0;
+}
+
 void ProcessAdapter::addMIDIEvent(UInt32 inStatus, UInt32 inData1, UInt32 inData2,
-                                  UInt32 inOffsetSampleFrame)
+                                  UInt32 inOffsetSampleFrame, bool offsetHasSchedulingBit)
 {
   const UInt32 strippedStatus = (inStatus & 0xf0U) >> 4;  // NOLINT
   const UInt32 channel = inStatus & 0x0fU;                // NOLINT
 
   auto deltaFrames = inOffsetSampleFrame & kMusicDeviceSampleFrameMask_SampleOffset;
 
-  bool live = (inOffsetSampleFrame & kMusicDeviceSampleFrameMask_IsScheduled) != 0;
+  bool live = offsetHasSchedulingBit && isLive(inOffsetSampleFrame);
 
   clap_multi_event n;
   n.header.time = deltaFrames;
@@ -706,14 +716,14 @@ void ProcessAdapter::addMIDI2Event(const uint32_t *words, uint32_t nWords, UInt3
 {
   if (!words || nWords == 0) return;
 
+  // no IsScheduled bit on this path (see process.h), so never CLAP_EVENT_IS_LIVE
   auto deltaFrames = inOffsetSampleFrame & kMusicDeviceSampleFrameMask_SampleOffset;
-  bool live = (inOffsetSampleFrame & kMusicDeviceSampleFrameMask_IsScheduled) != 0;
 
   clap_multi_event n;
   n.header.time = deltaFrames;
   n.header.type = CLAP_EVENT_MIDI2;
   n.header.size = sizeof(clap_event_midi2_t);
-  n.header.flags = 0 + (live ? CLAP_EVENT_IS_LIVE : 0);
+  n.header.flags = 0;
   n.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
 
   n.midi2.port_index = 0;
@@ -730,8 +740,8 @@ void ProcessAdapter::addSysExEvent(const uint8_t *data, uint32_t length, UInt32 
 {
   if (!data || length == 0) return;
 
+  // no IsScheduled bit on this path (see process.h), so never CLAP_EVENT_IS_LIVE
   auto deltaFrames = inOffsetSampleFrame & kMusicDeviceSampleFrameMask_SampleOffset;
-  bool live = (inOffsetSampleFrame & kMusicDeviceSampleFrameMask_IsScheduled) != 0;
 
   // keep the payload alive until the plugin consumes it during process()
   const auto &owned = _sysexBuffers.acquire(data, length);
@@ -740,7 +750,7 @@ void ProcessAdapter::addSysExEvent(const uint8_t *data, uint32_t length, UInt32 
   n.header.time = deltaFrames;
   n.header.type = CLAP_EVENT_MIDI_SYSEX;
   n.header.size = sizeof(clap_event_midi_sysex_t);
-  n.header.flags = 0 + (live ? CLAP_EVENT_IS_LIVE : 0);
+  n.header.flags = 0;
   n.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
 
   n.sysex.port_index = 0;
@@ -755,7 +765,7 @@ void ProcessAdapter::startNote(int32_t note_id, int16_t channel, float pitch, fl
                                UInt32 inOffsetSampleFrame)
 {
   auto deltaFrames = inOffsetSampleFrame & kMusicDeviceSampleFrameMask_SampleOffset;
-  bool live = (inOffsetSampleFrame & kMusicDeviceSampleFrameMask_IsScheduled) != 0;
+  bool live = isLive(inOffsetSampleFrame);
   const int16_t key = static_cast<int16_t>(note_id & 0x7F);
 
   clap_multi_event n;
@@ -815,7 +825,7 @@ void ProcessAdapter::startNote(int32_t note_id, int16_t channel, float pitch, fl
 void ProcessAdapter::stopNote(int32_t note_id, int16_t channel, UInt32 inOffsetSampleFrame)
 {
   auto deltaFrames = inOffsetSampleFrame & kMusicDeviceSampleFrameMask_SampleOffset;
-  bool live = (inOffsetSampleFrame & kMusicDeviceSampleFrameMask_IsScheduled) != 0;
+  bool live = isLive(inOffsetSampleFrame);
   const int16_t key = static_cast<int16_t>(note_id & 0x7F);
 
   clap_multi_event n;
@@ -856,7 +866,11 @@ void ProcessAdapter::addParameterEvent(const clap_param_info_t &info, double val
   n.header.size = sizeof(n.param);
   n.header.type = CLAP_EVENT_PARAM_VALUE;
   n.header.space_id = 0;
-  n.header.time = inOffsetSampleFrame;
+  // AudioUnitSetParameter is among the calls whose offset carries the
+  // dual-scheduling IsScheduled bit. Strip it, but derive no CLAP_EVENT_IS_LIVE:
+  // AUBase::ScheduleParameter() lands in WrapAsAUV2::SetParameter() too, with an
+  // offset that has no such bit, and the two cannot be told apart here.
+  n.header.time = inOffsetSampleFrame & kMusicDeviceSampleFrameMask_SampleOffset;
   n.header.flags = 0;
 
   n.param.value = value;

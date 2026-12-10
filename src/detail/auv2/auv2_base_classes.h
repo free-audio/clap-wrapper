@@ -451,7 +451,7 @@ class WrapAsAUV2 : public ausdk::AUBase,
     ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
     if (_processAdapter)
     {
-      _processAdapter->addMIDIEvent(inStatus, inData1, inData2, inOffsetSampleFrame);
+      _processAdapter->addMIDIEvent(inStatus, inData1, inData2, inOffsetSampleFrame, true);
     }
     (void)strippedStatus;
     (void)channel;
@@ -477,7 +477,9 @@ class WrapAsAUV2 : public ausdk::AUBase,
     for (UInt32 p = 0; p < evtlist->numPackets; ++p)
     {
       // MusicDevice.h: each event's sample offset is inOffsetSampleFrame plus
-      // the packet's timeStamp (itself a sample offset within the render cycle)
+      // the packet's timeStamp (itself a sample offset within the render cycle).
+      // MusicDeviceMIDIEventList is not among the dual-scheduling calls, so this
+      // offset carries no IsScheduled bit and never makes an event live.
       const UInt32 offset = inOffsetSampleFrame + static_cast<UInt32>(pkt->timeStamp);
       for (UInt32 i = 0; i < pkt->wordCount;)
       {
@@ -502,7 +504,7 @@ class WrapAsAUV2 : public ausdk::AUBase,
             uint8_t bytes[3];
             if (ClapWrapper::detail::shared::midi2ChannelVoiceToMidi1(&pkt->words[i], bytes) > 0)
             {
-              _processAdapter->addMIDIEvent(bytes[0], bytes[1], bytes[2], offset);
+              _processAdapter->addMIDIEvent(bytes[0], bytes[1], bytes[2], offset, false);
             }
           }
         }
@@ -512,7 +514,7 @@ class WrapAsAUV2 : public ausdk::AUBase,
           const UInt32 status = (w0 >> 16) & 0xFFu;
           const UInt32 data1 = (w0 >> 8) & 0xFFu;
           const UInt32 data2 = w0 & 0xFFu;
-          _processAdapter->addMIDIEvent(status, data1, data2, offset);
+          _processAdapter->addMIDIEvent(status, data1, data2, offset, false);
         }
         else if (mt == 0x3u)
         {
