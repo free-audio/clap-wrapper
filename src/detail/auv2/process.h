@@ -120,6 +120,9 @@ class ProcessAdapter
   // survive this one being destroyed. Returns how many moved. See
   // WrapAsAUV2::deactivateCLAP().
   size_t transferPendingParametersTo(ProcessAdapter &other);
+  // Discards the queued parameter events and keeps everything else. Returns how
+  // many were dropped. See WrapAsAUV2::prepareParameterEventsForLoad().
+  size_t dropPendingParameters();
   // void startNote()
   ~ProcessAdapter();
 

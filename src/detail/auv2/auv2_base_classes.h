@@ -886,8 +886,16 @@ class WrapAsAUV2 : public ausdk::AUBase,
   // parameter-only round trip on the deactivated-case adapter, for when no render
   // is running to carry the events. Only legal while the CLAP is deactivated.
   void flushParameters();
+  // onIdle()'s stopped-host test; callers hold the AU mutex onIdle() runs under
+  bool hostIsRendering() const;
   // delivers the queued parameter sets to the plugin unless a render is about to; main thread
   void drainParameterEvents();
+  // before a state or preset load: delivers the queued parameter sets, or drops
+  // them while the host renders; main thread
+  void prepareParameterEventsForLoad();
+  // after a state or preset load: re-reads every value into the AU elements and
+  // tells the host; main thread
+  void refreshParameterValuesAfterLoad();
   // the AU-level half of the teardown, which an internal restart must not do
   void releaseHostMIDIOutput();
   bool IsBypassEffect()
