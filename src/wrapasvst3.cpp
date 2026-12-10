@@ -2094,21 +2094,33 @@ void ClapAsVst3::onIdle()
       }
 
       // Both, in this order: the parameter info, then the list it selects from.
-      if (componentHandler)
-        componentHandler->restartComponent(Vst::RestartFlags::kParamTitlesChanged |
-                                           Vst::RestartFlags::kParamValuesChanged);
-      if (auto unitHandler = Steinberg::FUnknownPtr<Vst::IUnitHandler>(componentHandler))
+      // Copy what the host calls need first: a host answering synchronously
+      // may deactivate us, and os::detach() must not run while holding
+      // _mainThreadLock (\see the tail notification below).
+      auto handler = componentHandler;
+      auto unitHandler = Steinberg::FUnknownPtr<Vst::IUnitHandler>(componentHandler);
+      const auto presetParamId = _presetParamId;
+      mainThreadGuard.unlock();
+      if (handler)
+        handler->restartComponent(Vst::RestartFlags::kParamTitlesChanged |
+                                  Vst::RestartFlags::kParamValuesChanged);
+      if (unitHandler)
       {
         // -1: every program in the list changed, not one of them.
-        unitHandler->notifyProgramListChange((Vst::ProgramListID)_presetParamId, -1);
+        unitHandler->notifyProgramListChange((Vst::ProgramListID)presetParamId, -1);
       }
+      mainThreadGuard.lock();
 
       // Cubase sends the selector's value in every process block, so a preset the
       // plug-in loaded mid-crawl must be caught up to or preset 0 wins over it.
+      // Re-fetch the selector: the unlock above let another main-thread entry
+      // point rebuild the parameter tree underneath us.
       const auto inEffect = _presetIndexInEffect.load(std::memory_order_relaxed);
-      if (inEffect >= 0 && inEffect < static_cast<int64_t>(presetCount))
+      if (auto *currentSelector = presetSelector();
+          inEffect >= 0 && currentSelector &&
+          inEffect < static_cast<int64_t>(currentSelector->presetCount()))
       {
-        moveSelectorTo(*selector, static_cast<size_t>(inEffect));
+        moveSelectorTo(*currentSelector, static_cast<size_t>(inEffect));
       }
     }
   }
@@ -2164,9 +2176,14 @@ void ClapAsVst3::onIdle()
   if (_requestRestart)
   {
     _requestRestart = false;
-    if (componentHandler)
-      componentHandler->restartComponent(Vst::RestartFlags::kIoChanged |
-                                         Vst::RestartFlags::kLatencyChanged);
+    // As at the preset growth above: copy the handler, unlock, then call.
+    auto handler = componentHandler;
+    if (handler)
+    {
+      mainThreadGuard.unlock();
+      handler->restartComponent(Vst::RestartFlags::kIoChanged | Vst::RestartFlags::kLatencyChanged);
+      mainThreadGuard.lock();
+    }
   }
 
   if (_wrappedview)
