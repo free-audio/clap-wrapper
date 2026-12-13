@@ -46,44 +46,42 @@
 #include <vector>
 #include <sstream>
 #include <algorithm>
-#include <unordered_set>
+#include <unordered_map>
 
 #include "audioconfig.h"
 
 // #include <mutex>
 // #include <functional>
 
+// The instances alive, each with the serial of its registration. An instance created after
+// another one was destroyed may get its address, so the address alone does not tell whether
+// a callback meant for the old one has found it.
 class ClapAsAAXRegistry
 {
  public:
-  static void Register(ClapAsAAX *instance)
+  static uint64_t Register(ClapAsAAX *instance)
   {
     std::lock_guard<std::mutex> lock(GetMutex());
-    GetSet().insert(instance);
+    static uint64_t lastSerial = 0;
+    GetSet()[instance] = ++lastSerial;
+    return lastSerial;
   }
   static void Unregister(ClapAsAAX *instance)
   {
     std::lock_guard<std::mutex> lock(GetMutex());
     GetSet().erase(instance);
   }
-  static void ForEach(const std::function<void(ClapAsAAX *)> &fn)
+  static bool Exists(ClapAsAAX *instance, uint64_t serial)
   {
     std::lock_guard<std::mutex> lock(GetMutex());
-    for (auto *inst : GetSet())
-    {
-      fn(inst);
-    }
-  }
-  static bool Exists(ClapAsAAX *instance)
-  {
-    std::lock_guard<std::mutex> lock(GetMutex());
-    return GetSet().find(instance) != GetSet().end();
+    auto it = GetSet().find(instance);
+    return it != GetSet().end() && it->second == serial;
   }
 
  private:
-  static std::unordered_set<ClapAsAAX *> &GetSet()
+  static std::unordered_map<ClapAsAAX *, uint64_t> &GetSet()
   {
-    static std::unordered_set<ClapAsAAX *> set;
+    static std::unordered_map<ClapAsAAX *, uint64_t> set;
     return set;
   }
   static std::mutex &GetMutex()
@@ -98,25 +96,22 @@ AAXWrapper_inInstanceInitProc(const SAAX_Wrapper_AlgorithmicContext *inInstanceC
                               AAX_EComponentInstanceInitAction inAction)
 {
   auto self = inInstanceContextPtr->mPrivateData->wrapper;
+  const auto serial = inInstanceContextPtr->mPrivateData->serial;
   switch (inAction)
   {
     case AAX_eComponentInstanceInitAction_AddingNewInstance:
       LOGDETAIL("adding new instance");
-      // A plugin that refuses to activate must not be asked to start processing.
-      // The instance is still reported as created: Pro Tools has no documented
-      // handling for a failed instance init, and the render path answers with
-      // silence for as long as the plugin stays down.
-      if (self->activatePlugin())
-      {
-        self->startProcessing();
-      }
+      // A non-zero return keeps Pro Tools from creating the instance
+      // (AAX_CInstanceInitProc), the answer to a plugin that refuses to
+      // activate. One whose start_processing() failed is still created, and
+      // the render path answers with silence while it stays down.
+      if (!self->addInstance()) return AAX_ERROR_NOT_INITIALIZED;
       break;
     case AAX_eComponentInstanceInitAction_RemovingInstance:
       LOGDETAIL("removing instance");
-      if (ClapAsAAXRegistry::Exists(self))
+      if (ClapAsAAXRegistry::Exists(self, serial))
       {
-        self->stopProcessing();
-        self->deactivatePlugin();
+        self->removeInstance();
       }
       else
       {
@@ -124,7 +119,11 @@ AAXWrapper_inInstanceInitProc(const SAAX_Wrapper_AlgorithmicContext *inInstanceC
       }
       break;
     case AAX_eComponentInstanceInitAction_ResetInstance:
-      LOGDETAIL("resetting instance!?");
+      LOGDETAIL("resetting instance");
+      if (ClapAsAAXRegistry::Exists(self, serial))
+      {
+        self->resetInstance();
+      }
       break;
     default:
       break;
@@ -134,7 +133,9 @@ AAXWrapper_inInstanceInitProc(const SAAX_Wrapper_AlgorithmicContext *inInstanceC
 
 int32_t AAX_CALLBACK AAXWrapper_BackgroundProc()
 {
-  ClapAsAAXRegistry::ForEach([](ClapAsAAX *instance) { instance->onIdle(); });
+  // Pro Tools calls this on a thread of its own, while everything onIdle()
+  // does is main-thread work: the os layer's main-thread timer drives it (see
+  // EffectInit()).
   return AAX_SUCCESS;
 }
 
@@ -254,11 +255,6 @@ static void DescribeAlgorithmComponent(AAX_IComponentDescriptor *outDesc,
   err = properties->AddProperty(AAX_eProperty_CanBypass, true);
   // err = properties->AddProperty(AAX_eProperty_UsesClientGUI, true);  // true means that it uses auto-GUI by the host, CLAPs have their own UI
 
-  err = properties->AddProperty(AAX_eProperty_RequiresChunkCallsOnMainThread,
-                                true);  // for the CLAP this is mandatory
-  err = properties->AddProperty(AAX_eProperty_Constraint_Topology,
-                                AAX_eConstraintTopology_Monolithic);  // no separate UI and DSP
-
   // Stem format -specific properties
   err = properties->AddProperty(AAX_eProperty_InputStemFormat, stemformat.format_in);
   err = properties->AddProperty(AAX_eProperty_OutputStemFormat, stemformat.format_out);
@@ -347,6 +343,17 @@ static AAX_Result DescribeEffectFromClap(AAX_IEffectDescriptor *outDescriptor,
     err = outDescriptor->AddCategory(clapCategoriesToAAX(clapDescriptor->features));
   }
 
+  // The SDK reads these two from the effect descriptor; in a ProcessProc's
+  // property map they are not applied.
+  AAX_IPropertyMap *const effectProperties = outDescriptor->NewPropertyMap();
+  if (!effectProperties) err = AAX_ERROR_NULL_OBJECT;
+  // clap.state is [main-thread]
+  err = effectProperties->AddProperty(AAX_eProperty_RequiresChunkCallsOnMainThread, true);
+  // no separate UI and DSP
+  err = effectProperties->AddProperty(AAX_eProperty_Constraint_Topology,
+                                      AAX_eConstraintTopology_Monolithic);
+  err = outDescriptor->SetProperties(effectProperties);
+
   // Effect components
 
   // Algorithm component
@@ -362,8 +369,11 @@ static AAX_Result DescribeEffectFromClap(AAX_IEffectDescriptor *outDescriptor,
   err = outDescriptor->AddProcPtr(reinterpret_cast<void *>(ClapAsAAX_Create),
                                   kAAX_ProcPtrID_Create_EffectParameters);
 
-  // GUI
-  err = outDescriptor->AddProcPtr((void *)Wrapped_AAX_GUI_Create, kAAX_ProcPtrID_Create_EffectGUI);
+  // GUI; without one, Pro Tools shows its generic controls instead of an empty window
+  if (businfo.has_gui)
+  {
+    err = outDescriptor->AddProcPtr((void *)Wrapped_AAX_GUI_Create, kAAX_ProcPtrID_Create_EffectGUI);
+  }
 
 #if 0
 	// Data model
@@ -420,21 +430,16 @@ AAX_Result GetEffectDescriptions(AAX_ICollection *outCollection)
 
   if (!factory->plugins.empty())
   {
-    // setting up package format
-    if (factory->_pluginFactoryAAXInfo)
-    {
-      outCollection->SetManufacturerName(factory->_pluginFactoryAAXInfo->package_manufacturer);
-      outCollection->AddPackageName(factory->_pluginFactoryAAXInfo->package_name);
-      outCollection->SetPackageVersion(factory->_pluginFactoryAAXInfo->package_version);
-    }
-    else
-    {
-      // use the first plugin name as package name
-      auto &plug = factory->plugins[0];
-      outCollection->SetManufacturerName(plug->vendor);
-      outCollection->AddPackageName(plug->name);
-      outCollection->SetPackageVersion(1);
-    }
+    // setting up package format: the aax-info's names where it gives them, otherwise the
+    // first plugin's, as its members are optional
+    auto &plug = factory->plugins[0];
+    const auto *info = factory->_pluginFactoryAAXInfo;
+    const char *manufacturer =
+        (info && info->package_manufacturer) ? info->package_manufacturer : plug->vendor;
+    const char *package = (info && info->package_name) ? info->package_name : plug->name;
+    outCollection->SetManufacturerName(manufacturer ? manufacturer : "");
+    outCollection->AddPackageName(package ? package : "");
+    outCollection->SetPackageVersion(info ? info->package_version : 1);
 
     const uint32_t N = (uint32_t)factory->plugins.size();
     for (uint32_t i = 0; i < N; ++i)
@@ -487,7 +492,7 @@ ClapAsAAX::ClapAsAAX()
   , os::IPlugObject()
   , _os_attached([this] { os::attach(this); }, [this] { os::detach(this); })
 {
-  ClapAsAAXRegistry::Register(this);
+  _registrySerial = ClapAsAAXRegistry::Register(this);
   _activated = false;
 }
 
@@ -500,42 +505,58 @@ ClapAsAAX::ClapAsAAX(const char *effectid, int busconfig)
   , _predetermined_effectid(effectid)
   , _predetermined_busconfig(busconfig)
 {
-  ClapAsAAXRegistry::Register(this);
+  _registrySerial = ClapAsAAXRegistry::Register(this);
   _activated = false;
 }
 
 ClapAsAAX::~ClapAsAAX()
 {
-  // Pro Tools does not shut down properly when closed via [X], so we must clean up
-  // defensively. Guard on _plugin: if EffectInit never completed the shared_ptr is
-  // null and calling into stop/deactivate would dereference it.
-  if (_plugin)
-  {
-    this->stopProcessing();
-    this->deactivatePlugin();
-  }
+  // an instance init call from now on finds nothing to remove
   ClapAsAAXRegistry::Unregister(this);
+
+  // Pro Tools does not shut down properly when closed via [X] and may skip
+  // Uninitialize(), so we must clean up defensively.
+  releasePlugin();
 }
 
-static void build_config_request(clap_audio_port_configuration_request *req, uint32_t numchannels,
-                                 uint32_t index, bool is_input)
+AAX_Result ClapAsAAX::Uninitialize()
 {
-  req->is_input = is_input;
-  req->port_index = index;
-  req->channel_count = numchannels;
-  req->port_details = nullptr;  // will be updated if necessary
-  switch (numchannels)
+  // The base class deletes the controller _aax_ctrl points to and removes the
+  // parameters, and the plugin may still call into both while it is
+  // deactivated and destroyed.
+  releasePlugin();
+  auto result = AAX_CEffectParameters::Uninitialize();
+  _aax_ctrl = nullptr;
+  return result;
+}
+
+void ClapAsAAX::releasePlugin()
+{
+  // no idle tick may reach the plugin from here on
+  _os_attached.off();
+
+  std::lock_guard<std::recursive_mutex> lifecycle(_lifecycleLock);
+  if (!_plugin) return;
+
+  // AAX does not order the GUI's teardown before this, and the GUI must not outlive the
+  // plugin
+  if (_aax_view) _aax_view->releasePluginGui();
+
+  stopProcessing();
+  deactivatePlugin();
   {
-    case 1:
-      req->port_type = CLAP_PORT_MONO;
-      break;
-    case 2:
-      req->port_type = CLAP_PORT_STEREO;
-      break;
-    default:
-      req->port_type = "unknown";
-      break;
+    // a render may still be under way
+    ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
+    _processAdapter.reset();
   }
+  {
+    // the parameters outlive the plugin, and a conversion may be running
+    std::lock_guard<std::recursive_mutex> lock(_pluginAccess->lock);
+    _pluginAccess->plugin = nullptr;
+    _pluginAccess->params = nullptr;
+  }
+  // CLAP destroy(); the plugin may call back into this host while it runs
+  _plugin.reset();
 }
 
 AAX_Result ClapAsAAX::EffectInit()
@@ -562,7 +583,10 @@ AAX_Result ClapAsAAX::EffectInit()
   if (AAX_SUCCESS == _aax_ctrl->GetHostName(&hostname)) _underlying_hostname = hostname.StdString();
 
   _library = CLAPAAX::guarantee_clap();
-  _plugin = Clap::Plugin::createInstance(_library->_pluginFactory, m.StdString(), this);
+  if (_library)
+  {
+    _plugin = Clap::Plugin::createInstance(_library->_pluginFactory, m.StdString(), this);
+  }
 
   if (_plugin)
   {
@@ -577,41 +601,37 @@ AAX_Result ClapAsAAX::EffectInit()
           _aax_ctrl->GetInputStemFormat(&stem_in);
           _aax_ctrl->GetOutputStemFormat(&stem_out);
 
-          auto numInChannels = AAX_STEM_FORMAT_CHANNEL_COUNT(stem_in);
-          auto numOutChannels = AAX_STEM_FORMAT_CHANNEL_COUNT(stem_out);
           auto audioports = _plugin->_ext._audioports;
 
-          auto numInPorts = audioports->count(_plugin->_plugin, true);
-          auto numOutPorts = audioports->count(_plugin->_plugin, false);
+          auto numInPorts = audioports ? audioports->count(_plugin->_plugin, true) : 0;
+          auto numOutPorts = audioports ? audioports->count(_plugin->_plugin, false) : 0;
 
-          // building configuration requests for all ports, but configure it with the STEM format
-          for (uint32_t i = 0; i < numInPorts; ++i)
+          // The stem configures the main ports only: the component declares no
+          // side-chain or aux stems, and CLAP leaves the other ports as they are.
+          // Built like the scan's probe, so a stem it accepted applies here too. A stem
+          // without channels - None, which an aax-info may give an instrument that still
+          // has an input - leaves its port as it is, and the port gets silence.
+          clap_audio_port_configuration_request rq;
+          if (numInPorts > 0 && AAX_STEM_FORMAT_CHANNEL_COUNT(stem_in) > 0)
           {
-            // get the port info
-            //clap_audio_port_info_t p;
-            //audioports->get(_plugin->_plugin, i, true, &p); <- since port_index is not port.id, the port info is not needed
-            clap_audio_port_configuration_request rq;
-            build_config_request(&rq, numInChannels, i, true);
+            CLAPAAX::buildStemRequest(rq, true, 0, stem_in);
+            _configuration_requests.emplace_back(rq);
+          }
+          if (numOutPorts > 0 && AAX_STEM_FORMAT_CHANNEL_COUNT(stem_out) > 0)
+          {
+            CLAPAAX::buildStemRequest(rq, false, 0, stem_out);
             _configuration_requests.emplace_back(rq);
           }
 
-          for (uint32_t i = 0; i < numOutPorts; ++i)
-          {
-            // get the port info
-            clap_audio_port_info_t p;
-            audioports->get(_plugin->_plugin, i, false, &p);
-            clap_audio_port_configuration_request rq;
-            build_config_request(&rq, numOutChannels, i, false);
-            _configuration_requests.emplace_back(rq);
-          }
-
-          if (!_plugin->_ext._configurable_audio_ports->apply_configuration(
+          if (!_configuration_requests.empty() &&
+              !_plugin->_ext._configurable_audio_ports->apply_configuration(
                   _plugin->_plugin, _configuration_requests.data(),
                   (uint32_t)_configuration_requests.size()))
           {
             LOGINFO(fmt::format(
                 "audio port configuration could not be applied. Ports {}/{} with {}/{} channels",
-                numInPorts, numOutPorts, numInChannels, numOutChannels));
+                numInPorts, numOutPorts, AAX_STEM_FORMAT_CHANNEL_COUNT(stem_in),
+                AAX_STEM_FORMAT_CHANNEL_COUNT(stem_out)));
             return AAX_ERROR_NOT_INITIALIZED;
           }
         }
@@ -637,8 +657,23 @@ AAX_Result ClapAsAAX::EffectInit()
       // set signallatency
       _aax_ctrl->SetSignalLatency(0);
     }
+    else
+    {
+      _plugin.reset();
+    }
+  }
+
+  if (!_plugin)
+  {
+    // Pro Tools does not create an instance whose EffectInit() failed
+    LOGINFO("[ERROR] plugin '{}' could not be created", m.StdString());
+    return AAX_ERROR_NOT_INITIALIZED;
   }
   AAX_ASSERT(_activated == false);
+
+  // onIdle() from the os layer's timer on the main thread - the thread the
+  // plugin was just created on, and so the one clap_host_thread_check calls main
+  _os_attached.on();
   return AAX_SUCCESS;
 }
 
@@ -658,6 +693,7 @@ AAX_Result ClapAsAAX::ResetFieldData(AAX_CFieldIndex iFieldIndex, void *oData, u
     //Set all of the private data variables.
     SAAX_Wrapper_PrivateData *privatedata = static_cast<SAAX_Wrapper_PrivateData *>(oData);
     privatedata->wrapper = (ClapAsAAX *)this;  // wrap away the weird const of the function declaration
+    privatedata->serial = _registrySerial;
     return AAX_SUCCESS;
   }
 
@@ -665,31 +701,14 @@ AAX_Result ClapAsAAX::ResetFieldData(AAX_CFieldIndex iFieldIndex, void *oData, u
   return AAX_CEffectParameters::ResetFieldData(iFieldIndex, oData, iDataSize);
 }
 
-AAX_Result ClapAsAAX::TimerWakeup()
-{
-  // Fire any CLAP timers whose period has elapsed.
-  if (_plugin && _plugin->_ext._timer)
-  {
-    auto now = os::getTickInMS();
-    for (auto &to : _timerObjects)
-    {
-      if (to.period_ms > 0 && to.nexttick <= now)
-      {
-        to.nexttick = now + to.period_ms;
-        _plugin->_ext._timer->on_timer(_plugin->_plugin, to.timer_id);
-      }
-    }
-  }
-  return AAX_CEffectParameters::TimerWakeup();
-}
-
 AAX_Result ClapAsAAX::GetParameterIsAutomatable(AAX_CParamID iParameterID, AAX_CBoolean *itIs) const
 {
   auto n = this->_parameterMap.find(iParameterID);
   if (n != _parameterMap.end())
   {
-    auto &info = n->second->_clap_param_info;
-    *itIs = (info.flags & CLAP_PARAM_IS_AUTOMATABLE);
+    if (!itIs) return AAX_ERROR_NULL_ARGUMENT;
+    // a boolean, not the flag's bit
+    *itIs = n->second->isAutomatable() ? 1 : 0;
     return AAX_SUCCESS;
   }
   return AAX_ERROR_INVALID_PARAMETER_ID;
@@ -706,8 +725,7 @@ AAX_Result ClapAsAAX::GetParameterNumberOfSteps(AAX_CParamID iParameterID, int32
     return AAX_CEffectParameters::GetParameterNumberOfSteps(iParameterID, aNumSteps);
   }
 
-  auto &info = n->second->_clap_param_info;
-  if (!(info.flags & CLAP_PARAM_IS_STEPPED))
+  if (!n->second->isStepped())
   {
     // A continuous CLAP parameter has no step count of its own, but AAX still
     // requires a positive one: AAX_IParameter::SetNumberOfSteps documents that
@@ -718,15 +736,20 @@ AAX_Result ClapAsAAX::GetParameterNumberOfSteps(AAX_CParamID iParameterID, int32
     return AAX_CEffectParameters::GetParameterNumberOfSteps(iParameterID, aNumSteps);
   }
 
-  // A stepped parameter covers every integer in [min, max], so min=0 max=1 is 2 steps.
-  const double steps = std::floor(info.max_value) - std::ceil(info.min_value) + 1.0;
-  *aNumSteps = (int32_t)std::clamp(steps, 1.0, 2147483647.0);
+  *aNumSteps = (int32_t)n->second->stepCount();
   return AAX_SUCCESS;
 }
 
 AAX_Result ClapAsAAX::GetParameterValueString(AAX_CParamID iParameterID, AAX_IString *oValueString,
                                               int32_t iMaxLength) const
 {
+  // the base class loses iMaxLength on its way through AAX_CParameter::GetValueString()
+  const AAX_IParameter *param = mParameterManager.GetParameterByID(iParameterID);
+  if (param && _parameterMap.count(iParameterID) != 0)
+  {
+    return GetParameterStringFromValue(iParameterID, param->GetNormalizedValue(), oValueString,
+                                       iMaxLength);
+  }
   return AAX_CEffectParameters::GetParameterValueString(iParameterID, oValueString, iMaxLength);
 }
 
@@ -734,41 +757,27 @@ AAX_Result ClapAsAAX::GetParameterValueFromString(AAX_CParamID iParameterID, dou
                                                   const AAX_IString &iValueString) const
 {
   auto n = this->_parameterMap.find(iParameterID);
-  if (n != _parameterMap.end())
-  {
-    if (n->second->_ext_params->text_to_value(_plugin->_plugin, n->second->_clap_param_info.id,
-                                              iValueString.Get(), oValuePtr))
-    {
-      return AAX_SUCCESS;
-    }
-    else
-    {
-      return AAX_ERROR_INVALID_STRING_CONVERSION;
-    }
-  }
-  else
-  {
-    return AAX_ERROR_INVALID_PARAMETER_ID;
-  }
+  if (n == _parameterMap.end()) return AAX_ERROR_INVALID_PARAMETER_ID;
+  if (!oValuePtr) return AAX_ERROR_NULL_ARGUMENT;
+
+  // AAX wants the normalized value here, as the base class returns it
+  if (!n->second->textToValue(iValueString.Get(), oValuePtr)) return AAX_ERROR_INVALID_STRING_CONVERSION;
+  return AAX_SUCCESS;
 }
 
 AAX_Result ClapAsAAX::GetParameterStringFromValue(AAX_CParamID iParameterID, double value,
                                                   AAX_IString *valueString, int32_t maxLength) const
 {
   auto n = this->_parameterMap.find(iParameterID);
-  if (n != _parameterMap.end())
-  {
-    char flomf[256];
-    if (this->_plugin->_ext._params->value_to_text(_plugin->_plugin, n->second->_clap_param_info.id,
-                                                   n->second->asClapValue(value), flomf, sizeof(flomf)))
-    {
-      *valueString = flomf;
-      return AAX_SUCCESS;
-    }
-    else
-      return AAX_ERROR_INVALID_STRING_CONVERSION;
-  }
-  return AAX_ERROR_INVALID_PARAMETER_ID;
+  if (n == _parameterMap.end()) return AAX_ERROR_INVALID_PARAMETER_ID;
+  if (!valueString) return AAX_ERROR_NULL_ARGUMENT;
+
+  std::string text;
+  if (!n->second->valueToText(value, text)) return AAX_ERROR_INVALID_STRING_CONVERSION;
+  // the host has room for maxLength; a negative one sets no limit
+  if (maxLength >= 0) truncateUTF8(text, (size_t)maxLength);
+  valueString->Set(text.c_str());
+  return AAX_SUCCESS;
 }
 
 AAX_Result ClapAsAAX::GetParameterName(AAX_CParamID iParameterID, AAX_IString *oName) const
@@ -776,7 +785,7 @@ AAX_Result ClapAsAAX::GetParameterName(AAX_CParamID iParameterID, AAX_IString *o
   auto n = this->_parameterMap.find(iParameterID);
   if (n != _parameterMap.end())
   {
-    *oName = n->second->_names.front();
+    oName->Set(n->second->fullName().c_str());
     return AAX_SUCCESS;
   }
   *oName = "wrongid?";
@@ -786,27 +795,12 @@ AAX_Result ClapAsAAX::GetParameterName(AAX_CParamID iParameterID, AAX_IString *o
 AAX_Result ClapAsAAX::GetParameterNameOfLength(AAX_CParamID iParameterID, AAX_IString *oName,
                                                int32_t iNameLength) const
 {
-  AAX_Result aResult = AAX_ERROR_INVALID_STRING_CONVERSION;
-  const uint32_t namelen = (uint32_t)iNameLength;
-
   auto n = this->_parameterMap.find(iParameterID);
-  if (n != _parameterMap.end())
-  {
-    auto &names = n->second->_names;
-    const AAX_CString *result = &names.back();
-    for (auto i = names.rbegin(); i != names.rend(); ++i)
-    {
-      if (i->Length() > namelen)
-      {
-        oName->Set(result->StdString().c_str());
-        return AAX_SUCCESS;
-      }
-      result = &(*i);
-    }
-    oName->Set(result->StdString().c_str());
-    return AAX_SUCCESS;
-  }
-  return aResult;
+  if (n == _parameterMap.end()) return AAX_ERROR_INVALID_STRING_CONVERSION;
+
+  // iNameLength characters or fewer, whatever names the plugin's name yields
+  oName->Set(n->second->nameOfLength(iNameLength).c_str());
+  return AAX_SUCCESS;
 }
 
 AAX_Result ClapAsAAX::UpdateParameterNormalizedValue(AAX_CParamID iParameterID, double iValue,
@@ -821,25 +815,56 @@ AAX_Result ClapAsAAX::UpdateParameterNormalizedValue(AAX_CParamID iParameterID, 
   if (p == _parameterMap.end()) return AAX_ERROR_INVALID_PARAMETER_ID;
   auto *ptr = p->second.get();
 
-  _paramsToProcess.push(
-      {ptr->_clap_param_info.id, ptr->asClapValue(iValue), ptr->_clap_param_info.cookie});
+  // Pro Tools confirms every value the plugin posts itself, several blocks later. Handed
+  // back, those would drag a control the plugin is still moving, or has just let go, back
+  // to older values. An update that equals a post still awaiting its confirmation is taken
+  // for that confirmation; whatever else the host changes goes through. While the plugin's
+  // gesture runs, every update counts as a confirmation, and outside of one a value the
+  // plugin already holds is no news to it either. A read-only parameter takes no changes
+  // from the host at all.
+  if (!ptr->isReadOnly() && !ptr->takeConfirmation(iValue) && !ptr->_inGesture.load() &&
+      !ptr->pluginHolds(iValue))
+  {
+    if (_paramsToProcess.push(
+            {ptr->_clap_param_info.id, ptr->asClapValue(iValue), ptr->_clap_param_info.cookie},
+            ptr->_queueSlot))
+    {
+      ptr->_pluginValue.store(iValue);
+      // The plugin's posts that Pro Tools has yet to confirm are older than this. Their
+      // confirmations must reach the plugin, or it would keep this value while AAX ends at
+      // one of them.
+      ptr->confirmAll();
+      // the next render takes it; while Pro Tools pauses the plugin, a flush does
+      _flushRequested.store(true);
+    }
+  }
 
+  // AAX's own value and its listeners follow every update, the plugin's own ones included;
   // calling the base class makes sure that things like numParameterChanges are being updated
   return AAX_CEffectParameters::UpdateParameterNormalizedValue(iParameterID, iValue, iSource);
 }
 
 static const AAX_CTypeID CLAP_STATE_CHUNK_ID = 'clap';
 
+bool ClapAsAAX::hasClapState() const
+{
+  // Without clap.state the base class's chunk of the AAX parameter values
+  // stands in for it: that still restores every parameter.
+  return _plugin && _plugin->_ext._state;
+}
+
 AAX_Result ClapAsAAX::GetNumberOfChunks(int32_t *oNumChunks) const
 {
-  // TODO: Return 1 (and only 1) chunk
-  // return AAX_CEffectParameters::GetNumberOfChunks(oNumChunks);
+  if (!hasClapState()) return AAX_CEffectParameters::GetNumberOfChunks(oNumChunks);
+
   *oNumChunks = 1;
   return AAX_SUCCESS;
 }
 
 AAX_Result ClapAsAAX::GetChunkIDFromIndex(int32_t iIndex, AAX_CTypeID *oChunkID) const
 {
+  if (!hasClapState()) return AAX_CEffectParameters::GetChunkIDFromIndex(iIndex, oChunkID);
+
   if (iIndex != 0)
   {
     *oChunkID = AAX_CTypeID(0);
@@ -852,16 +877,20 @@ AAX_Result ClapAsAAX::GetChunkIDFromIndex(int32_t iIndex, AAX_CTypeID *oChunkID)
 
 AAX_Result ClapAsAAX::GetChunkSize(AAX_CTypeID iChunkID, uint32_t *oSize) const
 {
-  if (iChunkID != CLAP_STATE_CHUNK_ID) return AAX_ERROR_INVALID_CHUNK_ID;
+  if (iChunkID != CLAP_STATE_CHUNK_ID || !hasClapState())
+    return AAX_CEffectParameters::GetChunkSize(iChunkID, oSize);
 
   // This method is invoked every time a chunk is saved, therefore it is possible to have dynamically sized chunks.
   // However, note that each call to GetChunkSize() will correspond to a following call to GetChunk().
   // The chunk provided in GetChunk() must have the same size as the size provided by GetChunkSize().
+  // So GetChunk() copies the snapshot taken here, which nothing else writes to.
 
-  _state.clear();
-  if (_plugin->_ext._state->save(_plugin->_plugin, _state))
+  std::lock_guard<std::mutex> lock(_chunkLock);
+  _savedState.clear();
+  _savedStateValid = _plugin->_ext._state->save(_plugin->_plugin, _savedState);
+  if (_savedStateValid)
   {
-    *oSize = static_cast<uint32_t>(_state.size());
+    *oSize = static_cast<uint32_t>(_savedState.size());
     return AAX_SUCCESS;
   }
 
@@ -879,30 +908,80 @@ AAX_Result ClapAsAAX::GetChunk(AAX_CTypeID iChunkID, AAX_SPlugInChunk *oChunk) c
   // AAX_SPlugInChunk::fName (Optional)
   // AAX_SPlugInChunk::fSize (Data size only)
 
-  if (iChunkID != CLAP_STATE_CHUNK_ID) return AAX_ERROR_INVALID_CHUNK_ID;
+  if (iChunkID != CLAP_STATE_CHUNK_ID || !hasClapState())
+    return AAX_CEffectParameters::GetChunk(iChunkID, oChunk);
+
+  std::lock_guard<std::mutex> lock(_chunkLock);
+  // the host sized oChunk from GetChunkSize(); without its snapshot there is nothing that fits
+  if (!_savedStateValid) return AAX_ERROR_INCORRECT_CHUNK_SIZE;
 
   oChunk->fVersion = 1;
-  memset(oChunk->fName, 0, 32);  //Just in case, lets make sure unused chars are null.
-  memcpy(oChunk->fName, "clap-as-aax-state", 11);
-  oChunk->fSize = (int32_t)_state.size();
-  memcpy(oChunk->fData, _state.data(), _state.size());
+  // the whole name, zero-padded: fName holds 32 bytes
+  static const char chunkName[] = "clap-as-aax-state";
+  static_assert(sizeof(chunkName) <= sizeof(oChunk->fName), "chunk name does not fit");
+  memset(oChunk->fName, 0, sizeof(oChunk->fName));
+  memcpy(oChunk->fName, chunkName, sizeof(chunkName));
+  oChunk->fSize = (int32_t)_savedState.size();
+  memcpy(oChunk->fData, _savedState.data(), _savedState.size());
 
   return AAX_SUCCESS;
 }
 
 AAX_Result ClapAsAAX::SetChunk(AAX_CTypeID iChunkID, const AAX_SPlugInChunk *iChunk)
 {
-  if (iChunkID != CLAP_STATE_CHUNK_ID) return AAX_ERROR_INVALID_CHUNK_ID;
+  if (iChunkID != CLAP_STATE_CHUNK_ID || !hasClapState())
+    return AAX_CEffectParameters::SetChunk(iChunkID, iChunk);
+  if (iChunk->fSize < 0) return AAX_ERROR_MALFORMED_CHUNK;
 
-  _paramsToProcess.clear();
+  std::lock_guard<std::mutex> lock(_chunkLock);
+  {
+    // clear() moves the reading end, which process() and flush() own under this lock
+    ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
+    _paramsToProcess.clear();
+  }
 
   auto data = (const uint8_t *)(iChunk->fData);
   _state.setData(data, iChunk->fSize);
   if (_plugin->_ext._state->load(_plugin->_plugin, _state))
   {
+    syncParameterValuesFromPlugin();
     return AAX_SUCCESS;
   }
   return AAX_ERROR_MALFORMED_CHUNK;
+}
+
+AAX_Result ClapAsAAX::CompareActiveChunk(const AAX_SPlugInChunk *iChunkP, AAX_CBoolean *oIsEqual) const
+{
+  if (!iChunkP || !oIsEqual) return AAX_ERROR_NULL_ARGUMENT;
+  if (iChunkP->fChunkID != CLAP_STATE_CHUNK_ID || !hasClapState())
+    return AAX_CEffectParameters::CompareActiveChunk(iChunkP, oIsEqual);
+
+  // The state holds more than the parameters - a preset the plugin loaded
+  // from its own browser, for one - so compare all of it.
+  std::lock_guard<std::mutex> lock(_chunkLock);
+  Clap::StateMemento current;
+  if (!_plugin->_ext._state->save(_plugin->_plugin, current))
+  {
+    // nothing to compare with; like the base class, leave the compare light off
+    *oIsEqual = true;
+    return AAX_SUCCESS;
+  }
+
+  const auto size = current.size();
+  *oIsEqual = (iChunkP->fSize >= 0 && (size_t)iChunkP->fSize == size &&
+               (size == 0 || memcmp(current.data(), iChunkP->fData, size) == 0));
+  return AAX_SUCCESS;
+}
+
+AAX_Result ClapAsAAX::GetNumberOfChanges(int32_t *oNumChanges) const
+{
+  auto result = AAX_CEffectParameters::GetNumberOfChanges(oNumChanges);
+  if (result == AAX_SUCCESS)
+  {
+    // the base class counts the host's parameter changes, _dirtyCount the plugin's mark_dirty()
+    *oNumChanges = (int32_t)(((uint32_t)*oNumChanges + _dirtyCount.load()) & 0x7fffffff);
+  }
+  return result;
 }
 
 AAX_Result ClapAsAAX::NotificationReceived(AAX_CTypeID inNotificationType,
@@ -920,7 +999,7 @@ AAX_Result ClapAsAAX::NotificationReceived(AAX_CTypeID inNotificationType,
     case AAX_eNotificationEvent_SignalLatencyChanged:
     {
       int32_t newLatency;
-      if (_aax_ctrl->GetSignalLatency(&newLatency) == AAX_SUCCESS)
+      if (_aax_ctrl && _aax_ctrl->GetSignalLatency(&newLatency) == AAX_SUCCESS)
       {
         // from now on, the new latency is active
       }
@@ -933,8 +1012,10 @@ AAX_Result ClapAsAAX::NotificationReceived(AAX_CTypeID inNotificationType,
     case AAX_eNotificationEvent_SessionBeingOpened:
       break;
     case AAX_eNotificationEvent_EnteringOfflineMode:
+      setRenderMode(CLAP_RENDER_OFFLINE);
       break;
     case AAX_eNotificationEvent_ExitingOfflineMode:
+      setRenderMode(CLAP_RENDER_REALTIME);
       break;
     case AAX_eNotificationEvent_SessionPathChanged:
       break;
@@ -962,15 +1043,42 @@ void ClapAsAAX::setupAudioBusses(const clap_plugin_t *plugin,
 
 void ClapAsAAX::setupMIDIBusses(const clap_plugin_t *plugin, const clap_plugin_note_ports_t *noteports)
 {
-  if (noteports->count(plugin, true) > 0)
+  // by the rule the descriptor registered the MIDI nodes with
+  CLAPAAX::plugin_bus_info_t info;
+  CLAPAAX::getMidiNodes(CLAPAAX::getAAXInfo(_library, plugin->desc->id), plugin, noteports, info);
+  _midi.inputNode = info.has_midi_in;
+  _midi.outputNode = info.has_midi_out;
+  _midi.portIndex = info.midi_in_port_index;
+  _midi.preferMidiDialect = info.midi_in_prefers_midi;
+}
+
+// The name a parameter is shown with: its module path, then its own name.
+static std::string parameterName(const clap_param_info_t &info)
+{
+  std::string paramname;
+
+  if (info.module[0])
   {
-    clap_note_port_info_t info;
-    if (noteports->get(plugin, 0, true, &info))
-    {
-      this->_midi_first_portid = info.id;
-      this->_midi_prefer_mididialect = (info.preferred_dialect & CLAP_NOTE_DIALECT_MIDI);
-    }
+    // ignore leading '/'
+    if (info.module[0] == '/')
+      paramname = info.module + 1;
+    else
+      paramname = info.module;
+
+    paramname.push_back('/');
   }
+  paramname.append(info.name);
+  return paramname;
+}
+
+static std::vector<AAX_CString> shortNames(const std::string &name)
+{
+  std::vector<AAX_CString> names;
+  for (const auto &n : generateShortStrings(name))
+  {
+    names.emplace_back(n);
+  }
+  return names;
 }
 
 void ClapAsAAX::setupParameters(const clap_plugin_t *plugin, const clap_plugin_params_t *params)
@@ -978,39 +1086,44 @@ void ClapAsAAX::setupParameters(const clap_plugin_t *plugin, const clap_plugin_p
   if (!params) return;
 
   auto numparams = params->count(plugin);
-  _paramsToProcess.init(numparams * 4);
+  _paramsToProcess.init(numparams * 4, numparams);
 
+  {
+    // what the parameters' string conversions call
+    std::lock_guard<std::recursive_mutex> lock(_pluginAccess->lock);
+    _pluginAccess->plugin = _plugin.get();
+    _pluginAccess->params = params;
+  }
+
+  bool hasMasterBypass = false;
   for (decltype(numparams) i = 0; i < numparams; ++i)
   {
     clap_param_info info;
     if (params->get_info(plugin, i, &info))
     {
-      if (info.flags & CLAP_PARAM_IS_HIDDEN) continue;
+      // Pro Tools' bypass button drives the parameter that has the SDK's master bypass id
+      // (AAX_CEffectParameters::GetMasterBypassParameter()); the first bypass gets it, even
+      // a hidden one, which a plugin may hide because the host has a button for it.
+      const bool isMasterBypass = (info.flags & CLAP_PARAM_IS_BYPASS) && !hasMasterBypass;
+      if ((info.flags & CLAP_PARAM_IS_HIDDEN) && !isMasterBypass) continue;
 
-      std::string paramname;
+      const std::string paramname = parameterName(info);
 
-      if (info.module[0])
+      std::string id;
+      if (isMasterBypass)
       {
-        // ignore leading '/'
-        if (info.module[0] == '/')
-          paramname = info.module + 1;
-        else
-          paramname = info.module;
-
-        paramname.push_back('/');
+        id = cDefaultMasterBypassID;
+        hasMasterBypass = true;
       }
-      paramname.append(info.name);
-
-      auto id = createAAXId(info.id);
-
-      auto wrappedParam = std::make_shared<AAXWrappedParameterInfo_t>(this->_plugin->_plugin, info, id);
-
-      auto n = generateShortStrings(paramname);
-      wrappedParam->_names.reserve(n.size());
-      for (const auto &i : n)
+      else
       {
-        wrappedParam->_names.emplace_back(AAX_CString(i));
+        id = createAAXId(info.id);
       }
+
+      auto wrappedParam = std::make_shared<AAXWrappedParameterInfo_t>(_pluginAccess, info, id);
+      wrappedParam->_queueSlot = i;
+      _paramsToProcess.setSlot(i, info.id, info.cookie);
+      wrappedParam->setNames(shortNames(paramname));
 
       // now to the lookup maps
       _parameterMap[id] = wrappedParam;
@@ -1019,7 +1132,14 @@ void ClapAsAAX::setupParameters(const clap_plugin_t *plugin, const clap_plugin_p
       auto p = new AAX_CParameter<double>(
           _parameterMap[id]->_aax_identifier.c_str(), AAX_CString(paramname),
           wrappedParam->asAAXValue(info.default_value), AAX_CLinearTaperDelegate<double>(0, 1),
-          AAX_ClapParamDisplayDelegate(wrappedParam), info.flags & CLAP_PARAM_IS_AUTOMATABLE);
+          AAX_ClapParamDisplayDelegate(wrappedParam), wrappedParam->isAutomatable());
+      if (wrappedParam->isStepped())
+      {
+        // a discrete parameter jumps between automation breakpoints instead of ramping
+        // through the values in between
+        p->SetType(AAX_eParameterType_Discrete);
+        p->SetNumberOfSteps(wrappedParam->stepCount());
+      }
       mParameterManager.AddParameter(p);
 
       // get the index and store it for fast retrieval
@@ -1031,32 +1151,83 @@ void ClapAsAAX::setupParameters(const clap_plugin_t *plugin, const clap_plugin_p
 
 void ClapAsAAX::param_rescan(clap_param_rescan_flags flags)
 {
-  // AAX does not support adding/removing parameters at runtime, so only the TEXT
-  // flag (display name changes) can be honoured — via AAX_CParameter::SetName(),
-  // which calls mAutomationDelegate->ParameterNameChanged() internally and triggers
-  // Pro Tools to refresh the name everywhere it is displayed.
-  if (!(flags & CLAP_PARAM_RESCAN_TEXT)) return;
-
+  // AAX cannot add or remove parameters at runtime, so ALL refreshes the ones there are.
+  // A rescan before setupParameters() (from the plugin's init()) finds none of them.
   if (!_plugin || !_plugin->_ext._params) return;
+  const bool all = (flags & CLAP_PARAM_RESCAN_ALL) != 0;
 
-  uint32_t count = _plugin->_ext._params->count(_plugin->_plugin);
-  for (uint32_t i = 0; i < count; ++i)
+  if (all || (flags & CLAP_PARAM_RESCAN_INFO))
   {
-    clap_param_info_t info;
-    if (!_plugin->_ext._params->get_info(_plugin->_plugin, i, &info)) continue;
+    // a name or module changed
+    auto *ext = _plugin->_ext._params;
+    const uint32_t count = ext->count(_plugin->_plugin);
+    for (uint32_t i = 0; i < count; ++i)
+    {
+      clap_param_info_t info;
+      if (!ext->get_info(_plugin->_plugin, i, &info)) continue;
 
-    auto it = _parameterMapCLAP.find(info.id);
-    if (it == _parameterMapCLAP.end()) continue;
+      auto it = _parameterMapCLAP.find(info.id);
+      if (it == _parameterMapCLAP.end()) continue;
 
-    auto &wrapped = *it->second;
+      auto &wrapped = *it->second;
+      const std::string name = parameterName(info);
+      if (name == wrapped.fullName()) continue;
 
-    // Update our cached copy so display delegates stay consistent.
-    strncpy(wrapped._clap_param_info.name, info.name, CLAP_NAME_SIZE - 1);
-    wrapped._clap_param_info.name[CLAP_NAME_SIZE - 1] = '\0';
+      // SetName() tells the host, which then asks for the names again
+      wrapped.setNames(shortNames(name));
+      if (auto *param = mParameterManager.GetParameter(wrapped._paramAAXIndex))
+      {
+        param->SetName(AAX_CString(name));
+      }
+    }
+  }
 
-    // Notify AAX; SetName() calls mAutomationDelegate->ParameterNameChanged() internally.
-    AAX_IParameter *aaxParam = mParameterManager.GetParameterByID(wrapped._aax_identifier.c_str());
-    if (aaxParam) aaxParam->SetName(AAX_CString(info.name));
+  if (all || (flags & CLAP_PARAM_RESCAN_TEXT))
+  {
+    // The value texts are not cached, the host asks whenever it shows one. Posting the
+    // current values makes its views ask again, as AAX_CParameter does when its display
+    // delegate changes. Ahead of a value sync, so that the newer values are posted last.
+    if (auto *delegate = AutomationDelegate())
+    {
+      for (auto &p : _parameterMapCLAP)
+      {
+        if (auto *param = mParameterManager.GetParameter(p.second->_paramAAXIndex))
+        {
+          delegate->PostCurrentValue(param->Identifier(), param->GetNormalizedValue());
+        }
+      }
+    }
+  }
+
+  if (all || (flags & CLAP_PARAM_RESCAN_VALUES))
+  {
+    syncParameterValuesFromPlugin();
+  }
+}
+
+void ClapAsAAX::syncParameterValuesFromPlugin()
+{
+  if (!_plugin || !_plugin->_ext._params) return;
+  auto *ext = _plugin->_ext._params;
+
+  for (auto &p : _parameterMapCLAP)
+  {
+    auto *info = p.second.get();
+    double value;
+    if (!ext->get_value(_plugin->_plugin, info->_clap_param_info.id, &value)) continue;
+
+    const double normalized = info->asAAXValue(value);
+    // as in onPerformEdit(): the host's confirmation is then no news to the plugin
+    info->_pluginValue.store(normalized);
+
+    // Only the values that moved. Each set touches the parameter, as the SDK's own
+    // AAX_CEffectParameters::SetChunk() does when it restores values.
+    auto *param = mParameterManager.GetParameter(info->_paramAAXIndex);
+    if (param && !info->sameValue(param->GetNormalizedValue(), normalized))
+    {
+      info->notePosted(normalized);
+      param->SetNormalizedValue(normalized);
+    }
   }
 }
 
@@ -1085,6 +1256,17 @@ bool ClapAsAAX::gui_can_resize()
 
 bool ClapAsAAX::gui_request_resize(uint32_t width, uint32_t height)
 {
+  // GUIs of 65536 pixels and more are not supported
+  if (width > 0xffff || height > 0xffff) return false;
+
+  // CLAP allows the request on any thread, the view only on the main thread: there it is
+  // answered later, and true only says that it was taken, as for the VST3 wrapper
+  if (_plugin && !_plugin->is_main_thread())
+  {
+    _guiResizeRequest.store((width << 16) | height);
+    return true;
+  }
+
   if (this->_aax_view)
   {
     if (this->_aax_view->setWindowSize(width, height))
@@ -1107,7 +1289,10 @@ bool ClapAsAAX::gui_request_hide()
 
 void ClapAsAAX::latency_changed()
 {
-  _aax_ctrl->SetSignalLatency(_plugin->_ext._latency->get(_plugin->_plugin));
+  if (!_plugin || !_plugin->_ext._latency || !_aax_ctrl) return;
+  // activatePlugin() publishes again only what differs from _latency
+  _latency = _plugin->_ext._latency->get(_plugin->_plugin);
+  _aax_ctrl->SetSignalLatency(_latency);
   // will be signalled from the host with a latency notification
   // see AAX_eNotificationEvent_SignalLatencyChanged
 }
@@ -1119,23 +1304,30 @@ void ClapAsAAX::tail_changed()
 
 void ClapAsAAX::mark_dirty()
 {
-  // just pretending there is a change is enough for setting dirty
-  ++mNumPlugInChanges;
+  // Pro Tools asks CompareActiveChunk() once the change count moves.
+  // mNumPlugInChanges is a plain int the base class updates on the host's
+  // threads, so the plugin's changes are counted apart, see GetNumberOfChanges().
+  _dirtyCount.fetch_add(1);
 }
 
 void ClapAsAAX::restartPlugin()
 {
+  // AAX has no restart of its own; onIdle() deactivates and reactivates the
+  // plugin on the main thread.
+  _restartRequested.store(true);
 }
 
 void ClapAsAAX::request_process()
 {
-  // AAX has no host-facing way to ask for processing to start, the same as
-  // restartPlugin() above.
+  // AAX has no host-facing way to ask for processing to start. The next render clears
+  // this; while Pro Tools renders none, onIdle() flushes, so a plugin woken by something
+  // other than audio can still exchange its parameter events.
+  _flushRequested.store(true);
 }
 
 bool ClapAsAAX::register_timer(uint32_t period_ms, clap_id *timer_id)
 {
-  // AAX TimerWakeup fires at roughly 30ms; clamp period to that minimum.
+  // the idle tick that fires the timers runs every 10-20 ms; clamp to 30 ms as the VST3 wrapper does
   if (period_ms < 30) period_ms = 30;
 
   auto now = os::getTickInMS();
@@ -1220,10 +1412,27 @@ void ClapAsAAX::request_callback()
 
 void ClapAsAAX::onIdle()
 {
+  // A plugin callback below may run a modal loop, which ticks this again.
+  if (!_plugin || _inIdle) return;
+  _inIdle = true;
+
+  applyRenderMode();
+
   if (_flushRequested.exchange(false))
   {
-    auto fo = _plugin->AlwaysMainThread();
-    if (_processAdapter) _processAdapter->flush();
+    // Never next to process(). A render that is running now does not
+    // necessarily carry everything, so ask again on the next tick.
+    std::unique_lock<ClapWrapper::detail::shared::SpinLock> lock(_processOrFlushLock, std::try_to_lock);
+    if (!lock.owns_lock())
+    {
+      _flushRequested.store(true);
+    }
+    else if (_processAdapter)
+    {
+      // an active plugin is flushed on the audio thread, which this stands in for
+      auto fo = _activated ? _plugin->AlwaysAudioThread() : _plugin->AlwaysMainThread();
+      _processAdapter->flush();
+    }
   }
 
   // process requests etc. on mainthread etc.
@@ -1233,10 +1442,38 @@ void ClapAsAAX::onIdle()
     auto fo = _plugin->AlwaysMainThread();
     _plugin->_plugin->on_main_thread(_plugin->_plugin);
   }
+
+  restartIfRequested();
+
+  if (auto size = _guiResizeRequest.exchange(kNoResizeRequest); size != kNoResizeRequest)
+  {
+    // a refused size is not reverted with set_size(), as in the VST3 wrapper
+    if (_aax_view) _aax_view->setWindowSize(size >> 16, size & 0xffff);
+  }
+
+  // CLAP timers are main-thread, and _timerObjects is only touched here and by
+  // register_timer()/unregister_timer(), which are main-thread too
+  if (_plugin->_ext._timer)
+  {
+    auto now = os::getTickInMS();
+    // by index: on_timer() may register a timer and grow the vector
+    for (size_t i = 0; i < _timerObjects.size(); ++i)
+    {
+      if (_timerObjects[i].period_ms > 0 && _timerObjects[i].nexttick <= now)
+      {
+        _timerObjects[i].nexttick = now + _timerObjects[i].period_ms;
+        _plugin->_ext._timer->on_timer(_plugin->_plugin, _timerObjects[i].timer_id);
+      }
+    }
+  }
+
+  _inIdle = false;
 }
 
 bool ClapAsAAX::activatePlugin()
 {
+  if (!_plugin) return false;
+
   if (!_activated)
   {
     _gesturedparameters.reserve(8192);
@@ -1258,12 +1495,16 @@ bool ClapAsAAX::activatePlugin()
       placeholderOutChannels = (uint32_t)AAX_STEM_FORMAT_CHANNEL_COUNT(stem_out);
     }
 
+    // process() renders and silences through the adapter, so on a restart it
+    // is replaced between two renders
+    std::unique_lock<ClapWrapper::detail::shared::SpinLock> adapterLock(_processOrFlushLock);
     _processAdapter = std::make_unique<AAXProcessAdapter>();
     _processAdapter->setupProcessing(_plugin->_plugin, _plugin->getSampleRate(), _plugin->_ext._params,
                                      _plugin->_ext._audioports, this, _gesturedparameters,
-                                     _paramsToProcess, _midi_first_portid, _midi_prefer_mididialect,
-                                     placeholderInChannels, placeholderOutChannels);
+                                     _paramsToProcess, _midi, placeholderInChannels,
+                                     placeholderOutChannels, _aax_ctrl);
 
+    adapterLock.unlock();
     // Latch on the plugin's answer, not ahead of it: CLAP forbids deactivate()
     // on a plugin that never activated, and _activated is what deactivatePlugin()
     // and the destructor decide that from. The adapter stays: Pro Tools renders
@@ -1277,9 +1518,9 @@ bool ClapAsAAX::activatePlugin()
       return false;
     }
 
-    // pass latency when activated
+    // pass latency when activated; a plugin without clap.latency has none
     auto scope = _plugin->AlwaysMainThread();
-    auto newlatency = _plugin->_ext._latency->get(_plugin->_plugin);
+    auto newlatency = _plugin->_ext._latency ? _plugin->_ext._latency->get(_plugin->_plugin) : 0;
     if (newlatency != _latency)
     {
       _latency = newlatency;
@@ -1295,8 +1536,9 @@ void ClapAsAAX::deactivatePlugin()
   {
     _activated = false;
     _plugin->deactivate();
-    _processAdapter.reset();
+    // the adapter stays: process() silences through it until an activation replaces it
   }
+  releaseOpenGestures();
 }
 
 void ClapAsAAX::startProcessing()
@@ -1305,6 +1547,8 @@ void ClapAsAAX::startProcessing()
   // can now legitimately have left it deactivated.
   if (!_activated) return;
 
+  // [audio-thread]: in its stead, between two renders of this instance
+  ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
   if (!_processing)
   {
     // Latch the flag on the plugin's answer, not ahead of it. CLAP is explicit
@@ -1319,6 +1563,8 @@ void ClapAsAAX::startProcessing()
 
 void ClapAsAAX::stopProcessing()
 {
+  // [audio-thread]: in its stead, between two renders of this instance
+  ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
   if (_processing)
   {
     _processing = false;
@@ -1326,31 +1572,142 @@ void ClapAsAAX::stopProcessing()
   }
 }
 
+namespace
+{
+// counts the instance init calls under way on the thread that holds _lifecycleLock
+struct InitCallScope
+{
+  int &depth;
+  explicit InitCallScope(int &d) : depth(d)
+  {
+    ++depth;
+  }
+  ~InitCallScope()
+  {
+    --depth;
+  }
+};
+}  // namespace
+
+bool ClapAsAAX::addInstance()
+{
+  std::lock_guard<std::recursive_mutex> lifecycle(_lifecycleLock);
+  InitCallScope scope(_initCallDepth);
+  // A plugin that refuses to activate must not be asked to start processing.
+  if (!activatePlugin()) return false;
+  startProcessing();
+  return true;
+}
+
+void ClapAsAAX::removeInstance()
+{
+  std::lock_guard<std::recursive_mutex> lifecycle(_lifecycleLock);
+  InitCallScope scope(_initCallDepth);
+  stopProcessing();
+  deactivatePlugin();
+}
+
+void ClapAsAAX::resetInstance()
+{
+  // Never waits: a plugin whose activation is being changed right now -
+  // anywhere - comes out of that with fresh state anyway.
+  std::unique_lock<std::recursive_mutex> lifecycle(_lifecycleLock, std::try_to_lock);
+  if (!lifecycle.owns_lock() || _initCallDepth > 0 || !_activated) return;
+  InitCallScope scope(_initCallDepth);
+
+  // [audio-thread & active]: in its stead, between two renders of this instance
+  ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
+  _plugin->reset();
+}
+
+void ClapAsAAX::setRenderMode(clap_plugin_render_mode mode)
+{
+  _renderMode.store(mode);
+  _renderModePending.store(true);
+  // clap.render is [main-thread]; a notification on another thread leaves it to onIdle()
+  if (_plugin && _plugin->is_main_thread()) applyRenderMode();
+}
+
+void ClapAsAAX::applyRenderMode()
+{
+  if (!_renderModePending.exchange(false)) return;
+  if (_plugin && _plugin->_ext._render) _plugin->_ext._render->set(_plugin->_plugin, _renderMode.load());
+}
+
+void ClapAsAAX::restartIfRequested()
+{
+  if (!_restartRequested.exchange(false)) return;
+
+  // Not while an instance init call is busy with the plugin, on another thread
+  // or - when the plugin runs a modal loop in there - further up this one.
+  std::unique_lock<std::recursive_mutex> lifecycle(_lifecycleLock, std::try_to_lock);
+  if (!lifecycle.owns_lock() || _initCallDepth > 0)
+  {
+    _restartRequested.store(true);
+    return;
+  }
+
+  // A plugin that is not active has nothing to restart: its next activation
+  // picks the change up.
+  if (!_activated) return;
+
+  // Pro Tools goes on rendering the instance meanwhile, and process() answers
+  // with silence until the plugin processes again.
+  stopProcessing();
+  deactivatePlugin();
+  if (activatePlugin())
+  {
+    startProcessing();
+  }
+}
+
+// The three edit callbacks run on the audio thread (from process() or a flush in its stead),
+// while the host confirms on its own threads: they share only the atomics of the parameter.
+// A parameter can be missing in AAX's manager once the host has uninitialized the effect.
+
 void ClapAsAAX::onBeginEdit(clap_id id)
 {
   auto p = _parameterMapCLAP.find(id);
-  if (p != _parameterMapCLAP.end())
-  {
-    mParameterManager.GetParameter(p->second->_paramAAXIndex)->Touch();
-  }
+  if (p == _parameterMapCLAP.end()) return;
+
+  // a second begin without an end would leave a touch behind that no release ends
+  if (p->second->_inGesture.exchange(true)) return;
+  if (auto *param = mParameterManager.GetParameter(p->second->_paramAAXIndex)) param->Touch();
 }
 
 void ClapAsAAX::onPerformEdit(const clap_event_param_value_t *value)
 {
   auto p = _parameterMapCLAP.find(value->param_id);
-  if (p != _parameterMapCLAP.end())
+  if (p == _parameterMapCLAP.end()) return;
+
+  auto *info = p->second.get();
+  const double normalized = info->asAAXValue(value->value);
+  // before the post: the host may confirm before SetNormalizedValue() returns
+  info->_pluginValue.store(normalized);
+  if (auto *param = mParameterManager.GetParameter(info->_paramAAXIndex))
   {
-    auto *param = p->second.get();
-    mParameterManager.GetParameter(param->_paramAAXIndex)
-        ->SetNormalizedValue(param->asAAXValue(value->value));
+    info->notePosted(normalized);
+    param->SetNormalizedValue(normalized);
   }
 }
 
 void ClapAsAAX::onEndEdit(clap_id id)
 {
   auto p = _parameterMapCLAP.find(id);
-  if (p != _parameterMapCLAP.end())
+  if (p == _parameterMapCLAP.end()) return;
+
+  if (!p->second->_inGesture.exchange(false)) return;
+  if (auto *param = mParameterManager.GetParameter(p->second->_paramAAXIndex)) param->Release();
+}
+
+void ClapAsAAX::releaseOpenGestures()
+{
+  // A plugin deactivated in the middle of a gesture never sends its end. Pro Tools would
+  // keep the parameter touched, and every host change to it would be taken for a
+  // confirmation of the plugin's own edits.
+  for (auto &p : _parameterMapCLAP)
   {
-    mParameterManager.GetParameter(p->second->_paramAAXIndex)->Release();
+    if (!p.second->_inGesture.exchange(false)) continue;
+    if (auto *param = mParameterManager.GetParameter(p.second->_paramAAXIndex)) param->Release();
   }
 }

@@ -46,6 +46,7 @@
 #include <mutex>
 #include <thread>
 #include <atomic>
+#include <optional>
 
 using namespace Steinberg;
 
@@ -471,6 +472,10 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
 
   std::atomic_bool _requestUICallback = false;
   std::atomic_bool _requestRestart = false;
+  // The audio thread asked us to check the tail on the UI thread.
+  std::atomic_bool _tailUpdateRequested = false;
+  // The last tail we notified the host about, or the tail at first activation.
+  std::optional<uint32> _lastNotifiedTailSamples;
 
   // Held by whichever thread is currently acting as this plug-in's main thread:
   // the host's, or the Linux helper standing in for it while no editor is open.
@@ -482,7 +487,14 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   // Lock order is helper-then-plug-object: never call os::attach(), os::detach()
   // or os::idleSourceChanged() while holding this.
   std::recursive_mutex _mainThreadLock;
+  // The wrapper is inside the CLAP activate() call.
+  std::atomic_bool _activating = false;
+  // The plug-in asked for a latency notification during activate().
+  bool _latencyUpdateRequested = false;
+  // The host requested latency while the CLAP plug-in was inactive.
   bool _missedLatencyRequest = false;
+  // Last latency we read from the plug-in.
+  uint32 _lastKnownLatency = 0;
 
   std::thread::id _main_thread_id{};
   static const uint32_t _gui_invalid_size = 0xffffffff;

@@ -50,8 +50,13 @@ const AudioDevice *findDevice(const std::vector<AudioDevice> &devices, const std
 {
   if (reference.empty()) return nullptr;
 
+  // a device not described yet may have either; one that cannot be chosen is never what a
+  // saved or requested reference resolves to
   auto hasDirection = [input](const AudioDevice &d)
-  { return input ? d.inputChannels > 0 : d.outputChannels > 0; };
+  {
+    if (!d.unavailableReason.empty()) return false;
+    return !d.described || (input ? d.inputChannels > 0 : d.outputChannels > 0);
+  };
 
   for (auto field : {&AudioDevice::id, &AudioDevice::legacyName, &AudioDevice::name})
   {
@@ -90,7 +95,7 @@ uint32_t preferredSampleRate(const std::vector<uint32_t> &rates, uint32_t prefer
 
 namespace
 {
-// "Profiler 1" and "Profiler 2" as "Profiler 1 + 2"; names with nothing in common in full
+// "Output 1" and "Output 2" as "Output 1 + 2"; names with nothing in common in full
 std::string pairTitle(const std::string &a, const std::string &b)
 {
   const auto aSpace{a.rfind(' ')}, bSpace{b.rfind(' ')};

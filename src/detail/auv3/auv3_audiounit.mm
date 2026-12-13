@@ -187,8 +187,10 @@ class AUv3ImplDetail : public Clap::IHost, public Clap::IAutomation, public os::
   // a render has carried the parameter traffic since it last looked.
   std::atomic_bool _renderedSinceIdle{false};
   // consecutive idle ticks that saw no render, saturating at the point where
-  // the idle tick takes over the flushing. Only the idle timer touches it.
-  uint32_t _idleTicksSinceRender = 0;
+  // the idle tick takes over the flushing. Only the idle timer writes it;
+  // prepareParameterChangesForLoad() reads it from whichever thread the host
+  // sets fullState on, hence atomic.
+  std::atomic<uint32_t> _idleTicksSinceRender{0};
   // how many of those ticks make a paused host, sized from the block period
   // in allocateRenderResourcesAndReturnError:. See serviceFlushRequest().
   static constexpr double kIdleTickMs = 10.0;
@@ -1243,6 +1245,34 @@ class AUv3ImplDetail : public Clap::IHost, public Clap::IAutomation, public os::
     }
   }
 
+  // Before a state load. Changes the host set while render resources are
+  // allocated wait in the process adapter, and whatever delivers them next (a
+  // render, or the idle tick) would do so after the load, over the values it
+  // set. Stopped: deliver them now, as the idle tick would, so a change to a
+  // parameter the state does not cover still reaches the plugin. Rendering:
+  // the load supersedes them, so drop them; setFullState's cache refresh puts
+  // the value cache back in line with the plugin. Not allocated: the observer
+  // flushed each change as it arrived, so nothing waits.
+  void prepareParameterChangesForLoad()
+  {
+    if (!_plugin || !_requestedFlush) return;
+
+    ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
+    if (!_initialized || !_processAdapter) return;
+
+    const bool rendering = _renderedSinceIdle || _idleTicksSinceRender < _idleTicksBeforeFlush;
+    if (rendering)
+    {
+      // _requestedFlush stays set: the plugin may have asked for a flush of its own.
+      _processAdapter->dropQueuedParameterChanges();
+      return;
+    }
+
+    _requestedFlush = false;
+    auto audioGuard = _plugin->AlwaysAudioThread();
+    _processAdapter->flush();
+  }
+
   // Deliver a single parameter value to the plugin via params->flush(). The
   // path the observer and the bypass setter take while render resources are
   // not allocated: no render can carry the change, and a host that sets a
@@ -2176,6 +2206,7 @@ static const char *const _windowApi = CLAP_WINDOW_API_COCOA;
       Clap::StateMemento chunk;
       chunk.setData((const uint8_t *)[clapState bytes], [clapState length]);
       auto mainGuard = _impl->_plugin->AlwaysMainThread();
+      _impl->prepareParameterChangesForLoad();
       _impl->_plugin->_ext._state->load(_impl->_plugin->_plugin, chunk);
 
       // Refresh the parameter cache after state restore — all values may have
