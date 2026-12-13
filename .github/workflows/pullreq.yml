@@ -195,6 +195,22 @@ jobs:
           find build -name downloadplug.component -print
 
 
+  auv2_tests:
+    name: MacOS AUv2 Tests
+    runs-on: macos-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # The Xcode generator puts the embedded CLAP outside the component, so these need Ninja.
+      - name: Build and run tests
+        run: |
+          cmake -S . -B ./build -GNinja -DCMAKE_BUILD_TYPE=Debug -DCLAP_WRAPPER_DOWNLOAD_DEPENDENCIES=TRUE -DCLAP_WRAPPER_BUILD_TESTS=TRUE
+          cmake --build ./build --target check-musicdevice-key-zero check-staterestore
+
+
   build_feature_clapfirst-test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
