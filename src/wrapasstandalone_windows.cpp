@@ -3,10 +3,27 @@
 
 #include "detail/standalone/windows/windows_standalone.h"
 
+#if CLAP_WRAPPER_STANDALONE_ASIO_NATIVE
+#include "detail/standalone/windows/asio_guard.h"
+#include "detail/standalone/windows/asio_probe.h"
+#endif
+
 int WINAPI wWinMain(HINSTANCE /* hInstance */, HINSTANCE /* hPrevInstance */, PWSTR /* pCmdLine */,
                     int nCmdShow)
 {
   auto coUninitialize{wil::CoInitializeEx(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)};
+
+#if CLAP_WRAPPER_STANDALONE_ASIO_NATIVE
+  // a test of an ASIO driver in a child process (asio_probe.h): nothing else of the
+  // standalone starts in it
+  if (const auto code{freeaudio::clap_wrapper::standalone::asio::mainAsioProbe(
+          freeaudio::clap_wrapper::standalone::windows_standalone::getArgs())};
+      code >= 0)
+    return code;
+
+  // before the plugin loads: what a crash in a driver, or anywhere, leaves for the next launch
+  freeaudio::clap_wrapper::standalone::asio::installCrashFilter();
+#endif
 
   // what a link clicked in a browser launched the standalone with
   std::vector<std::string> urls;
@@ -99,6 +116,11 @@ int WINAPI wWinMain(HINSTANCE /* hInstance */, HINSTANCE /* hPrevInstance */, PW
   freeaudio::clap_wrapper::standalone::mainPrepare(entry, PLUGIN_ID, PLUGIN_INDEX,
                                                    static_cast<int>(argv.size()), argv.data());
 
+  // the asio crash journal, in the settings folder mainPrepare found, before any audio
+  // backend is made; and safe audio mode
+  freeaudio::clap_wrapper::standalone::windows_standalone::startAsioGuard(args);
+
+  int exitCode{0};
   {
     freeaudio::clap_wrapper::standalone::windows_standalone::Plugin plugin{nCmdShow};
 
@@ -126,6 +148,9 @@ int WINAPI wWinMain(HINSTANCE /* hInstance */, HINSTANCE /* hPrevInstance */, PW
     // came during the startup, go to it now
     freeaudio::clap_wrapper::standalone::getStandaloneHost()->beginUrlDelivery();
 
-    return freeaudio::clap_wrapper::standalone::windows_standalone::run();
+    exitCode = freeaudio::clap_wrapper::standalone::windows_standalone::run();
   }
+
+  // the session ended cleanly, as far as the asio journal is concerned
+  return freeaudio::clap_wrapper::standalone::windows_standalone::finishAsioSession(exitCode);
 }

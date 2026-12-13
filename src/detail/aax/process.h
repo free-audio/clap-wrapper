@@ -13,6 +13,8 @@ class ClapAsAAX;
 struct SAAX_Wrapper_PrivateData
 {
   ClapAsAAX *wrapper;
+  // the wrapper's registration: a later instance may get the same address
+  uint64_t serial;
 };
 
 // this is the struct that is used to communicate with the audio processing

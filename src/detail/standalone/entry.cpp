@@ -181,6 +181,13 @@ bool mainListAudioDevices(int argc, const char *const *argv)
       printf("  \"%s\"\n", d.name.c_str());
       printf("    id: %s\n", d.id.c_str());
       printf("    legacy name: %s\n", d.legacyName.c_str());
+      // an asio driver is listed from the registry, and not loaded for this
+      if (!d.unavailableReason.empty()) printf("    not usable: %s\n", d.unavailableReason.c_str());
+      if (!d.described)
+      {
+        printf("    not loaded: channels and rates are known once it is chosen\n");
+        continue;
+      }
       printf("    inputs: %u%s%s\n", d.inputChannels, d.inputChannels ? " - " : "",
              join(inNames).c_str());
       printf("    outputs: %u%s%s\n", d.outputChannels, d.outputChannels ? " - " : "",

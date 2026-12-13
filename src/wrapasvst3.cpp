@@ -215,7 +215,15 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
       _plugin->setBusActivation(false, i, audioOutputs[i]->isActive());
     }
 
-    if (!_plugin->activate()) return kResultFalse;
+    // Save any latency update the plug-in asks for during activate().
+    _activating = true;
+    const bool activated = _plugin->activate();
+    _activating = false;
+
+    // Clear the flag for next time, even if activation failed.
+    const bool pluginRequestedLatencyUpdate = _latencyUpdateRequested;
+    _latencyUpdateRequested = false;
+    if (!activated) return kResultFalse;
 
     _gesturedparameters.reserve(8192);
 
@@ -231,16 +239,16 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
     // the freshly created ProcessAdapter needs the current bus activation states
     updateAudioBusses();
 
-    if (_missedLatencyRequest)
-    {
-      // cleared here, not just in getLatencySamples(): a host that does not answer
-      // the restart by re-querying the latency would otherwise leave the flag set
-      // and get a fresh kLatencyChanged out of every later setActive(true).
-      _missedLatencyRequest = false;
-      latency_changed();
-    }
+    const auto previousLatency = _lastKnownLatency;
+    const bool checkLatency = _missedLatencyRequest || pluginRequestedLatencyUpdate;
+    const auto currentLatency = getLatencySamples();
+
+    // Keep the last tail across restarts so we only report each change once.
+    if (!_lastNotifiedTailSamples) _lastNotifiedTailSamples = getTailSamples();
 
     _os_attached.on();
+    // Only report latency change if value actually changed to avoid infinite restart loops in old Cubase
+    if (checkLatency && currentLatency != previousLatency) latency_changed();
   }
   if (!state)
   {
@@ -251,6 +259,8 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
       _plugin->deactivate();
     }
     _active = false;
+    // Drop tail requests from the activation that just ended.
+    _tailUpdateRequested = false;
     delete _processAdapter;
     _processAdapter = nullptr;
 
@@ -420,11 +430,12 @@ uint32 PLUGIN_API ClapAsVst3::getLatencySamples()
   if (!_active)
   {
     _missedLatencyRequest = true;
-    return 0;
+    return _lastKnownLatency;
   }
 
   _missedLatencyRequest = false;
-  return _plugin->_ext._latency->get(_plugin->_plugin);
+  _lastKnownLatency = _plugin->_ext._latency->get(_plugin->_plugin);
+  return _lastKnownLatency;
 }
 
 uint32 PLUGIN_API ClapAsVst3::getTailSamples()
@@ -1849,17 +1860,28 @@ bool ClapAsVst3::gui_request_hide()
 
 void ClapAsVst3::latency_changed()
 {
+  if (_activating)
+  {
+    _latencyUpdateRequested = true;
+    return;
+  }
+
+  // The plug-in can call back before the host sets the component handler.
   if (this->componentHandler)
     this->componentHandler->restartComponent(Vst::RestartFlags::kLatencyChanged);
 }
 
 void ClapAsVst3::tail_changed()
 {
-  // TODO: this could also be kIoChanged, we have to check this
-  // a plugin can report a tail change from within state load(), which a host may
-  // call before it hands us the component handler - as param_rescan guards for
-  if (this->componentHandler)
-    this->componentHandler->restartComponent(Vst::RestartFlags::kLatencyChanged);
+  // Callbacks inside activate() go through the latency check there.
+  if (_activating)
+  {
+    latency_changed();
+    return;
+  }
+
+  // Check for a tail change on the UI thread.
+  _tailUpdateRequested = true;
 }
 
 void ClapAsVst3::mark_dirty()
@@ -1998,6 +2020,10 @@ void ClapAsVst3::onIdle()
   std::unique_lock<std::recursive_mutex> mainThreadGuard(_mainThreadLock, std::try_to_lock);
   if (!mainThreadGuard.owns_lock()) return;
 
+#if LIN
+  // Check the real thread before setting the CLAP thread override.
+  const bool onHostThread = _plugin->is_main_thread();
+#endif
   // Makes clap_host_thread_check::is_main_thread() answer true for the
   // duration. The lock above is what earns that answer rather than merely
   // asserting it: while it is held, the thread the host calls the main thread
@@ -2169,6 +2195,23 @@ void ClapAsVst3::onIdle()
         to.nexttick = now + to.period;
         this->_plugin->_ext._timer->on_timer(_plugin->_plugin, to.timer_id);
       }
+    }
+  }
+
+#if LIN
+  // Only the host's run loop can send this notification on the UI thread.
+  if (!onHostThread) return;
+#endif
+  if (_active && componentHandler && _tailUpdateRequested.exchange(false))
+  {
+    const auto tailSamples = getTailSamples();
+    if (tailSamples != _lastNotifiedTailSamples)
+    {
+      // Remember the tail before the host can restart the plug-in.
+      _lastNotifiedTailSamples = tailSamples;
+      auto handler = componentHandler;
+      mainThreadGuard.unlock();
+      handler->restartComponent(Vst::RestartFlags::kLatencyChanged);
     }
   }
 }

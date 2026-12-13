@@ -85,6 +85,11 @@ class ProcessAdapter
     double value;
   };
   void queueParameterChange(clap_id paramId, double value);
+  // Discards the queued host changes, for a state load while the host renders:
+  // the next render would deliver them after the load. Consumes the queue, so
+  // the caller holds the wrapper's process lock, as for flush(). Returns how
+  // many were dropped.
+  uint32_t dropQueuedParameterChanges();
 
   // Parameter-only round trip for when no render is coming to carry the
   // events: hands the queued host changes to the plugin through

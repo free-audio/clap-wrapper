@@ -434,10 +434,13 @@ OSStatus WrapAsAUV2::NewFactoryPresetSet(const AUPreset &inNewFactoryPreset)
     return kAudioUnitErr_InvalidPropertyValue;
 
   auto guarantee_mainthread = _plugin->AlwaysMainThread();
-  if (!_plugin->loadPresetFromLocation(entry.locationKind,
-                                       entry.location.empty() ? nullptr : entry.location.c_str(),
-                                       entry.loadKey.empty() ? nullptr : entry.loadKey.c_str()))
-    return kAudioUnitErr_InvalidPropertyValue;
+  prepareParameterEventsForLoad();
+  const bool loaded = _plugin->loadPresetFromLocation(
+      entry.locationKind, entry.location.empty() ? nullptr : entry.location.c_str(),
+      entry.loadKey.empty() ? nullptr : entry.loadKey.c_str());
+  // Also after a refused load: a set dropped for it must not stay in the AU element.
+  refreshParameterValuesAfterLoad();
+  if (!loaded) return kAudioUnitErr_InvalidPropertyValue;
 
   // Only now is it the current preset. Doing this before the load would leave
   // a host showing a preset the plugin refused.
@@ -1293,13 +1296,6 @@ OSStatus WrapAsAUV2::GetProperty(AudioUnitPropertyID inID, AudioUnitScope inScop
         }
         return kAudioUnitErr_InvalidProperty;
         break;
-#ifdef DUAL_SCHEDULING_ENABLED
-      case kMusicDeviceProperty_DualSchedulingMode:
-        // yes we do
-        // *static_cast<UInt32*>(outData) = 1;
-        return noErr;
-        break;
-#endif
       case kMusicDeviceProperty_SupportsStartStopNote:
         // TODO: change this when figured out how the NoteParamsControlValue actually do work.
         *static_cast<UInt32 *>(outData) = 1;
@@ -1419,6 +1415,10 @@ OSStatus WrapAsAUV2::SetProperty(AudioUnitPropertyID inID, AudioUnitScope inScop
         auto x = *static_cast<const UInt32 *>(inData);
         if (x > 0) LOGINFO("Host supports DualSchedulung Mode");
         _midi_dualscheduling_mode = (x != 0);
+        // SetProperty runs on the main thread; the adapter reads the mode on
+        // the host's MIDI/render thread, hence the atomic inside it. Also
+        // handed over in activateCLAP() for an adapter built later.
+        if (_processAdapter) _processAdapter->setDualSchedulingMode(_midi_dualscheduling_mode);
         return noErr;
       }
       break;
@@ -1743,6 +1743,9 @@ bool WrapAsAUV2::activateCLAP()
                                        this, &_parametertree, this, maxSampleFrames,
                                        _midi_preferred_dialect, _midi_supported_dialects,
                                        clapAudioInputs, clapAudioOutputs);
+#ifdef DUAL_SCHEDULING_ENABLED
+      _processAdapter->setDualSchedulingMode(_midi_dualscheduling_mode);
+#endif
       // The deactivated-state flush adapter has no further use: its parameter
       // events have just been delivered, and the gestures it was tracking belong
       // to the real one now.
@@ -2366,6 +2369,63 @@ void WrapAsAUV2::flushParameters()
   }
 }
 
+bool WrapAsAUV2::hostIsRendering() const
+{
+  return _initialized && (_renderedSinceIdle || _idleTicksSinceRender < _idleTicksBeforeFlush);
+}
+
+void WrapAsAUV2::drainParameterEvents()
+{
+  // While a host renders, its next render delivers the queue, so a save during playback can miss the
+  // last buffer's sets. A load does not leave it at that; see prepareParameterEventsForLoad().
+  if (!_requestedFlush || hostIsRendering()) return;
+
+  ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
+
+  _requestedFlush = false;
+
+  if (_initialized && _processAdapter)
+  {
+    auto guarantee_audiothread = _plugin->AlwaysAudioThread();
+    _processAdapter->flush();
+  }
+  else
+  {
+    flushParameters();
+  }
+}
+
+void WrapAsAUV2::prepareParameterEventsForLoad()
+{
+  // Stopped or deactivated: deliver, so a set to a parameter the loaded state
+  // does not cover still reaches the plugin.
+  if (!hostIsRendering())
+  {
+    drainParameterEvents();
+    return;
+  }
+
+  // Rendering: the next render would deliver the queue after the load, over the
+  // values it set. Everything queued was set before the load, so the load
+  // supersedes it; refreshParameterValuesAfterLoad() puts the AU elements back
+  // in line with the plugin. Holding the lock costs a render that collides with
+  // it one silent block (Render() only try-locks), the same as a main-thread
+  // SetParameter. _requestedFlush stays set: the plugin may have asked for a
+  // flush of its own.
+  if (!_requestedFlush) return;
+  ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
+  if (_processAdapter) _processAdapter->dropPendingParameters();
+}
+
+void WrapAsAUV2::refreshParameterValuesAfterLoad()
+{
+  // A loaded state or preset can change any value, and not every plugin
+  // rescans after a host-initiated load. The values-only rescan re-reads each
+  // one into its AU element, updates _isBypassed, and notifies the host; a set
+  // dropped by prepareParameterEventsForLoad() is corrected here too.
+  param_rescan(CLAP_PARAM_RESCAN_VALUES);
+}
+
 OSStatus WrapAsAUV2::SaveState(CFPropertyListRef *ptPList)
 {
   if (!ptPList) return kAudioUnitErr_InvalidParameter;
@@ -2381,6 +2441,7 @@ OSStatus WrapAsAUV2::SaveState(CFPropertyListRef *ptPList)
   else
   {
     Clap::StateMemento chunk;
+    drainParameterEvents();
     _plugin->_ext._state->save(_plugin->_plugin, chunk);
 
 #if DICTIONARY_STREAM_FORMAT_JUCE
@@ -2494,8 +2555,11 @@ OSStatus WrapAsAUV2::RestoreState(CFPropertyListRef plist)
       UInt8 *streamData = (UInt8 *)(CFDataGetBytePtr(juceData));
 
       chunk.setData(streamData, numBytes);
-      if (!_plugin->_ext._state->load(_plugin->_plugin, chunk))
-        return kAudioUnitErr_InvalidPropertyValue;
+      prepareParameterEventsForLoad();
+      const bool loaded = _plugin->_ext._state->load(_plugin->_plugin, chunk);
+      // Also after a refused load, as in NewFactoryPresetSet().
+      refreshParameterValuesAfterLoad();
+      if (!loaded) return kAudioUnitErr_InvalidPropertyValue;
     }
     return noErr;
   }
@@ -2512,8 +2576,11 @@ OSStatus WrapAsAUV2::RestoreState(CFPropertyListRef plist)
     {
       Clap::StateMemento chunk;
       chunk.setData(pData, lLen);
-      if (!_plugin->_ext._state->load(_plugin->_plugin, chunk))
-        return kAudioUnitErr_InvalidPropertyValue;
+      prepareParameterEventsForLoad();
+      const bool loaded = _plugin->_ext._state->load(_plugin->_plugin, chunk);
+      // Also after a refused load, as in NewFactoryPresetSet().
+      refreshParameterValuesAfterLoad();
+      if (!loaded) return kAudioUnitErr_InvalidPropertyValue;
     }
   }
   return noErr;

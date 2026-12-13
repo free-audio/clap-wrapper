@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <map>
 #include <mutex>
@@ -450,7 +451,7 @@ class WrapAsAUV2 : public ausdk::AUBase,
     ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
     if (_processAdapter)
     {
-      _processAdapter->addMIDIEvent(inStatus, inData1, inData2, inOffsetSampleFrame);
+      _processAdapter->addMIDIEvent(inStatus, inData1, inData2, inOffsetSampleFrame, true);
     }
     (void)strippedStatus;
     (void)channel;
@@ -476,7 +477,9 @@ class WrapAsAUV2 : public ausdk::AUBase,
     for (UInt32 p = 0; p < evtlist->numPackets; ++p)
     {
       // MusicDevice.h: each event's sample offset is inOffsetSampleFrame plus
-      // the packet's timeStamp (itself a sample offset within the render cycle)
+      // the packet's timeStamp (itself a sample offset within the render cycle).
+      // MusicDeviceMIDIEventList is not among the dual-scheduling calls, so this
+      // offset carries no IsScheduled bit and never makes an event live.
       const UInt32 offset = inOffsetSampleFrame + static_cast<UInt32>(pkt->timeStamp);
       for (UInt32 i = 0; i < pkt->wordCount;)
       {
@@ -501,7 +504,7 @@ class WrapAsAUV2 : public ausdk::AUBase,
             uint8_t bytes[3];
             if (ClapWrapper::detail::shared::midi2ChannelVoiceToMidi1(&pkt->words[i], bytes) > 0)
             {
-              _processAdapter->addMIDIEvent(bytes[0], bytes[1], bytes[2], offset);
+              _processAdapter->addMIDIEvent(bytes[0], bytes[1], bytes[2], offset, false);
             }
           }
         }
@@ -511,7 +514,7 @@ class WrapAsAUV2 : public ausdk::AUBase,
           const UInt32 status = (w0 >> 16) & 0xFFu;
           const UInt32 data1 = (w0 >> 8) & 0xFFu;
           const UInt32 data2 = w0 & 0xFFu;
-          _processAdapter->addMIDIEvent(status, data1, data2, offset);
+          _processAdapter->addMIDIEvent(status, data1, data2, offset, false);
         }
         else if (mt == 0x3u)
         {
@@ -562,9 +565,10 @@ class WrapAsAUV2 : public ausdk::AUBase,
 
     const int16_t channel = static_cast<int16_t>(inGroupID & 0x0F);
     const int32_t key = static_cast<int32_t>(inParams.mPitch + 0.5f) & 0x7F;  // nearest MIDI key
-    // Hand back a unique instance id that also embeds the key in its low 7 bits
-    // so StopNote (which only receives the id) can recover it without a table.
-    const int32_t note_id = ((_noteInstanceCounter++ & 0x7FFF) << 7) | key;
+    // AU reserves zero as a note token. Use a positive serial even for key zero.
+    // ProcessAdapter::stopNote recovers the key from the low 7 bits.
+    const int32_t serial = (_noteInstanceCounter++ & 0x7FFF) + 1;
+    const int32_t note_id = (serial << 7) | key;
     *outNoteInstanceID = note_id;
 
     _processAdapter->startNote(note_id, channel, inParams.mPitch, inParams.mVelocity,
@@ -884,6 +888,16 @@ class WrapAsAUV2 : public ausdk::AUBase,
   // parameter-only round trip on the deactivated-case adapter, for when no render
   // is running to carry the events. Only legal while the CLAP is deactivated.
   void flushParameters();
+  // onIdle()'s stopped-host test; callers hold the AU mutex onIdle() runs under
+  bool hostIsRendering() const;
+  // delivers the queued parameter sets to the plugin unless a render is about to; main thread
+  void drainParameterEvents();
+  // before a state or preset load: delivers the queued parameter sets, or drops
+  // them while the host renders; main thread
+  void prepareParameterEventsForLoad();
+  // after a state or preset load: re-reads every value into the AU elements and
+  // tells the host; main thread
+  void refreshParameterValuesAfterLoad();
   // the AU-level half of the teardown, which an internal restart must not do
   void releaseHostMIDIOutput();
   bool IsBypassEffect()
@@ -1086,8 +1100,9 @@ class WrapAsAUV2 : public ausdk::AUBase,
   // has carried the plugin's events since it last looked. See onIdle().
   std::atomic_bool _renderedSinceIdle = false;
   // consecutive idle ticks that saw no render, saturating at the point where the
-  // idle tick takes over the flushing. Only onIdle() touches it.
-  uint32_t _idleTicksSinceRender = 0;
+  // idle tick takes over the flushing; a new instance has seen none. Only onIdle()
+  // writes it, and its readers hold the AU mutex onIdle() runs under.
+  uint32_t _idleTicksSinceRender = std::numeric_limits<uint32_t>::max();
   // how many of those ticks make a stopped host, sized from the block period in
   // activateCLAP(). See onIdle().
   static constexpr double kIdleTickMs = 10.0;

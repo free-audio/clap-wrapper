@@ -53,11 +53,25 @@ bool StandaloneHost::takeDriverReset()
 {
   if (!driverResetRequested) return false;
 
-  // the backend closes it from its own thread, which may not have got there yet
-  if (audioBackend && audioBackend->isOpen()) return false;
+  if (audioBackend && audioBackend->isOpen())
+  {
+    // a backend that closes it from its own thread (RtAudio) may not have got there yet
+    if (audioBackend->closesStreamOnReset()) return false;
+
+    // the others leave it to this, here on the main thread
+    stopAudioThread();
+    deactivatePlugin();
+  }
 
   driverResetRequested = false;
   return true;
+}
+
+void StandaloneHost::reopenLater()
+{
+  reopenPending = true;
+  reopenTries = 0;
+  nextReopen = std::chrono::steady_clock::now() + std::chrono::seconds(1);
 }
 
 void StandaloneHost::guaranteeAudioBackend()
@@ -111,6 +125,14 @@ void StandaloneHost::setAudioApi(const std::string &apiId)
         streamStoppedPending = true;
         break;
       }
+      case AudioBackendEvent::StreamGivenUp:
+      {
+        LOGINFO("[ERROR] The audio stream stopped for good: '{}'", message);
+        std::lock_guard<std::mutex> guard(streamStoppedLock);
+        streamStoppedMessage = message;
+        streamGivenUpPending = true;
+        break;
+      }
       case AudioBackendEvent::RateChanged:
       {
         LOGINFO("[WARNING] {}", message);
@@ -153,6 +175,8 @@ bool StandaloneHost::reopenStream(int32_t sampleRate)
                        audioOutputDevice, deviceOutputChannels, audioOutputUsed && numAudioOutputs > 0,
                        sampleRate);
   }
+  // startAudioThreadOn cleared it: a stream that did not open is still to be opened
+  if (!isAudioRunning()) reopenPending = true;
   return isAudioRunning();
 }
 
@@ -161,7 +185,8 @@ void StandaloneHost::pollAudioEvents()
   using namespace std::chrono_literals;
 
   const bool rateChanged{rateChangedPending.exchange(false)};
-  if (streamStoppedPending.exchange(false) || rateChanged)
+  const bool givenUp{streamGivenUpPending.exchange(false)};
+  if (streamStoppedPending.exchange(false) || rateChanged || givenUp)
   {
     std::string message;
     {
@@ -177,7 +202,8 @@ void StandaloneHost::pollAudioEvents()
     currentInputChannels = 0;
     currentOutputChannels = 0;
     lastAudioError = message;
-    reopenPending = wasActive;
+    // a stream given up stays closed: opening it again is the user's to do
+    reopenPending = wasActive && !givenUp;
     reopenTries = 0;
     nextReopen = std::chrono::steady_clock::now() + 1s;
 
@@ -197,7 +223,7 @@ void StandaloneHost::pollAudioEvents()
       LOGINFO("{}; opening the stream again at {} Hz", message, rate);
       reopenPending = !reopenStream(rate);
     }
-    if (reopenPending && displayAudioError && !message.empty()) displayAudioError(message);
+    if ((reopenPending || givenUp) && displayAudioError && !message.empty()) displayAudioError(message);
   }
 
   // several in a row are one: the list is made again once, here
@@ -209,7 +235,16 @@ void StandaloneHost::pollAudioEvents()
   if (reopenPending && !isAudioRunning() &&
       (devicesChanged || (reopenTries < 5 && std::chrono::steady_clock::now() >= nextReopen)))
   {
-    if (!devicesChanged) ++reopenTries;
+    // a device just plugged in may take a while to deliver: tried again as often as at first
+    if (devicesChanged)
+      reopenTries = 0;
+    else
+    {
+      ++reopenTries;
+      // what a device reported may have changed since without a word (one that came back
+      // with no channels at first): listed again for each try
+      refreshDeviceList();
+    }
     nextReopen = std::chrono::steady_clock::now() + std::chrono::seconds(1 << std::min(reopenTries, 4));
     if (reopenStream(currentSampleRate))
     {
@@ -312,6 +347,11 @@ uint32_t StandaloneHost::mainBusChannels(bool input) const
 std::vector<AudioChannelChoice> StandaloneHost::getChannelChoices(const std::string &deviceId,
                                                                   bool input)
 {
+  // its channels are what the choices are made of. quietly: a device that cannot be
+  // described has none to offer, and opening it says why
+  std::string error;
+  describeAudioDevice(deviceId, error);
+
   const auto *device{findDevice(deviceId)};
   if (!device) return {};
   return channelChoices(*device, input, mainBusChannels(input));
@@ -479,12 +519,31 @@ std::string StandaloneHost::deviceName(const std::string &id)
   return device ? device->name : std::string{};
 }
 
+bool StandaloneHost::describeAudioDevice(const std::string &id, std::string &error)
+{
+  const auto *device{findDevice(id)};
+  if (!device)
+  {
+    error = "The audio device '" + id + "' is not present";
+    return false;
+  }
+  if (device->described) return true;
+  if (!device->unavailableReason.empty())
+  {
+    error = device->name + " cannot be used: " + device->unavailableReason;
+    return false;
+  }
+  return audioBackend->describeDevice(id, error);
+}
+
 std::vector<AudioDevice> StandaloneHost::getInputAudioDevices()
 {
   std::vector<AudioDevice> res;
+  // with those not described yet, which may have inputs, and those that cannot be chosen,
+  // which a menu shows with the reason
   for (const auto &device : deviceList())
   {
-    if (device.inputChannels > 0) res.push_back(device);
+    if (device.inputChannels > 0 || !device.described) res.push_back(device);
   }
   return res;
 }
@@ -494,7 +553,7 @@ std::vector<AudioDevice> StandaloneHost::getOutputAudioDevices()
   std::vector<AudioDevice> res;
   for (const auto &device : deviceList())
   {
-    if (device.outputChannels > 0) res.push_back(device);
+    if (device.outputChannels > 0 || !device.described) res.push_back(device);
   }
   return res;
 }
@@ -608,6 +667,19 @@ void StandaloneHost::startAudioThreadOnImpl(const std::string &inputDevice, uint
   audioInputUsed = useInput;
   audioOutputDevice = outputDevice;
   audioOutputUsed = useOutput;
+
+  // a device listed without its channels and rates (an ASIO driver) is asked for them
+  // first: what follows is made of them. one that cannot be is an error, not a fallback
+  for (const auto &[id, used] : {std::pair{outputDevice, useOutput}, std::pair{inputDevice, useInput}})
+  {
+    std::string error;
+    if (used && isKnownDevice(id) && !describeAudioDevice(id, error))
+    {
+      LOGINFO("[ERROR] '{}'", error);
+      lastAudioError = error;
+      return;
+    }
+  }
 
   // Drop the side we cannot open rather than failing the whole stream: a box with no
   // capture device at all is an entirely ordinary machine.
@@ -758,11 +830,23 @@ bool StandaloneHost::quiesceProcessing()
   }
 
   // Wait for the callback to tell us it has seen the flag. A block can legitimately
-  // take a while at large buffer sizes, but two seconds means it is never coming.
-  using namespace std::chrono_literals;
-  for (auto i = 0; i < 2000 && !finishedRunning; ++i)
+  // take a while at large buffer sizes, but two seconds means it is never coming, and
+  // no callback for a quarter of one means the stream stopped (a driver that asked for
+  // a reset). Against the clock: a 1 ms sleep can last a scheduler tick (15.6 ms on Windows).
+  using namespace std::chrono;
+  const auto deadline{steady_clock::now() + 2s};
+  auto calls{processCalls.load()};
+  auto lastCall{steady_clock::now()};
+  while (!finishedRunning)
   {
+    const auto now{steady_clock::now()};
+    if (now >= deadline || now - lastCall > 250ms) break;
     std::this_thread::sleep_for(1ms);
+    if (processCalls.load() != calls)
+    {
+      calls = processCalls.load();
+      lastCall = steady_clock::now();
+    }
   }
 
   return finishedRunning;

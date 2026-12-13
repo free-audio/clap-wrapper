@@ -58,74 +58,92 @@ uint32_t AAXIDfromString(const std::string &str)
   return AAXIDfromString(str.c_str());
 }
 
-std::vector<std::string> generateShortStrings(const std::string &input)
+namespace
+{
+// A word split into its UTF-8 characters, so that shortening never cuts one in half. A
+// malformed sequence is kept byte by byte rather than swallowing what follows it.
+std::vector<std::string> utf8Characters(const std::string &word)
 {
   std::vector<std::string> result;
+  size_t i = 0;
+  while (i < word.size())
+  {
+    const auto lead = static_cast<unsigned char>(word[i]);
+    size_t len = lead < 0xC0 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : lead < 0xF8 ? 4 : 1;
+    for (size_t k = 1; k < len; ++k)
+    {
+      if (i + k >= word.size() || (static_cast<unsigned char>(word[i + k]) & 0xC0) != 0x80)
+      {
+        len = 1;
+        break;
+      }
+    }
+    result.push_back(word.substr(i, len));
+    i += len;
+  }
+  return result;
+}
+}  // namespace
 
-  // Original String
-  result.push_back(input);
-
-  // Removing Spaces
-  std::string noSpaces = input;
-  noSpaces.erase(std::remove(noSpaces.begin(), noSpaces.end(), ' '), noSpaces.end());
-  result.push_back(noSpaces);
-
+// The name and shorter variants of it, longest first: a host asks for names of 31 down to a
+// few characters, so the last ones are 4, 3, 2 and 1 characters long (fewer for fewer words).
+std::vector<std::string> generateShortStrings(const std::string &input)
+{
+  std::vector<std::vector<std::string>> words;
   std::istringstream iss(input);
   std::string word;
-  std::string camelCase;
-
-  std::string threeword;
   while (iss >> word)
   {
-    threeword += word[0];
-    if (word.length() > 1)
-    {
-      threeword += word[1];
-    }
-    if (word.length() > 2)
-    {
-      threeword += word[2];
-    }
+    words.push_back(utf8Characters(word));
   }
-  result.push_back(threeword);
 
-  // Only the first and last characters of a word
+  // the first n characters of each word
+  auto firstOfEach = [&words](size_t n)
+  {
+    std::string r;
+    for (const auto &w : words)
+    {
+      for (size_t i = 0; i < n && i < w.size(); ++i) r += w[i];
+    }
+    return r;
+  };
+
+  std::vector<std::string> variants;
+  variants.push_back(input);
+  variants.push_back(firstOfEach(SIZE_MAX));  // without spaces
+  variants.push_back(firstOfEach(3));
+
+  // only the first and last characters of a word
   std::string firstLast;
-  iss.clear();
-  iss.str(input);
-  while (iss >> word)
+  for (const auto &w : words)
   {
-    firstLast += word[0];
-    if (word.length() > 1)
+    firstLast += w.front();
+    if (w.size() > 1) firstLast += w.back();
+  }
+  variants.push_back(firstLast);
+
+  // the initials, then as many of them as fit into 4, 3, 2 and 1 characters
+  for (size_t n = std::min<size_t>(words.size(), 4); n > 0; --n)
+  {
+    std::string initials;
+    for (size_t i = 0; i < n; ++i) initials += words[i].front();
+    variants.push_back(initials);
+  }
+  variants.push_back(firstOfEach(1));
+
+  std::vector<std::string> result;
+  for (auto &v : variants)
+  {
+    if (!v.empty() && std::find(result.begin(), result.end(), v) == result.end())
     {
-      firstLast += word[word.length() - 1];
+      result.push_back(v);
     }
   }
-  result.push_back(firstLast);
+  if (result.empty()) result.push_back(input);
 
-  // Only the first characters of a word
-  std::string initials;
-  iss.clear();
-  iss.str(input);
-  while (iss >> word)
-  {
-    initials += word[0];
-  }
-  result.push_back(initials);
-
-  // if there is no two character short string, make one
-  if (result.back().length() > 2)
-  {
-    iss.clear();
-    iss.str(input);
-    iss >> word;
-    firstLast += word[0];
-    if (word.length() > 1)
-    {
-      firstLast += word[1];
-    }
-  }
-
+  // longest first, so a caller can walk back from the shortest to the longest that fits
+  std::stable_sort(result.begin(), result.end(),
+                   [](const std::string &a, const std::string &b) { return a.size() > b.size(); });
   return result;
 }
 

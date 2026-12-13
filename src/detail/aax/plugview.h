@@ -14,6 +14,9 @@ class Wrapped_AAX_GUI : public AAX_CEffectGUI
   ~Wrapped_AAX_GUI() AAX_OVERRIDE;
 
   bool setWindowSize(uint32_t width, uint32_t height);
+  // The plugin goes before this view: its GUI is destroyed now, and the host's container
+  // stays empty until the host deletes it.
+  void releasePluginGui();
 
  protected:
   // AAX_CEffectGUI

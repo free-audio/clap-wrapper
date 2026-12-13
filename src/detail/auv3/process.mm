@@ -985,6 +985,18 @@ void ProcessAdapter::queueParameterChange(clap_id paramId, double value)
   _hostParamChangesCount.fetch_add(1);
 }
 
+uint32_t ProcessAdapter::dropQueuedParameterChanges()
+{
+  uint32_t dropped = 0;
+  QueuedParamChange qpc;
+  while (_hostParamChanges.pop(qpc))
+  {
+    _hostParamChangesCount.fetch_sub(1);
+    ++dropped;
+  }
+  return dropped;
+}
+
 // See the declaration. This is the same top-of-cycle drain process() does, minus
 // the audio: a host that has allocated render resources but paused the render
 // (Audio Hijack with the block switched off, REAPER with the track idle) still

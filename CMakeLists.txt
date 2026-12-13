@@ -26,6 +26,9 @@
 # RTAUDIO_SDK_ROOT    The location of RtAudio (directory name 'rtaudio');
 #                     only needed for standalone builds on Linux, with
 #                     CLAP_WRAPPER_STANDALONE_RTAUDIO, or for ASIO on Windows
+#                     without CLAP_WRAPPER_ASIO_SDK_ROOT (its headers only)
+# CLAP_WRAPPER_ASIO_SDK_ROOT  The ASIO SDK, for the standalone's ASIO backend on
+#                     Windows; only its headers are used
 # RTMIDI_SDK_ROOT     The location of RtMidi (directory name 'rtmidi');
 #                     only needed for standalone builds on Linux, or with
 #                     CLAP_WRAPPER_STANDALONE_RTAUDIO
@@ -75,6 +78,9 @@
 # CLAP_WRAPPER_STANDALONE_RTAUDIO  The standalone on RtAudio and RtMidi in place of
 #                                 CoreAudio/CoreMIDI (macOS) and WASAPI/WinMM (Windows).
 #                                 Defaults to OFF; Linux always uses them
+# CLAP_WRAPPER_STANDALONE_ASIO    ASIO next to WASAPI in the Windows standalone, on its
+#                                 own backend (RTAUDIO_API_ASIO does the same). Defaults to OFF
+# CLAP_WRAPPER_STANDALONE_ASIO_RTAUDIO  RtAudio's ASIO in place of that backend. Defaults to OFF
 # CLAP_WRAPPER_STANDALONE_X11_HIDE_STRIP  The Linux standalone without the strip above
 #                                 the plugin (Audio/MIDI settings button, audio status); the
 #                                 plugin opens the settings itself. Defaults to ON; OFF shows
