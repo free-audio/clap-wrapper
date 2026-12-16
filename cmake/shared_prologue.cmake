@@ -21,11 +21,18 @@ function(can_build_aax result)
         string(TOUPPER "${CMAKE_SYSTEM_PROCESSOR}" _processor)
         string(TOUPPER "${CMAKE_GENERATOR_PLATFORM}" _platform)
 
-        # Exclude Windows ARM
-        if (_processor MATCHES "^(ARM|ARM64|AARCH64)$")
+        # Exclude Windows ARM, ARM64EC included
+        if (_processor MATCHES "^(ARM|ARM64|ARM64EC|AARCH64)$")
             return()
         endif()
-        if (_platform MATCHES "^(ARM|ARM64|AARCH64)$")
+        if (_platform MATCHES "^(ARM|ARM64|ARM64EC|AARCH64)$")
+            return()
+        endif()
+        # AAX on Windows is x64 only. CMAKE_SYSTEM_PROCESSOR is the host's
+        # when not cross-compiling, and the generator platform is empty with
+        # Ninja, so also check what MSVC targets (x64, X86, ARM64, ARM64EC).
+        if (MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID
+            AND NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
             return()
         endif()
         # Exclude ClangCL
