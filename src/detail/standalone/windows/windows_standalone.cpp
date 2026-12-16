@@ -2179,6 +2179,18 @@ void Plugin::attach(std::shared_ptr<Clap::Plugin> clapPlugin)
     saveSettings();
   }
 
+  // before the gui exists: create, set_parent and show may already ask for a size
+  sah->onRequestResize = [this](uint32_t width, uint32_t height)
+  {
+    if (placement.showCmd != SW_MAXIMIZE && placement.showCmd != SW_SHOWMINIMIZED &&
+        !::IsIconic(hwnd.get()))
+    {
+      resizeOnWorkArea(width, height);
+    }
+
+    return true;
+  };
+
   if (plugin.gui)
   {
     if (plugin.gui->is_api_supported(plugin.plugin, CLAP_WINDOW_API_WIN32, false))
@@ -2234,17 +2246,6 @@ void Plugin::attach(std::shared_ptr<Clap::Plugin> clapPlugin)
     adjustSize(static_cast<uint32_t>(500 * scale), 0);
     toggleCentered(true);
   }
-
-  sah->onRequestResize = [this](uint32_t width, uint32_t height)
-  {
-    if (placement.showCmd != SW_MAXIMIZE && placement.showCmd != SW_SHOWMINIMIZED &&
-        !::IsIconic(hwnd.get()))
-    {
-      resizeOnWorkArea(width, height);
-    }
-
-    return true;
-  };
 
   startMIDI();
 
