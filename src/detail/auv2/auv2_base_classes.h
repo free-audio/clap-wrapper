@@ -564,7 +564,10 @@ class WrapAsAUV2 : public ausdk::AUBase,
     if (!_processAdapter) return kAudioUnitErr_Uninitialized;
 
     const int16_t channel = static_cast<int16_t>(inGroupID & 0x0F);
-    const int32_t key = static_cast<int32_t>(inParams.mPitch + 0.5f) & 0x7F;  // nearest MIDI key
+    // Saturate the rounded pitch at the top MIDI key. The adapter carries the remainder as tuning.
+    constexpr int32_t maxKey = 0x7F;
+    const int32_t roundedKey = static_cast<int32_t>(inParams.mPitch + 0.5f);
+    const int32_t key = roundedKey > maxKey ? maxKey : roundedKey & maxKey;
     // AU reserves zero as a note token. Use a positive serial even for key zero.
     // ProcessAdapter::stopNote recovers the key from the low 7 bits.
     const int32_t serial = (_noteInstanceCounter++ & 0x7FFF) + 1;

@@ -283,7 +283,7 @@ void expect(const CapturedEvent &event, uint16_t type, uint32_t frame, int32_t i
   throw std::runtime_error(actual);
 }
 
-void checkMusicDevice(AudioComponent component, CaptureEvents captureEvents)
+void checkKeyZero(AudioComponent component, CaptureEvents captureEvents)
 {
   auto *capture = captureEvents(CLAP_NOTE_DIALECT_CLAP);
   const Instance instance(component);
@@ -311,6 +311,60 @@ void checkMusicDevice(AudioComponent component, CaptureEvents captureEvents)
           "expected one release for the remaining same-key note");
   expect(capture->events[3], CLAP_EVENT_NOTE_OFF, 31, other, 0, 0, "second key-zero release");
 }
+
+void checkUpperPitch(AudioComponent component, CaptureEvents captureEvents)
+{
+  std::string failures;
+  const auto check = [&failures](const CapturedEvent &event, uint16_t type, uint32_t frame, int32_t id,
+                                 int16_t key, double value, const char *label)
+  {
+    try
+    {
+      expect(event, type, frame, id, key, value, label);
+    }
+    catch (const std::runtime_error &error)
+    {
+      failures += std::string("\n  ") + error.what();
+    }
+  };
+  for (const auto dialect : {CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI})
+  {
+    auto *capture = captureEvents(dialect);
+    const Instance instance(component);
+    const auto onsetEvents = dialect == CLAP_NOTE_DIALECT_CLAP ? 2U : 1U;
+    const auto control = instance.start(60.5F, 127.F);
+    instance.render();
+    require(capture->size == onsetEvents, "expected only the ordinary onset in its render block");
+
+    const auto top = instance.start(127.5F, 127.F);
+    instance.render(frames);
+    require(capture->size == 2 * onsetEvents, "expected only the upper onset in its render block");
+
+    instance.stop(top, 23);
+    instance.render(2 * frames);
+
+    require(!capture->invalid, "received an invalid input event");
+    const auto &events = capture->events;
+    if (dialect == CLAP_NOTE_DIALECT_CLAP)
+    {
+      require(capture->size == 5, "expected two typed onsets, two tuning expressions, and a release");
+      check(events[0], CLAP_EVENT_NOTE_ON, 0, control, 61, 1, "ordinary half semitone onset");
+      check(events[1], CLAP_EVENT_NOTE_EXPRESSION, 0, control, 61, -0.5,
+            "ordinary half semitone tuning");
+      check(events[2], CLAP_EVENT_NOTE_ON, 0, top, 127, 1, "upper pitch onset");
+      check(events[3], CLAP_EVENT_NOTE_EXPRESSION, 0, top, 127, 0.5, "upper pitch tuning");
+      check(events[4], CLAP_EVENT_NOTE_OFF, 23, top, 127, 0, "upper pitch release");
+    }
+    else
+    {
+      require(capture->size == 3, "expected two raw onsets and one release");
+      check(events[0], CLAP_EVENT_MIDI, 0, 0x97, 61, 127, "ordinary raw half semitone onset");
+      check(events[1], CLAP_EVENT_MIDI, 0, 0x97, 127, 127, "upper raw pitch onset");
+      check(events[2], CLAP_EVENT_MIDI, 23, 0x87, 127, 0, "upper raw pitch release");
+    }
+  }
+  require(failures.empty(), "wrong pitch event" + failures);
+}
 }  // namespace
 
 int main(int argc, char **argv)
@@ -324,14 +378,16 @@ try
   require(image != nullptr, "could not load the embedded CLAP");
   auto capture = reinterpret_cast<CaptureEvents>(dlsym(image, "musicdevice_capture"));
   require(capture != nullptr, "missing CLAP capture export");
-  checkMusicDevice(component, capture);
-  dlclose(image);
+  checkKeyZero(component, capture);
   std::puts("musicdevice-key-zero: passed");
+  checkUpperPitch(component, capture);
+  dlclose(image);
+  std::puts("musicdevice-upper-pitch: passed");
   return 0;
 }
 catch (const std::exception &error)
 {
-  std::fprintf(stderr, "musicdevice-key-zero: %s\n", error.what());
+  std::fprintf(stderr, "musicdevice: %s\n", error.what());
   return 1;
 }
 #endif
