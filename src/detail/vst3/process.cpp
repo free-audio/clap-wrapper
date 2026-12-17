@@ -250,10 +250,29 @@ void ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
       if ((_vstdata->processContext->state & Vst::ProcessContext::kTempoValid) && _transport.tempo > 0)
       {
         // VST3 gives the cycle in quarter notes only; derive seconds at the current tempo
-        _transport.loop_start_seconds =
-            doubleToSecTime(_vstdata->processContext->cycleStartMusic * 60.0 / _transport.tempo);
-        _transport.loop_end_seconds =
-            doubleToSecTime(_vstdata->processContext->cycleEndMusic * 60.0 / _transport.tempo);
+        if ((_vstdata->processContext->state & Vst::ProcessContext::kProjectTimeMusicValid))
+        {
+          // anchor on the playhead, so the seconds are exact at the playhead and consistent with
+          // song_pos_seconds even under a tempo map
+          const double song_pos_secs =
+              _vstdata->processContext->projectTimeSamples / _vstdata->processContext->sampleRate;
+          _transport.loop_start_seconds = doubleToSecTime(
+              song_pos_secs +
+              (_vstdata->processContext->cycleStartMusic - _vstdata->processContext->projectTimeMusic) * 60.0 /
+                  _transport.tempo);
+          _transport.loop_end_seconds = doubleToSecTime(
+              song_pos_secs +
+              (_vstdata->processContext->cycleEndMusic - _vstdata->processContext->projectTimeMusic) * 60.0 /
+                  _transport.tempo);
+        }
+        else
+        {
+          // no music position to anchor on: assumes a constant tempo from position 0
+          _transport.loop_start_seconds =
+              doubleToSecTime(_vstdata->processContext->cycleStartMusic * 60.0 / _transport.tempo);
+          _transport.loop_end_seconds =
+              doubleToSecTime(_vstdata->processContext->cycleEndMusic * 60.0 / _transport.tempo);
+        }
       }
     }
 
