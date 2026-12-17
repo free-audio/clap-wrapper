@@ -26,6 +26,7 @@
 
 #include "detail/clap/fsutil.h"
 #include "clapwrapper/standalone_features.h"
+#include "clapwrapper/audio_workgroup.h"
 #include <clap/ext/draft/gain-adjustment-metering.h>
 
 namespace Clap
@@ -82,6 +83,18 @@ class IHost
 
   // CLAP_WRAPPER_STANDALONE_FEATURES; only the standalone answers
   virtual const clap_wrapper_standalone_features_t *standalone_features()
+  {
+    return nullptr;
+  }
+
+  // CLAP_WRAPPER_HOST_AUDIO_WORKGROUP; offered only by wrappers that learn the
+  // workgroup of the thread rendering the plugin (AUv2)
+  virtual bool offers_audio_workgroup() const
+  {
+    return false;
+  }
+  // [audio-thread]
+  virtual void *audio_workgroup()
   {
     return nullptr;
   }
@@ -313,6 +326,14 @@ class Plugin
   const clap_wrapper_standalone_features_t *standalone_features()
   {
     return _parentHost->standalone_features();
+  }
+  bool offers_audio_workgroup() const
+  {
+    return _parentHost->offers_audio_workgroup();
+  }
+  void *audio_workgroup()
+  {
+    return _parentHost->audio_workgroup();
   }
 
   // clap_timer support

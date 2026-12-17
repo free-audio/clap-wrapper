@@ -233,8 +233,36 @@ WrapAsAUV2::~WrapAsAUV2()
     _plugin->terminate();
     _plugin.reset();
   }
+  // the plugin has left the workgroups it joined (see audio_workgroup.h)
+  if (_renderContextObserver) Block_release(_renderContextObserver);
+  _renderContextObserver = nullptr;
+  for (size_t i = 0; i < _heldWorkgroupCount; ++i) os_release(_heldWorkgroups[i]);
+  _heldWorkgroupCount = 0;
   // AUBase must not retain a pointer to a member-owned lock during base destruction.
   SetMutex(nullptr);
+}
+
+// render thread, called by the system through the render context observer
+void WrapAsAUV2::observeRenderContext(void *workgroup)
+{
+  if (workgroup)
+  {
+    bool held = false;
+    for (size_t i = 0; i < _heldWorkgroupCount; ++i) held = held || _heldWorkgroups[i] == workgroup;
+    if (!held)
+    {
+      // a host that keeps moving the instance between more workgroups than this
+      // holds gets "none" for the rest, rather than one that might be freed
+      if (_heldWorkgroupCount == _heldWorkgroups.size())
+        workgroup = nullptr;
+      else
+      {
+        os_retain(workgroup);
+        _heldWorkgroups[_heldWorkgroupCount++] = workgroup;
+      }
+    }
+  }
+  _renderWorkgroup.store(workgroup, std::memory_order_release);
 }
 
 // the very very reduced state machine
@@ -1132,7 +1160,12 @@ OSStatus WrapAsAUV2::GetPropertyInfo(AudioUnitPropertyID inID, AudioUnitScope in
         break;
 #endif
 
-        // custom
+      case kAudioUnitProperty_RenderContextObserver:
+        outWritable = false;
+        outDataSize = sizeof(AURenderContextObserver);
+        return noErr;
+
+      // custom
       case kAudioUnitProperty_ClapWrapper_UIConnection_id:
         outWritable = false;
         outDataSize = sizeof(free_audio::auv2_wrapper::ui_connection);
@@ -1190,6 +1223,18 @@ OSStatus WrapAsAUV2::GetProperty(AudioUnitPropertyID inID, AudioUnitScope inScop
         //    case kAudioUnitProperty_InPlaceProcessing:
         //      *static_cast<UInt32*>(outData) = (mProcessesInPlace ? 1 : 0); // NOLINT
         //      return noErr;
+      case kAudioUnitProperty_RenderContextObserver:
+        // The block is for the system alone: it calls it on the render thread
+        // when the thread's render context changes. It stays ours until the
+        // instance is destroyed.
+        if (!_renderContextObserver)
+        {
+          _renderContextObserver = Block_copy(^(const AudioUnitRenderContext *context) {
+            observeRenderContext(context ? context->workgroup : nullptr);
+          });
+        }
+        *static_cast<AURenderContextObserver *>(outData) = _renderContextObserver;
+        return noErr;
       case kAudioUnitProperty_ClapWrapper_UIConnection_id:
         _uiconn._plugin = _plugin.get();
         _uiconn._mainThreadMutex = _mainThreadMutex;

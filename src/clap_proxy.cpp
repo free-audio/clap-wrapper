@@ -149,6 +149,9 @@ const clap_wrapper_host_information_t wrapper_host_information = {
     [](const clap_host_t *host) -> const char * { return self(host)->wrapper_flavor(); },
     [](const clap_host_t *host) -> const char * { return self(host)->underlying_host_name(); }};
 
+const clap_wrapper_host_audio_workgroup_t audio_workgroup = {[](const clap_host_t *host) -> void *
+                                                             { return self(host)->audio_workgroup(); }};
+
 const clap_host_preset_load_t preset_load = {
     /* on_error */
     [](const clap_host_t *host, uint32_t location_kind, const char *location, const char *load_key,
@@ -607,6 +610,8 @@ const void *Plugin::clapExtension(const clap_host *host, const char *extension)
   if (!strcmp(extension, CLAP_WRAPPER_HOST_INFORMATION)) return &HostExt::wrapper_host_information;
   if (!strcmp(extension, CLAP_WRAPPER_STANDALONE_FEATURES))
     return HostExt::self(host)->standalone_features();
+  if (!strcmp(extension, CLAP_WRAPPER_HOST_AUDIO_WORKGROUP))
+    return HostExt::self(host)->offers_audio_workgroup() ? &HostExt::audio_workgroup : nullptr;
 
 #if LIN
   if (!strcmp(extension, CLAP_EXT_POSIX_FD_SUPPORT)) return &HostExt::hostposixfd;
