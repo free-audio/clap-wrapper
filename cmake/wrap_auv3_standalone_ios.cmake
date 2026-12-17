@@ -263,16 +263,17 @@ function(target_add_auv3_standalone_ios_wrapper)
     endif()
 
     # --- App icon / launch screen ---
-    # The asset catalog is added as a Resource of the host target; Xcode's
+    # The asset catalog is added as a resource of both targets. Xcode's
     # asset-catalog compiler runs actool on it and injects the right
     # CFBundleIcons / CFBundleIcons~ipad keys at build time, so no plist
     # substitution is needed for the icon. The launch screen is plist-side
     # only (UILaunchScreen → UIImageName is computed above).
     if (DEFINED AUSAIOS_ICON_ASSET_CATALOG AND NOT "${AUSAIOS_ICON_ASSET_CATALOG}" STREQUAL "")
         target_sources(${AUSAIOS_TARGET} PRIVATE "${AUSAIOS_ICON_ASSET_CATALOG}")
+        target_sources(${AUSAIOS_AUV3_TARGET} PRIVATE "${AUSAIOS_ICON_ASSET_CATALOG}")
         set_source_files_properties("${AUSAIOS_ICON_ASSET_CATALOG}" PROPERTIES
                 MACOSX_PACKAGE_LOCATION Resources)
-        set_target_properties(${AUSAIOS_TARGET} PROPERTIES
+        set_target_properties(${AUSAIOS_TARGET} ${AUSAIOS_AUV3_TARGET} PROPERTIES
                 XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME "${AUSAIOS_APP_ICON_NAME}")
     endif()
 
