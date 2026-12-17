@@ -375,6 +375,31 @@ void restoreUninitialized(AudioComponent component, CFPropertyListRef state, Obs
   requireValue(observed->value, 0.25, "uninitialized: plugin value after restore");
   requireValue(instance.get(), 0.25, "uninitialized: AU parameter after restore");
 }
+
+// The plugin refuses the state: the host gets an error, and the set dropped for
+// the load does not stay in the AU element.
+void restoreRefusedWhileRendering(AudioComponent component, CFPropertyListRef state, Observed *observed)
+{
+  Instance instance(component);
+  instance.render();
+  *observed = {0.5, 0};
+
+  auto refused = CFDictionaryCreateMutableCopy(nullptr, 0, static_cast<CFDictionaryRef>(state));
+  const UInt8 tooShort = 0;
+  auto data = CFDataCreate(nullptr, &tooShort, 1);
+  CFDictionarySetValue(refused, CFSTR(kAUPresetDataKey), data);
+  CFRelease(data);
+
+  instance.set(0.75);
+  const auto result = AudioUnitSetProperty(instance.unit, kAudioUnitProperty_ClassInfo,
+                                           kAudioUnitScope_Global, 0, &refused, sizeof(refused));
+  CFRelease(refused);
+  require(result == kAudioUnitErr_InvalidPropertyValue,
+          "refused: set ClassInfo returned " + std::to_string(result));
+  requireValue(instance.get(), 0.5, "refused: AU parameter after restore");
+  instance.render();
+  requireValue(observed->value, 0.5, "refused: plugin value after restore");
+}
 }  // namespace
 
 int main(int argc, char **argv)
@@ -394,6 +419,7 @@ try
   restoreWhileRendering(component, state, observed);
   restoreWhileStopped(component, state, observed);
   restoreUninitialized(component, state, observed);
+  restoreRefusedWhileRendering(component, state, observed);
   CFRelease(state);
 
   dlclose(image);

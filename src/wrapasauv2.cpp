@@ -2556,8 +2556,10 @@ OSStatus WrapAsAUV2::RestoreState(CFPropertyListRef plist)
 
       chunk.setData(streamData, numBytes);
       prepareParameterEventsForLoad();
-      _plugin->_ext._state->load(_plugin->_plugin, chunk);
+      const bool loaded = _plugin->_ext._state->load(_plugin->_plugin, chunk);
+      // Also after a refused load, as in NewFactoryPresetSet().
       refreshParameterValuesAfterLoad();
+      if (!loaded) return kAudioUnitErr_InvalidPropertyValue;
     }
     return noErr;
   }
@@ -2575,8 +2577,10 @@ OSStatus WrapAsAUV2::RestoreState(CFPropertyListRef plist)
       Clap::StateMemento chunk;
       chunk.setData(pData, lLen);
       prepareParameterEventsForLoad();
-      _plugin->_ext._state->load(_plugin->_plugin, chunk);
+      const bool loaded = _plugin->_ext._state->load(_plugin->_plugin, chunk);
+      // Also after a refused load, as in NewFactoryPresetSet().
       refreshParameterValuesAfterLoad();
+      if (!loaded) return kAudioUnitErr_InvalidPropertyValue;
     }
   }
   return noErr;
