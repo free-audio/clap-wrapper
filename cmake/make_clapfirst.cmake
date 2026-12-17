@@ -68,7 +68,10 @@ function(make_clapfirst_plugins)
             STANDALONE_CONFIGURATIONS # standalone configuration. This is a list of target names and clap ids
             STANDALONE_URL_SCHEMES # url schemes a link opens every standalone with (URL_SCHEMES)
     )
-    cmake_parse_arguments(C1ST "" "${oneValueArgs}" "${multiValueArgs}" ${ARGN} )
+    set(options
+            STANDALONE_NO_MICROPHONE # macOS: no microphone usage text in the standalones (NO_MICROPHONE)
+    )
+    cmake_parse_arguments(C1ST "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN} )
 
     if (DEFINED C1ST_COPY_AFTER_BUILD)
         set(CLAP_WRAPPER_COPY_AFTER_BUILD ${C1ST_COPY_AFTER_BUILD})
@@ -402,6 +405,10 @@ function(make_clapfirst_plugins)
                 add_executable(${SATARG})
                 target_sources(${SATARG} PRIVATE ${C1ST_ENTRY_SOURCE})
                 target_link_libraries(${SATARG} PRIVATE ${C1ST_IMPL_TARGET})
+                set(sa_no_microphone "")
+                if (C1ST_STANDALONE_NO_MICROPHONE)
+                    set(sa_no_microphone NO_MICROPHONE)
+                endif()
                 target_add_standalone_wrapper(TARGET ${SATARG}
                         OUTPUT_NAME "${saname}"
                         STATICALLY_LINKED_CLAP_ENTRY TRUE
@@ -417,6 +424,7 @@ function(make_clapfirst_plugins)
                         BACKGROUND_COLOR "${C1ST_STANDALONE_BACKGROUND_COLOR}"
                         SPLASH_IMAGE "${C1ST_STANDALONE_SPLASH_IMAGE}"
                         SPLASH_IMAGE_SCALE "${C1ST_STANDALONE_SPLASH_IMAGE_SCALE}"
+                        ${sa_no_microphone}
                 )
                 if (DEFINED C1ST_ASSET_OUTPUT_DIRECTORY)
                     if (NOT WIN32)
