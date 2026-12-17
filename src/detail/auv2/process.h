@@ -115,16 +115,16 @@ class ProcessAdapter
 
   // interface for AUv2 wrapper:
   // offsetHasSchedulingBit: inOffsetSampleFrame comes from an entry point whose
-  // offset carries the dual-scheduling IsScheduled bit (MusicDeviceMIDIEvent).
-  // False for MIDIEventList, where the bit has no defined meaning.
+  // offset carries the dual-scheduling IsScheduled bit (MusicDeviceMIDIEvent,
+  // MusicDeviceMIDIEventList). False where the host gives no offset to carry it
+  // (MusicDeviceSysEx).
   void addMIDIEvent(UInt32 inStatus, UInt32 inData1, UInt32 inData2, UInt32 inOffsetSampleFrame,
                     bool offsetHasSchedulingBit);
-  // a single MIDI 2.0 Universal MIDI Packet message (1..4 words) forwarded raw.
-  // Only reached from MIDIEventList, so its offset never carries the IsScheduled bit.
-  void addMIDI2Event(const uint32_t *words, uint32_t nWords, UInt32 inOffsetSampleFrame);
-  // Reached from MIDIEventList and MusicDeviceSysEx, neither of which carries
-  // the IsScheduled bit.
-  void addSysExEvent(const uint8_t *data, uint32_t length, UInt32 inOffsetSampleFrame);
+  // a single MIDI 2.0 Universal MIDI Packet message (1..4 words) forwarded raw
+  void addMIDI2Event(const uint32_t *words, uint32_t nWords, UInt32 inOffsetSampleFrame,
+                     bool offsetHasSchedulingBit);
+  void addSysExEvent(const uint8_t *data, uint32_t length, UInt32 inOffsetSampleFrame,
+                     bool offsetHasSchedulingBit);
   // MusicDevice extended-note API. note_id doubles as the AU NoteInstanceID and
   // embeds the MIDI key in its low 7 bits; pitch may be fractional.
   void startNote(int32_t note_id, int16_t channel, float pitch, float velocity,

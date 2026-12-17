@@ -478,9 +478,14 @@ class WrapAsAUV2 : public ausdk::AUBase,
     {
       // MusicDevice.h: each event's sample offset is inOffsetSampleFrame plus
       // the packet's timeStamp (itself a sample offset within the render cycle).
-      // MusicDeviceMIDIEventList is not among the dual-scheduling calls, so this
-      // offset carries no IsScheduled bit and never makes an event live.
-      const UInt32 offset = inOffsetSampleFrame + static_cast<UInt32>(pkt->timeStamp);
+      // AudioUnitProperties.h does not list MusicDeviceMIDIEventList among the
+      // dual-scheduling calls, but hosts set the IsScheduled bit in its
+      // inOffsetSampleFrame all the same. Keep the bit apart from the sum, so a
+      // timeStamp out of range can neither set nor clear it.
+      const UInt32 frames = ((inOffsetSampleFrame & kMusicDeviceSampleFrameMask_SampleOffset) +
+                             static_cast<UInt32>(pkt->timeStamp)) &
+                            kMusicDeviceSampleFrameMask_SampleOffset;
+      const UInt32 offset = frames | (inOffsetSampleFrame & kMusicDeviceSampleFrameMask_IsScheduled);
       for (UInt32 i = 0; i < pkt->wordCount;)
       {
         const uint32_t w0 = pkt->words[i];
@@ -493,7 +498,7 @@ class WrapAsAUV2 : public ausdk::AUBase,
           if (_midi_understands_midi2)
           {
             // MIDI 2.0 channel voice message, forwarded raw
-            _processAdapter->addMIDI2Event(&pkt->words[i], nWords, offset);
+            _processAdapter->addMIDI2Event(&pkt->words[i], nWords, offset, true);
           }
           else
           {
@@ -504,7 +509,7 @@ class WrapAsAUV2 : public ausdk::AUBase,
             uint8_t bytes[3];
             if (ClapWrapper::detail::shared::midi2ChannelVoiceToMidi1(&pkt->words[i], bytes) > 0)
             {
-              _processAdapter->addMIDIEvent(bytes[0], bytes[1], bytes[2], offset, false);
+              _processAdapter->addMIDIEvent(bytes[0], bytes[1], bytes[2], offset, true);
             }
           }
         }
@@ -514,7 +519,7 @@ class WrapAsAUV2 : public ausdk::AUBase,
           const UInt32 status = (w0 >> 16) & 0xFFu;
           const UInt32 data1 = (w0 >> 8) & 0xFFu;
           const UInt32 data2 = w0 & 0xFFu;
-          _processAdapter->addMIDIEvent(status, data1, data2, offset, false);
+          _processAdapter->addMIDIEvent(status, data1, data2, offset, true);
         }
         else if (mt == 0x3u)
         {
@@ -539,7 +544,7 @@ class WrapAsAUV2 : public ausdk::AUBase,
     if (_sysexReassembler.feed(w0, w1))
     {
       const auto &msg = _sysexReassembler.framedMessage();
-      _processAdapter->addSysExEvent(msg.data(), static_cast<uint32_t>(msg.size()), offset);
+      _processAdapter->addSysExEvent(msg.data(), static_cast<uint32_t>(msg.size()), offset, true);
     }
   }
 #endif
@@ -550,7 +555,7 @@ class WrapAsAUV2 : public ausdk::AUBase,
     if (_processAdapter)
     {
       // the AU SysEx entry point carries no sample offset; deliver at frame 0
-      _processAdapter->addSysExEvent(inData, inLength, 0);
+      _processAdapter->addSysExEvent(inData, inLength, 0, false);
     }
     return noErr;
   }

@@ -712,18 +712,19 @@ void ProcessAdapter::addMIDIEvent(UInt32 inStatus, UInt32 inData1, UInt32 inData
   }
 }
 
-void ProcessAdapter::addMIDI2Event(const uint32_t *words, uint32_t nWords, UInt32 inOffsetSampleFrame)
+void ProcessAdapter::addMIDI2Event(const uint32_t *words, uint32_t nWords, UInt32 inOffsetSampleFrame,
+                                   bool offsetHasSchedulingBit)
 {
   if (!words || nWords == 0) return;
 
-  // no IsScheduled bit on this path (see process.h), so never CLAP_EVENT_IS_LIVE
   auto deltaFrames = inOffsetSampleFrame & kMusicDeviceSampleFrameMask_SampleOffset;
+  const bool live = offsetHasSchedulingBit && isLive(inOffsetSampleFrame);
 
   clap_multi_event n;
   n.header.time = deltaFrames;
   n.header.type = CLAP_EVENT_MIDI2;
   n.header.size = sizeof(clap_event_midi2_t);
-  n.header.flags = 0;
+  n.header.flags = live ? CLAP_EVENT_IS_LIVE : 0;
   n.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
 
   n.midi2.port_index = 0;
@@ -736,12 +737,13 @@ void ProcessAdapter::addMIDI2Event(const uint32_t *words, uint32_t nWords, UInt3
   this->_events.emplace_back(n);
 }
 
-void ProcessAdapter::addSysExEvent(const uint8_t *data, uint32_t length, UInt32 inOffsetSampleFrame)
+void ProcessAdapter::addSysExEvent(const uint8_t *data, uint32_t length, UInt32 inOffsetSampleFrame,
+                                   bool offsetHasSchedulingBit)
 {
   if (!data || length == 0) return;
 
-  // no IsScheduled bit on this path (see process.h), so never CLAP_EVENT_IS_LIVE
   auto deltaFrames = inOffsetSampleFrame & kMusicDeviceSampleFrameMask_SampleOffset;
+  const bool live = offsetHasSchedulingBit && isLive(inOffsetSampleFrame);
 
   // keep the payload alive until the plugin consumes it during process()
   const auto &owned = _sysexBuffers.acquire(data, length);
@@ -750,7 +752,7 @@ void ProcessAdapter::addSysExEvent(const uint8_t *data, uint32_t length, UInt32 
   n.header.time = deltaFrames;
   n.header.type = CLAP_EVENT_MIDI_SYSEX;
   n.header.size = sizeof(clap_event_midi_sysex_t);
-  n.header.flags = 0;
+  n.header.flags = live ? CLAP_EVENT_IS_LIVE : 0;
   n.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
 
   n.sysex.port_index = 0;
