@@ -493,6 +493,9 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   bool _latencyUpdateRequested = false;
   // The host requested latency while the CLAP plug-in was inactive.
   bool _missedLatencyRequest = false;
+  // A latency restart queued by setActive(): delivered by onIdle(), off the activation
+  // stack. Atomic because idle also runs on the Linux helper thread.
+  std::atomic_bool _latencyRestartPending = false;
   // Last latency we read from the plug-in.
   uint32 _lastKnownLatency = 0;
 
