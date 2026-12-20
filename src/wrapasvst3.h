@@ -471,10 +471,23 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   ClapWrapper::detail::shared::SpinLock _processOrFlushLock;
 
   std::atomic_bool _requestUICallback = false;
-  std::atomic_bool _requestRestart = false;
-  // The audio thread asked us to check the tail on the UI thread.
-  std::atomic_bool _tailUpdateRequested = false;
-  // The last tail we notified the host about, or the tail at first activation.
+
+  // restart flags from any thread, sent by onIdle() in one call without the lock
+  std::atomic<int32> _pendingRestart{0};
+  // wrapper-only bits in _pendingRestart, above every Vst::RestartFlags value
+  static constexpr int32 kCheckLatency = 1 << 28;
+  static constexpr int32 kCheckTail = 1 << 29;
+  static constexpr int32 kProgramListChanged = 1 << 30;
+  static constexpr int32 kWrapperRestartBits = kCheckLatency | kCheckTail | kProgramListChanged;
+  void postRestart(int32 flags)
+  {
+    _pendingRestart.fetch_or(flags);
+  }
+  void sendPendingRestarts(std::unique_lock<std::recursive_mutex> &mainThreadGuard, bool onHostThread);
+
+  // the last latency the host read or was told about
+  std::atomic<uint32> _lastKnownLatency{0};
+  // the last tail we notified the host about, or the tail at first activation
   std::optional<uint32> _lastNotifiedTailSamples;
 
   // Held by whichever thread is currently acting as this plug-in's main thread:
@@ -487,14 +500,6 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   // Lock order is helper-then-plug-object: never call os::attach(), os::detach()
   // or os::idleSourceChanged() while holding this.
   std::recursive_mutex _mainThreadLock;
-  // The wrapper is inside the CLAP activate() call.
-  std::atomic_bool _activating = false;
-  // The plug-in asked for a latency notification during activate().
-  bool _latencyUpdateRequested = false;
-  // The host requested latency while the CLAP plug-in was inactive.
-  bool _missedLatencyRequest = false;
-  // Last latency we read from the plug-in.
-  uint32 _lastKnownLatency = 0;
 
   std::thread::id _main_thread_id{};
   static const uint32_t _gui_invalid_size = 0xffffffff;

@@ -215,15 +215,7 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
       _plugin->setBusActivation(false, i, audioOutputs[i]->isActive());
     }
 
-    // Save any latency update the plug-in asks for during activate().
-    _activating = true;
-    const bool activated = _plugin->activate();
-    _activating = false;
-
-    // Clear the flag for next time, even if activation failed.
-    const bool pluginRequestedLatencyUpdate = _latencyUpdateRequested;
-    _latencyUpdateRequested = false;
-    if (!activated) return kResultFalse;
+    if (!_plugin->activate()) return kResultFalse;
 
     _gesturedparameters.reserve(8192);
 
@@ -239,16 +231,12 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
     // the freshly created ProcessAdapter needs the current bus activation states
     updateAudioBusses();
 
-    const auto previousLatency = _lastKnownLatency;
-    const bool checkLatency = _missedLatencyRequest || pluginRequestedLatencyUpdate;
-    const auto currentLatency = getLatencySamples();
-
     // Keep the last tail across restarts so we only report each change once.
     if (!_lastNotifiedTailSamples) _lastNotifiedTailSamples = getTailSamples();
 
+    // never on the activation stack: the host may be marshalling restarts onto this thread
+    postRestart(kCheckLatency);
     _os_attached.on();
-    // Only report latency change if value actually changed to avoid infinite restart loops in old Cubase
-    if (checkLatency && currentLatency != previousLatency) latency_changed();
   }
   if (!state)
   {
@@ -259,8 +247,6 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
       _plugin->deactivate();
     }
     _active = false;
-    // Drop tail requests from the activation that just ended.
-    _tailUpdateRequested = false;
     delete _processAdapter;
     _processAdapter = nullptr;
 
@@ -427,15 +413,11 @@ uint32 PLUGIN_API ClapAsVst3::getLatencySamples()
   {
     return 0;
   }
-  if (!_active)
-  {
-    _missedLatencyRequest = true;
-    return _lastKnownLatency;
-  }
+  if (!_active) return _lastKnownLatency;
 
-  _missedLatencyRequest = false;
-  _lastKnownLatency = _plugin->_ext._latency->get(_plugin->_plugin);
-  return _lastKnownLatency;
+  const auto latency = _plugin->_ext._latency->get(_plugin->_plugin);
+  _lastKnownLatency = latency;
+  return latency;
 }
 
 uint32 PLUGIN_API ClapAsVst3::getTailSamples()
@@ -1801,9 +1783,16 @@ void ClapAsVst3::param_rescan(clap_param_rescan_flags flags)
     }
   }
 
-  // a plugin can request a rescan from within state load(), which a host may
-  // call before it hands us the component handler
-  if (this->componentHandler) this->componentHandler->restartComponent(vstflags);
+  // onIdle() only runs while active; inactive, nothing of ours is idling to deadlock against
+  if (_active)
+  {
+    postRestart((int32)vstflags);
+  }
+  else if (this->componentHandler)
+  {
+    // a host may load state before it hands us the component handler
+    this->componentHandler->restartComponent((int32)vstflags);
+  }
 }
 
 void ClapAsVst3::param_clear(clap_id param, clap_param_clear_flags flags)
@@ -1860,28 +1849,13 @@ bool ClapAsVst3::gui_request_hide()
 
 void ClapAsVst3::latency_changed()
 {
-  if (_activating)
-  {
-    _latencyUpdateRequested = true;
-    return;
-  }
-
-  // The plug-in can call back before the host sets the component handler.
-  if (this->componentHandler)
-    this->componentHandler->restartComponent(Vst::RestartFlags::kLatencyChanged);
+  // setActive() checks after every activate() anyway; this only matters to a misbehaving plug-in
+  postRestart(kCheckLatency);
 }
 
 void ClapAsVst3::tail_changed()
 {
-  // Callbacks inside activate() go through the latency check there.
-  if (_activating)
-  {
-    latency_changed();
-    return;
-  }
-
-  // Check for a tail change on the UI thread.
-  _tailUpdateRequested = true;
+  postRestart(kCheckTail);
 }
 
 void ClapAsVst3::mark_dirty()
@@ -1905,7 +1879,7 @@ void ClapAsVst3::request_callback()
 
 void ClapAsVst3::restartPlugin()
 {
-  _requestRestart = true;
+  postRestart(Vst::RestartFlags::kIoChanged | Vst::RestartFlags::kLatencyChanged);
 }
 
 void ClapAsVst3::onBeginEdit(clap_id id)
@@ -2093,15 +2067,8 @@ void ClapAsVst3::onIdle()
         selector->resizePresetSelector((int32_t)presetCount);
       }
 
-      // Both, in this order: the parameter info, then the list it selects from.
-      if (componentHandler)
-        componentHandler->restartComponent(Vst::RestartFlags::kParamTitlesChanged |
-                                           Vst::RestartFlags::kParamValuesChanged);
-      if (auto unitHandler = Steinberg::FUnknownPtr<Vst::IUnitHandler>(componentHandler))
-      {
-        // -1: every program in the list changed, not one of them.
-        unitHandler->notifyProgramListChange((Vst::ProgramListID)_presetParamId, -1);
-      }
+      postRestart(Vst::RestartFlags::kParamTitlesChanged | Vst::RestartFlags::kParamValuesChanged |
+                  kProgramListChanged);
 
       // Cubase sends the selector's value in every process block, so a preset the
       // plug-in loaded mid-crawl must be caught up to or preset 0 wins over it.
@@ -2161,14 +2128,6 @@ void ClapAsVst3::onIdle()
     _plugin->_plugin->on_main_thread(_plugin->_plugin);
   }
 
-  if (_requestRestart)
-  {
-    _requestRestart = false;
-    if (componentHandler)
-      componentHandler->restartComponent(Vst::RestartFlags::kIoChanged |
-                                         Vst::RestartFlags::kLatencyChanged);
-  }
-
   if (_wrappedview)
   {
     if (auto const size = _gui_resize_request.exchange(_gui_invalid_size); size != _gui_invalid_size)
@@ -2199,21 +2158,62 @@ void ClapAsVst3::onIdle()
   }
 
 #if LIN
-  // Only the host's run loop can send this notification on the UI thread.
-  if (!onHostThread) return;
+  sendPendingRestarts(mainThreadGuard, onHostThread);
+#else
+  sendPendingRestarts(mainThreadGuard, true);
 #endif
-  if (_active && componentHandler && _tailUpdateRequested.exchange(false))
+}
+
+void ClapAsVst3::sendPendingRestarts(std::unique_lock<std::recursive_mutex> &mainThreadGuard,
+                                     bool onHostThread)
+{
+  auto flags = _pendingRestart.exchange(0);
+  if (flags == 0) return;
+
+  // only the host's run loop can send the tail notification on the UI thread
+  if (!onHostThread && (flags & kCheckTail))
+  {
+    postRestart(kCheckTail);
+    flags &= ~kCheckTail;
+  }
+
+  if (!_active || !componentHandler)
+  {
+    // checks need an active plug-in; the rest waits for a handler to send to
+    postRestart(flags);
+    return;
+  }
+
+  // cache before the host can restart us, so an unchanged value is never sent twice
+  if ((flags & kCheckLatency) && _plugin->_ext._latency)
+  {
+    const auto latency = _plugin->_ext._latency->get(_plugin->_plugin);
+    if (latency != _lastKnownLatency.exchange(latency)) flags |= Vst::RestartFlags::kLatencyChanged;
+  }
+  if (flags & kCheckTail)
   {
     const auto tailSamples = getTailSamples();
     if (tailSamples != _lastNotifiedTailSamples)
     {
-      // Remember the tail before the host can restart the plug-in.
       _lastNotifiedTailSamples = tailSamples;
-      auto handler = componentHandler;
-      mainThreadGuard.unlock();
-      handler->restartComponent(Vst::RestartFlags::kLatencyChanged);
+      flags |= Vst::RestartFlags::kLatencyChanged;
     }
   }
+
+  const bool programListChanged = flags & kProgramListChanged;
+  flags &= ~kWrapperRestartBits;
+  if (flags == 0 && !programListChanged) return;
+
+  // a host may deactivate us from in here, and os::detach() must not run under the lock
+  auto handler = componentHandler;
+  auto unitHandler = Steinberg::FUnknownPtr<Vst::IUnitHandler>(componentHandler);
+  const auto programListId = (Vst::ProgramListID)_presetParamId;
+  mainThreadGuard.unlock();
+
+  // the parameter info, then the list it selects from
+  if (flags) handler->restartComponent(flags);
+  // -1: every program in the list changed
+  if (programListChanged && unitHandler) unitHandler->notifyProgramListChange(programListId, -1);
 }
 
 #if LIN
