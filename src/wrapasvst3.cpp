@@ -247,8 +247,12 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
     if (!_lastNotifiedTailSamples) _lastNotifiedTailSamples = getTailSamples();
 
     _os_attached.on();
-    // Only report latency change if value actually changed to avoid infinite restart loops in old Cubase
-    if (checkLatency && currentLatency != previousLatency) latency_changed();
+    // Only report latency change if value actually changed to avoid infinite restart loops
+    // in old Cubase. Queue the restart for onIdle() instead of firing it here: setActive()
+    // can run on the very thread the host uses to marshal restarts (JUCE hosts run
+    // prepare_to_play on their message thread; pluginval's stress test deadlocks there),
+    // so a synchronous restartComponent() would make the host wait on itself.
+    if (checkLatency && currentLatency != previousLatency) _latencyRestartPending = true;
   }
   if (!state)
   {
@@ -2029,6 +2033,17 @@ void ClapAsVst3::onIdle()
   // asserting it: while it is held, the thread the host calls the main thread
   // cannot be in here as well.
   auto mainThreadOverride = _plugin->AlwaysMainThread();
+
+  // A latency restart queued by setActive() (see there): deliver it here, never on the
+  // activation stack the host may still be unwinding. Copy the handler and release the
+  // lock for the host call, as the other host notifications below do.
+  if (componentHandler && _latencyRestartPending.exchange(false))
+  {
+    auto handler = componentHandler;
+    mainThreadGuard.unlock();
+    handler->restartComponent(Vst::RestartFlags::kLatencyChanged);
+    mainThreadGuard.lock();
+  }
 
   // A preset the host asked for on the audio thread, and a preset list that
   // filled in on the crawl thread. Both have to happen here: from_location()
