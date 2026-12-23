@@ -1015,15 +1015,12 @@ Float64 WrapAsAUV2::GetLatency()
 
 Float64 WrapAsAUV2::GetTailTime()
 {
-  if (_plugin && _plugin->_ext._tail)
-  {
-    auto samplerate = this->GetStreamFormat(kAudioUnitScope_Output, 0).mSampleRate;
-    auto tailtime_in_samples = (double)(_plugin->_ext._tail->get(_plugin->_plugin));
-    Float64 tailtime = tailtime_in_samples / samplerate;
+  if (!_initialized || !_plugin->_ext._tail) return 0.0;
 
-    return tailtime;
-  }
-  return 0.0;
+  const auto samples = _plugin->_ext._tail->get(_plugin->_plugin);
+
+  if (samples >= INT32_MAX) return std::numeric_limits<Float64>::infinity();
+  return samples / _plugin->getSampleRate();
 }
 
 OSStatus WrapAsAUV2::GetPropertyInfo(AudioUnitPropertyID inID, AudioUnitScope inScope,

@@ -104,3 +104,35 @@ add_custom_target(check-staterestore
         DEPENDS staterestore staterestore-test_auv2
         VERBATIM
 )
+
+# The host reads the CLAP's tail as kAudioUnitProperty_TailTime.
+add_library(tailtime-test_clap MODULE tail_time.cpp)
+target_compile_definitions(tailtime-test_clap PRIVATE TAILTIME_FIXTURE)
+target_link_libraries(tailtime-test_clap PRIVATE clap)
+target_add_clap_configuration(TARGET tailtime-test_clap
+        OUTPUT_NAME "tailtime-test"
+        BUNDLE_IDENTIFIER "org.free-audio.tailtime-test.clap"
+        BUNDLE_VERSION "1.0"
+)
+
+add_library(tailtime-test_auv2 MODULE)
+target_add_auv2_wrapper(TARGET tailtime-test_auv2
+        CLAP_TARGET_FOR_CONFIG tailtime-test_clap
+        BUNDLE_IDENTIFIER "org.free-audio.tailtime-test.auv2"
+        BUNDLE_VERSION "1.0"
+        MANUFACTURER_NAME "Free Audio"
+        MANUFACTURER_CODE "FrAD"
+        SUBTYPE_CODE "TaIl"
+        INSTRUMENT_TYPE "aumu"
+        MACOS_EMBEDDED_CLAP_LOCATION "$<TARGET_BUNDLE_DIR:tailtime-test_clap>"
+)
+set_property(TARGET tailtime-test_auv2 APPEND PROPERTY LINK_DEPENDS
+        "$<TARGET_FILE:tailtime-test_clap>")
+
+add_executable(tailtime tail_time.cpp)
+target_link_libraries(tailtime PRIVATE clap "-framework AudioToolbox" "-framework CoreFoundation")
+add_custom_target(check-tailtime
+        COMMAND tailtime "$<TARGET_BUNDLE_DIR:tailtime-test_auv2>" "$<TARGET_FILE_NAME:tailtime-test_clap>"
+        DEPENDS tailtime tailtime-test_auv2
+        VERBATIM
+)
