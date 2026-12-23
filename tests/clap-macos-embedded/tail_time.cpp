@@ -235,6 +235,17 @@ void tailInSeconds(AudioComponent component, Control *control)
   requireValue(instance.tail(), 0.5, "48000 samples at 96 kHz");
 }
 
+// A host can set a sample rate of 0, at which samples have no length in seconds.
+void tailAtZeroSampleRate(AudioComponent component, Control *control)
+{
+  *control = {true, 48000, false, false};
+  Instance instance(component, 0);
+  require(control->active, "the plugin was not activated at a sample rate of 0");
+  requireValue(instance.tail(), 0.0, "48000 samples at a sample rate of 0");
+  control->samples = 0;
+  requireValue(instance.tail(), 0.0, "no tail at a sample rate of 0");
+}
+
 // An inactive plugin cannot count its tail in samples and is not asked.
 void tailBeforeInitialize(AudioComponent component, Control *control)
 {
@@ -272,6 +283,7 @@ try
 
   noTailExtension(component, control);
   tailInSeconds(component, control);
+  tailAtZeroSampleRate(component, control);
   tailBeforeInitialize(component, control);
 
   dlclose(image);

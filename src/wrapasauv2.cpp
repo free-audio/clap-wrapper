@@ -1015,12 +1015,15 @@ Float64 WrapAsAUV2::GetLatency()
 
 Float64 WrapAsAUV2::GetTailTime()
 {
-  if (!_initialized || !_plugin->_ext._tail) return 0.0;
+  if (!_plugin || !_initialized || !_plugin->_ext._tail) return 0.0;
 
   const auto samples = _plugin->_ext._tail->get(_plugin->_plugin);
 
   if (samples >= INT32_MAX) return std::numeric_limits<Float64>::infinity();
-  return samples / _plugin->getSampleRate();
+
+  // Gate for a sample rate of 0, which would otherwise be read as an infinite tail
+  const auto sampleRate = _plugin->getSampleRate();
+  return (sampleRate > 0.0) ? samples / sampleRate : 0.0;
 }
 
 OSStatus WrapAsAUV2::GetPropertyInfo(AudioUnitPropertyID inID, AudioUnitScope inScope,
