@@ -699,7 +699,13 @@ static void midiInputCallback(const MIDIPacketList *pktlist, void *readProcRefCo
   const MIDIPacket *packet = &pktlist->packet[0];
   for (UInt32 i = 0; i < pktlist->numPackets; ++i)
   {
-    if (packet->length > 0 && packet->length <= 3)
+    // A packet can hold several messages with the same time stamp, such as the
+    // Note Offs of a chord. The block takes them all in one call, and the AU
+    // gets each as an event of its own. A longer SysEx is left out: the block
+    // needs it whole, and a packet may hold only a part of it, which begins with
+    // F0 or, further on in the SysEx, with a data byte.
+    const Byte first = packet->data[0];
+    if (packet->length > 0 && (packet->length <= 3 || (first >= 0x80 && first != 0xF0)))
     {
       block(AUEventSampleTimeImmediate, 0, packet->length, packet->data);
     }
