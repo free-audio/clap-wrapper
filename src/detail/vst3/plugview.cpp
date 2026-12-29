@@ -4,12 +4,14 @@
 #include <iostream>
 
 WrappedView::WrappedView(const clap_plugin_t *plugin, const clap_plugin_gui_t *gui,
+                         std::recursive_mutex &mainThreadLock,
                          std::function<void()> onReleaseAdditionalReferences,
                          std::function<void(bool)> onDestroy, std::function<void()> onRunLoopChanged)
   : IPlugView()
   , FObject()
   , _plugin(plugin)
   , _extgui(gui)
+  , _mainThreadLock(mainThreadLock)
   , _onReleaseAdditionalReferences(onReleaseAdditionalReferences)
   , _onRunLoopChanged(onRunLoopChanged)
   , _onDestroy(onDestroy)
@@ -52,6 +54,8 @@ void WrappedView::drop_ui()
     {
       _onDestroy(true);
     }
+    // not around _onDestroy(), which wakes the helper thread
+    std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
     _extgui->destroy(_plugin);
     _created = false;
   }
@@ -77,6 +81,7 @@ void WrappedView::releaseAdditionalReferences()
 
 tresult PLUGIN_API WrappedView::isPlatformTypeSupported(FIDString type)
 {
+  std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
   static struct vst3_and_clap_match_types_t
   {
     const char *VST3;
@@ -103,6 +108,7 @@ tresult PLUGIN_API WrappedView::isPlatformTypeSupported(FIDString type)
 
 tresult PLUGIN_API WrappedView::attached(void *parent, FIDString /*type*/)
 {
+  std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
 #if WIN
   _window = {CLAP_WINDOW_API_WIN32, {parent}};
 #endif
@@ -158,6 +164,7 @@ tresult PLUGIN_API WrappedView::onKeyUp(char16 /*key*/, int16 /*keyCode*/, int16
 
 tresult PLUGIN_API WrappedView::getSize(ViewRect *size)
 {
+  std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
   ensure_ui();
   if (size)
   {
@@ -176,6 +183,7 @@ tresult PLUGIN_API WrappedView::getSize(ViewRect *size)
 
 tresult PLUGIN_API WrappedView::onSize(ViewRect *newSize)
 {
+  std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
   // TODO: discussion took place if this call should be ignored completely
   // since it seems not to match the CLAP UI scheme.
   // for now, it is left in and might be removed in the future.
@@ -249,12 +257,14 @@ tresult PLUGIN_API WrappedView::setFrame(IPlugFrame *frame)
 
 tresult PLUGIN_API WrappedView::canResize()
 {
+  std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
   ensure_ui();
   return _extgui->can_resize(_plugin) ? kResultOk : kResultFalse;
 }
 
 tresult PLUGIN_API WrappedView::checkSizeConstraint(ViewRect *rect)
 {
+  std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
   ensure_ui();
   uint32_t w = rect->getWidth();
   uint32_t h = rect->getHeight();
@@ -281,6 +291,7 @@ bool WrappedView::request_resize(uint32_t width, uint32_t height)
 }
 tresult PLUGIN_API WrappedView::setContentScaleFactor(IPlugViewContentScaleSupport::ScaleFactor factor)
 {
+  std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
   ensure_ui();
   if (_extgui->set_scale(_plugin, factor))
   {
