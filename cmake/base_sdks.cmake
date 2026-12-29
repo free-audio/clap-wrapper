@@ -189,15 +189,30 @@ function(guarantee_vst3sdk)
 
 
     if (NOT TARGET vst3_validator)
+        # On macOS the SDK asks xcodebuild for its version, only to compare it, and stops where
+        # there is no answer: xcodebuild fails with just the Command Line Tools. The compiler's
+        # version then takes its place, in the environment, so that the SDK does not ask, and as
+        # the variable it compares.
+        set(validator_env "")
+        set(validator_xcode_version "")
+        if (APPLE)
+            execute_process(COMMAND xcodebuild -version RESULT_VARIABLE no_xcodebuild OUTPUT_QUIET ERROR_QUIET)
+            if (no_xcodebuild)
+                set(validator_env ${CMAKE_COMMAND} -E env XCODE_VERSION=${CMAKE_CXX_COMPILER_VERSION})
+                set(validator_xcode_version -DXCODE_VERSION=${CMAKE_CXX_COMPILER_VERSION})
+            endif()
+        endif()
+
         add_custom_target(vst3_validator)
         add_custom_command(TARGET vst3_validator
                 POST_BUILD
                 WORKING_DIRECTORY ${VST3_SDK_ROOT}
-                COMMAND ${CMAKE_COMMAND}
+                COMMAND ${validator_env} ${CMAKE_COMMAND}
                         -DCMAKE_BUILD_TYPE=Debug
                         -GNinja
 
                         -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+                        ${validator_xcode_version}
 
                         -DSMTG_ADD_VSTGUI=OFF
                         -DSMTG_ADD_VST3_PLUGINS_SAMPLES=OFF

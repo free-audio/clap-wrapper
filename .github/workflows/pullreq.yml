@@ -248,6 +248,16 @@ jobs:
             auv2_path: ./build/clap-first-distortion_assets/Debug/ClapFirst Bad Distortion.component
             name: ClapFirst MacOS Xcode
 
+          - os: macos-latest
+            cmakeargs: -GNinja
+            developer_dir: /Library/Developer/CommandLineTools
+            install_ninja: true
+            run_aptget: false
+            run_validator: true
+            vst3_validator: build/validator-build/bin/Debug/validator
+            vst3_path: ./build/clap-first-distortion_assets/ClapFirst Bad Distortion.vst3
+            name: ClapFirst MacOS Command Line Tools
+
 
     steps:
       - name: Checkout code
@@ -266,6 +276,10 @@ jobs:
       - name: Install Ninja
         if: ${{ matrix.install_ninja }}
         uses: seanmiddleditch/gha-setup-ninja@master
+
+      - name: Select the Command Line Tools
+        if: ${{ matrix.developer_dir }}
+        run: echo "DEVELOPER_DIR=${{ matrix.developer_dir }}" >> "$GITHUB_ENV"
 
       - name: Build project
         run: |
