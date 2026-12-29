@@ -2188,8 +2188,11 @@ void ClapAsVst3::onIdle()
   {
     // handling timerobjects
     auto now = os::getTickInMS();
-    for (auto &&to : _timersObjects)
+    // By index: on_timer() may register a timer, and the list then moves as it grows. For
+    // the same reason `to` is not used after the callback.
+    for (size_t i = 0; i < _timersObjects.size(); ++i)
     {
+      auto &to = _timersObjects[i];
       if (to.period > 0 && to.nexttick < now)
       {
         to.nexttick = now + to.period;
