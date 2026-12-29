@@ -2314,14 +2314,23 @@ void ClapAsVst3::fireTimer(clap_id timer_id)
   _plugin->_ext._timer->on_timer(_plugin->_plugin, timer_id);
 }
 
+// IRunLoop reports that an fd is readable, and nothing else. An fd that waits for anything but
+// that would be accepted and never signalled, so the plugin has to hear that it is not served.
+static bool runLoopServes(clap_posix_fd_flags_t flags)
+{
+  return (flags & CLAP_POSIX_FD_READ) && !(flags & CLAP_POSIX_FD_WRITE);
+}
+
 bool ClapAsVst3::register_fd(int fd, clap_posix_fd_flags_t flags)
 {
+  if (!runLoopServes(flags)) return false;
   _posixFDObjects.emplace_back(fd, flags);
   attachPosixFD(_iRunLoop);
   return true;
 }
 bool ClapAsVst3::modify_fd(int fd, clap_posix_fd_flags_t flags)
 {
+  if (!runLoopServes(flags)) return false;
   bool res{false};
   for (auto &p : _posixFDObjects)
   {
@@ -2362,14 +2371,12 @@ struct FDHandler : Steinberg::Linux::IEventHandler, public Steinberg::FObject
 {
   ClapAsVst3 *_parent{nullptr};
   int _fd{0};
-  clap_posix_fd_flags_t _flags{};
-  FDHandler(ClapAsVst3 *parent, int fd, clap_posix_fd_flags_t flags)
-    : _parent(parent), _fd(fd), _flags(flags)
+  FDHandler(ClapAsVst3 *parent, int fd) : _parent(parent), _fd(fd)
   {
   }
   void PLUGIN_API onFDIsSet(Steinberg::Linux::FileDescriptor) override
   {
-    _parent->firePosixFDIsSet(_fd, _flags);
+    _parent->firePosixFDIsSet(_fd);
   }
   DELEGATE_REFCOUNT(Steinberg::FObject)
   DEFINE_INTERFACES
@@ -2388,7 +2395,7 @@ void ClapAsVst3::attachPosixFD(Steinberg::Linux::IRunLoop *r)
     {
       if (!p.handler)
       {
-        p.handler = Steinberg::owned(new FDHandler(this, p.fd, p.flags));
+        p.handler = Steinberg::owned(new FDHandler(this, p.fd));
         r->registerEventHandler(p.handler.get(), p.fd);
       }
     }
@@ -2411,9 +2418,11 @@ void ClapAsVst3::detachPosixFD(Steinberg::Linux::IRunLoop *r)
   }
 }
 
-void ClapAsVst3::firePosixFDIsSet(int fd, clap_posix_fd_flags_t flags)
+void ClapAsVst3::firePosixFDIsSet(int fd)
 {
-  _plugin->_ext._posixfd->on_fd(_plugin->_plugin, fd, flags);
+  // not the flags of the registration: with ERROR among them the plugin would take every
+  // readable byte for a failure
+  _plugin->_ext._posixfd->on_fd(_plugin->_plugin, fd, CLAP_POSIX_FD_READ);
 }
 #endif
 
