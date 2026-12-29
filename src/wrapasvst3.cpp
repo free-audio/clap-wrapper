@@ -172,6 +172,10 @@ tresult PLUGIN_API ClapAsVst3::initialize(FUnknown *context)
 
 tresult PLUGIN_API ClapAsVst3::terminate()
 {
+  // The host should have released the view by now. If it has not, the gui has to go
+  // while the plugin is still there.
+  if (auto *const view = _wrappedview) view->dropPlugin();
+
   vst3HostApplication.reset();
 
   // Before anything else: the index lives in a module-wide cache and its

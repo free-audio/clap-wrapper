@@ -64,6 +64,16 @@ void WrappedView::drop_ui()
   }
 }
 
+void WrappedView::dropPlugin()
+{
+  drop_ui();
+  _onReleaseAdditionalReferences = nullptr;
+  _onRunLoopChanged = nullptr;
+  _onDestroy = nullptr;
+  _extgui = nullptr;
+  _plugin = nullptr;
+}
+
 void WrappedView::releaseAdditionalReferences()
 {
   // releases things like IContextMenu when the wrapper provided entries, but the user chose

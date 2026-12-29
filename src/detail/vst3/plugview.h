@@ -93,6 +93,9 @@ class WrappedView : public Steinberg::IPlugView,
 
   // wrapper needed interfaces
   bool request_resize(uint32_t width, uint32_t height);
+  // The component terminates while the host still holds this view: destroys the gui and lets
+  // go of the plugin and the wrapper, so that the late release has nothing left to call.
+  void dropPlugin();
 
  private:
   void ensure_ui();
