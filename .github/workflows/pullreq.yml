@@ -272,6 +272,11 @@ jobs:
           cmake -S . -B ./build ${{ matrix.cmakeargs }} -DCMAKE_BUILD_TYPE=Debug -DCLAP_WRAPPER_DOWNLOAD_DEPENDENCIES=TRUE -DCLAP_WRAPPER_BUILD_TESTS=TRUE
           cmake --build ./build --config Debug --target clap-first-distortion_all
 
+      - name: Run the standalone's audio input check
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          cmake --build ./build --config Debug --target check-standalone-no-input
+
       - name: Show Build Results
         shell: bash
         run: |

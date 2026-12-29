@@ -663,6 +663,11 @@ void StandaloneHost::startAudioThreadOnImpl(const std::string &inputDevice, uint
   currentOutputChannels = 0;
   currentStream = {};
 
+  // Not every caller asks (the Windows frontend does not), and opening an input that nothing
+  // reads can cost the output too: Windows refuses every capture endpoint while microphone
+  // access is off.
+  if (numAudioInputs == 0) useInput = false;
+
   audioInputDevice = inputDevice;
   audioInputUsed = useInput;
   audioOutputDevice = outputDevice;
