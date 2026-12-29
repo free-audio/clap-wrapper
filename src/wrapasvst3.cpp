@@ -1796,7 +1796,9 @@ void ClapAsVst3::param_rescan(clap_param_rescan_flags flags)
       clap_param_info_t info;
       if (_plugin->_ext._params->get_info(_plugin->_plugin, p->param_index_for_clap_get_info, &info))
       {
-        str8ToStr16(p->getInfo().title, info.name, str16BufferSize(p->getInfo().title));
+        auto &shown = p->getInfo();
+        utf8_to_utf16l(info.name, (uint16_t *)shown.title, str16BufferSize(shown.title));
+        utf8_to_utf16l(info.name, (uint16_t *)shown.shortTitle, str16BufferSize(shown.shortTitle));
       }
     }
   }
