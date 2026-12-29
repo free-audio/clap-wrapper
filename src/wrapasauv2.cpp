@@ -666,8 +666,11 @@ void WrapAsAUV2::setupParameters(const clap_plugin_t *plugin, const clap_plugin_
 OSStatus WrapAsAUV2::GetParameterList(AudioUnitScope inScope, AudioUnitParameterID *outParameterList,
                                       UInt32 &outNumParameters)
 {
+  // A host may ask on a thread of its own while a rescan by the plugin makes the list anew.
+  std::unique_lock<std::mutex> guard(_paramTreeMutex);
   if (inScope != kAudioUnitScope_Global || !_paramOrderingProvided)
   {
+    guard.unlock();
     return AUBase::GetParameterList(inScope, outParameterList, outNumParameters);
   }
 

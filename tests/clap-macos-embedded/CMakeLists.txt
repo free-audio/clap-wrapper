@@ -73,6 +73,38 @@ add_custom_target(check-musicdevice-key-zero
         VERBATIM
 )
 
+# The parameter list read on another thread while the plugin rescans.
+add_library(parameterlist-test_clap MODULE parameter_list.cpp)
+target_compile_definitions(parameterlist-test_clap PRIVATE PARAMETERLIST_FIXTURE)
+target_link_libraries(parameterlist-test_clap PRIVATE clap clap-wrapper-extensions)
+target_add_clap_configuration(TARGET parameterlist-test_clap
+        OUTPUT_NAME "parameterlist-test"
+        BUNDLE_IDENTIFIER "org.free-audio.parameterlist-test.clap"
+        BUNDLE_VERSION "1.0"
+)
+
+add_library(parameterlist-test_auv2 MODULE)
+target_add_auv2_wrapper(TARGET parameterlist-test_auv2
+        CLAP_TARGET_FOR_CONFIG parameterlist-test_clap
+        BUNDLE_IDENTIFIER "org.free-audio.parameterlist-test.auv2"
+        BUNDLE_VERSION "1.0"
+        MANUFACTURER_NAME "Free Audio"
+        MANUFACTURER_CODE "FrAD"
+        SUBTYPE_CODE "PaLs"
+        INSTRUMENT_TYPE "aumu"
+        MACOS_EMBEDDED_CLAP_LOCATION "$<TARGET_BUNDLE_DIR:parameterlist-test_clap>"
+)
+set_property(TARGET parameterlist-test_auv2 APPEND PROPERTY LINK_DEPENDS
+        "$<TARGET_FILE:parameterlist-test_clap>")
+
+add_executable(parameterlist parameter_list.cpp)
+target_link_libraries(parameterlist PRIVATE clap "-framework AudioToolbox" "-framework CoreFoundation")
+add_custom_target(check-parameterlist
+        COMMAND parameterlist "$<TARGET_BUNDLE_DIR:parameterlist-test_auv2>" "$<TARGET_FILE_NAME:parameterlist-test_clap>"
+        DEPENDS parameterlist parameterlist-test_auv2
+        VERBATIM
+)
+
 # A state restore supersedes the parameter sets queued before it (#661).
 add_library(staterestore-test_clap MODULE state_restore.cpp)
 target_compile_definitions(staterestore-test_clap PRIVATE STATERESTORE_FIXTURE)
