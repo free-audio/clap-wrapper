@@ -2126,6 +2126,7 @@ void ClapAsVst3::onIdle()
       {
         auto param = (Vst3Parameter *)(parameters.getParameter(n._data._value.param_id & 0x7FFFFFFF));
         auto v = n._data._value.value;
+        param->setNormalized(param->asVst3Value(v));
         performEdit(param->getInfo().id, param->asVst3Value(v));
       }
       break;
