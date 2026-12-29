@@ -725,21 +725,23 @@ IPlugView *PLUGIN_API ClapAsVst3::createView(FIDString /*name*/)
           {
 
 #if LIN
-            if (auto *const runLoop = _wrappedview->getRunLoop())
+            auto *const runLoop = _wrappedview->getRunLoop();
+            auto *const previous = _iRunLoop.load();
             {
+              // The helper thread may be in a timer callback right now, which can
+              // register another timer. \see _mainThreadLock
+              std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
+              // the host took the frame back or replaced it, but kept the view:
+              // unregister while the old run loop is still alive
+              detachTimers(previous);
+              detachPosixFD(previous);
+              _iRunLoop = nullptr;
               attachTimers(runLoop);
               attachPosixFD(runLoop);
             }
-            else if (_iRunLoop)
-            {
-              // the host took the frame back but kept the view: unregister
-              // while the old run loop is still alive, then hand the idle back
-              // to the helper thread
-              detachTimers(_iRunLoop);
-              detachPosixFD(_iRunLoop);
-              _iRunLoop = nullptr;
-              os::idleSourceChanged();
-            }
+            // The host's main thread drives the idle while there is a run loop, the
+            // helper thread while there is none. Not under the lock.
+            if (!previous != !runLoop) os::idleSourceChanged();
 #else
             (void)this;  // silence warning on non-linux
 #endif
@@ -2254,7 +2256,10 @@ void ClapAsVst3::attachTimers(Steinberg::Linux::IRunLoop *r)
 {
   if (r)
   {
-    const auto previous = _iRunLoop.exchange(r);
+    // No idleSourceChanged() here: register_timer() also lands here, and it may
+    // run from on_main_thread() with _mainThreadLock held, where taking the
+    // helper's lock would invert the documented order. \see createView()
+    _iRunLoop.store(r);
 
     if (_idleHandler)
     {
@@ -2274,15 +2279,6 @@ void ClapAsVst3::attachTimers(Steinberg::Linux::IRunLoop *r)
         t.handler = Steinberg::owned(new TimerHandler(this, t.timer_id));
         r->registerTimer(t.handler.get(), t.period);
       }
-    }
-
-    // The host's main thread drives the idle from here on, but announce it
-    // only on the transition: register_timer() also lands here, and it may run
-    // from on_main_thread() with _mainThreadLock held, where taking the
-    // helper's lock would invert the documented order.
-    if (previous == nullptr)
-    {
-      os::idleSourceChanged();
     }
   }
 }
@@ -2380,8 +2376,7 @@ void ClapAsVst3::attachPosixFD(Steinberg::Linux::IRunLoop *r)
 {
   if (r)
   {
-    // No idleSourceChanged() here: the frame callback calls attachTimers()
-    // first, which announces the run loop. \see attachTimers()
+    // No idleSourceChanged() here. \see attachTimers()
     _iRunLoop.store(r);
 
     for (auto &p : _posixFDObjects)
