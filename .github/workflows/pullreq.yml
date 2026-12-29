@@ -277,6 +277,11 @@ jobs:
         run: |
           find build -name "ClapFirst*" -print
 
+      - name: Run the VST3 checks
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          cmake --build ./build --config Debug --target check-vst3-linux
+
       - name: Build VST3 validator
         if: ${{ matrix.run_validator}}
         shell: bash
