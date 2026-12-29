@@ -289,6 +289,11 @@ jobs:
         run: |
           "${{ matrix.vst3_validator }}" "${{ matrix.vst3_path }}"
 
+      - name: Run the standalone's WM_CLASS check
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          cmake --build ./build --config Debug --target check-standalone-linux-wm-class
+
       - name: Run auval
         shell: bash
         if: ${{ matrix.auv2_path }}

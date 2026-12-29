@@ -9,6 +9,7 @@
 #include <poll.h>
 #include <string.h>
 #include <cstdint>
+#include <string>
 #include <algorithm>
 
 #include "x11_gui.h"
@@ -270,6 +271,12 @@ void X11Gui::setPlugin(std::shared_ptr<Clap::Plugin> p)
       display, RootWindow(display, s), 10, 10, static_cast<unsigned>(widthFor(pluginWidth)),
       static_cast<unsigned>(pluginHeight + stripShown()), 0, theme.strip, theme.strip);
   XStoreName(display, window, plugin->_plugin->desc->name);
+
+  // a taskbar finds the window's desktop entry, and with it the icon, by WM_CLASS
+  std::string wmClass{plugin->_plugin->desc->id};
+  XClassHint classHint{wmClass.data(), wmClass.data()};
+  XSetClassHint(display, window, &classHint);
+
   XSelectInput(display, window,
                StructureNotifyMask | ExposureMask | ButtonPressMask | ButtonReleaseMask |
                    PointerMotionMask | LeaveWindowMask);
