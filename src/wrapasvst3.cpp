@@ -704,19 +704,22 @@ IPlugView *PLUGIN_API ClapAsVst3::createView(FIDString /*name*/)
           _plugin->_plugin, _plugin->_ext._gui, [this]() { clearContextMenu(); },
           [this](bool everCreated)
           {
-            if (everCreated)
-            {
 #if LIN
+            // attached since the frame arrived, whether or not a gui was ever created
+            if (auto *const runLoop = _iRunLoop.load())
+            {
               // the host calls the destructor, the wrapper just removes its pointer
-              detachTimers(_wrappedview->getRunLoop());
-              detachPosixFD(_wrappedview->getRunLoop());
+              detachTimers(runLoop);
+              detachPosixFD(runLoop);
               _iRunLoop = nullptr;
 
               // the editor is going away, and with it the only main thread the
               // host was ever going to hand us -- wake the helper back up
               os::idleSourceChanged();
+            }
 #endif
-
+            if (everCreated)
+            {
               clearContextMenu();
             }
             this->_wrappedview = nullptr;

@@ -228,7 +228,8 @@ tresult PLUGIN_API WrappedView::setFrame(IPlugFrame *frame)
   // only main thread, and something has to take over when the host takes it
   // back. A host may hand back a null frame and keep the view alive across an
   // editor being closed and reopened.
-  auto *const previousRunLoop = _runLoop;
+  // The previous one is held until the callback has unregistered from it.
+  const auto previousRunLoop = _runLoop;
   Steinberg::Linux::IRunLoop *runLoop{nullptr};
   if (_plugFrame)
   {
@@ -238,7 +239,7 @@ tresult PLUGIN_API WrappedView::setFrame(IPlugFrame *frame)
       runLoop = nullptr;
     }
   }
-  _runLoop = runLoop;
+  _runLoop = Steinberg::owned(runLoop);
   if (_runLoop != previousRunLoop && _onRunLoopChanged)
   {
     _onRunLoopChanged();

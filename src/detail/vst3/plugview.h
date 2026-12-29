@@ -116,6 +116,6 @@ class WrappedView : public Steinberg::IPlugView,
   }
 
  private:
-  Steinberg::Linux::IRunLoop *_runLoop = nullptr;
+  Steinberg::IPtr<Steinberg::Linux::IRunLoop> _runLoop;
 #endif
 };
