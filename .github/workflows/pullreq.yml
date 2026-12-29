@@ -271,16 +271,12 @@ jobs:
         run: |
           cmake -S . -B ./build ${{ matrix.cmakeargs }} -DCMAKE_BUILD_TYPE=Debug -DCLAP_WRAPPER_DOWNLOAD_DEPENDENCIES=TRUE -DCLAP_WRAPPER_BUILD_TESTS=TRUE
           cmake --build ./build --config Debug --target clap-first-distortion_all
+          cmake --build ./build --config Debug --target check-vst3-timer
 
       - name: Show Build Results
         shell: bash
         run: |
           find build -name "ClapFirst*" -print
-
-      - name: Run the VST3 checks
-        if: ${{ runner.os == 'Linux' }}
-        run: |
-          cmake --build ./build --config Debug --target check-vst3-linux
 
       - name: Build VST3 validator
         if: ${{ matrix.run_validator}}
