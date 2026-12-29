@@ -1,3 +1,5 @@
+// fstring.h has called std::numeric_limits<int32>::max () since VST3 SDK 3.8.1
+#define NOMINMAX 1
 #include "wrapasvst3.h"
 #include <pluginterfaces/base/ibstream.h>
 #include <pluginterfaces/base/ustring.h>

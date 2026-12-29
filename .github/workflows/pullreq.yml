@@ -32,6 +32,16 @@ jobs:
           - os: ubuntu-latest
             name: Linux External SDK  (VST3.8.0)
             vst_ver: v3.8.0_build_66
+
+          - os: windows-2022
+            name: Windows External SDK (VST3.8.1)
+            vst_ver: v3.8.1_build_84
+          - os: macos-latest
+            name: Mac External SDK  (VST3.8.1)
+            vst_ver: v3.8.1_build_84
+          - os: ubuntu-latest
+            name: Linux External SDK  (VST3.8.1)
+            vst_ver: v3.8.1_build_84
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
