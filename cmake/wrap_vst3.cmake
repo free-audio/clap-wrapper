@@ -23,6 +23,7 @@ function(private_add_vst3_wrapper_sources)
             ${sd}/src/detail/vst3/plugview.h
             ${sd}/src/detail/vst3/plugview.cpp
             ${sd}/src/detail/vst3/state.h
+            ${sd}/src/detail/vst3/timer_schedule.h
             ${sd}/src/detail/vst3/process.h
             ${sd}/src/detail/vst3/process.cpp
             ${sd}/src/detail/vst3/categories.h
