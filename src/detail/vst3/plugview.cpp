@@ -118,7 +118,7 @@ tresult PLUGIN_API WrappedView::attached(void *parent, FIDString /*type*/)
   ensure_ui();
   _extgui->set_parent(_plugin, &_window);
   _attached = true;
-  if (_extgui->can_resize(_plugin))
+  if (!announce_size() && _extgui->can_resize(_plugin))
   {
     uint32_t w = _rect.getWidth();
     uint32_t h = _rect.getHeight();
@@ -131,6 +131,25 @@ tresult PLUGIN_API WrappedView::attached(void *parent, FIDString /*type*/)
   }
   _extgui->show(_plugin);
   return kResultOk;
+}
+
+// The plugin may have taken another size in set_parent(), say for the scale of the screen the
+// host's window is on. False if it has not, or if the size is the host's to say.
+bool WrappedView::announce_size()
+{
+  uint32_t w, h;
+  if (_sizeFromHost || !_plugFrame || !_extgui->get_size(_plugin, &w, &h)) return false;
+
+  auto requestedRect = _rect;
+  requestedRect.right = requestedRect.left + (int32)w;
+  requestedRect.bottom = requestedRect.top + (int32)h;
+  if (requestedRect.getWidth() == _rect.getWidth() && requestedRect.getHeight() == _rect.getHeight())
+    return false;
+
+  _announcingSize = true;
+  _plugFrame->resizeView(this, &requestedRect);
+  _announcingSize = false;
+  return true;
 }
 
 tresult PLUGIN_API WrappedView::removed()
@@ -161,6 +180,13 @@ tresult PLUGIN_API WrappedView::getSize(ViewRect *size)
   ensure_ui();
   if (size)
   {
+    if (_announcingSize)
+    {
+      // the size the host knows: hosts that follow the SDK's editorhost compare it with the
+      // requested one, and do nothing if they are the same
+      *size = _rect;
+      return kResultOk;
+    }
     uint32_t w, h;
     if (_extgui->get_size(_plugin, &w, &h))
     {
@@ -182,6 +208,7 @@ tresult PLUGIN_API WrappedView::onSize(ViewRect *newSize)
   if (!newSize) return kResultFalse;
 
   _rect = *newSize;
+  if (!_announcingSize) _sizeFromHost = true;
   if (_created && _attached)
   {
     if (_extgui->can_resize(_plugin))

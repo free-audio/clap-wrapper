@@ -98,6 +98,7 @@ class WrappedView : public Steinberg::IPlugView,
   void ensure_ui();
   void drop_ui();
   void releaseAdditionalReferences();
+  bool announce_size();
   const clap_plugin_t *_plugin = nullptr;
   const clap_plugin_gui_t *_extgui = nullptr;
   std::function<void()> _onReleaseAdditionalReferences = nullptr, _onRunLoopChanged = nullptr;
@@ -107,6 +108,8 @@ class WrappedView : public Steinberg::IPlugView,
   ViewRect _rect = {0, 0, 0, 0};
   bool _created = false;
   bool _attached = false;
+  bool _sizeFromHost = false;    // the host has set a size
+  bool _announcingSize = false;  // in the resizeView() of announce_size()
 
 #if LIN
  public:
