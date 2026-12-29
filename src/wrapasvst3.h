@@ -119,6 +119,13 @@ struct wrapper_context_menu_item
   void vst3_to_clap(clap_id action_id);
 };
 
+// the parameter of queryInterface(), as DEFINE_INTERFACES names it
+#if VST_VERSION >= 0x030801
+#define CLAP_WRAPPER_QUERIED_IID _iid
+#else
+#define CLAP_WRAPPER_QUERIED_IID iid
+#endif
+
 class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
                    public Steinberg::Vst::IMidiMapping,
                    public Steinberg::Vst::INoteExpressionController,
@@ -255,7 +262,7 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   OBJ_METHODS(ClapAsVst3, SingleComponentEffect)
   DEFINE_INTERFACES
   // dynamic interfaces
-  if (::Steinberg::FUnknownPrivate::iidEqual(iid, IMidiMapping::iid))
+  if (::Steinberg::FUnknownPrivate::iidEqual(CLAP_WRAPPER_QUERIED_IID, IMidiMapping::iid))
   {
     // when queried for the IMididMapping interface, check if the CLAP supports MIDI dialect on the MIDI Input busses and only return IMidiMapping then
     if (_useIMidiMapping)
@@ -263,35 +270,37 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
       DEF_INTERFACE(IMidiMapping)
     }
   }
-  if (::Steinberg::FUnknownPrivate::iidEqual(iid, IContextMenuTarget::iid))
+  if (::Steinberg::FUnknownPrivate::iidEqual(CLAP_WRAPPER_QUERIED_IID, IContextMenuTarget::iid))
   {
     if (_plugin && _plugin->_ext._contextmenu)
     {
       DEF_INTERFACE(IContextMenuTarget);
     }
   }
-  if (::Steinberg::FUnknownPrivate::iidEqual(iid, IPlugInEntryPoint::iid))
+  if (::Steinberg::FUnknownPrivate::iidEqual(CLAP_WRAPPER_QUERIED_IID, IPlugInEntryPoint::iid))
   {
     if (_plugin && _plugin->_ext._ara)
     {
       DEF_INTERFACE(IPlugInEntryPoint)
     }
   }
-  if (::Steinberg::FUnknownPrivate::iidEqual(iid, IPlugInEntryPoint2::iid))
+  if (::Steinberg::FUnknownPrivate::iidEqual(CLAP_WRAPPER_QUERIED_IID, IPlugInEntryPoint2::iid))
   {
     if (_plugin && _plugin->_ext._ara)
     {
       DEF_INTERFACE(IPlugInEntryPoint2)
     }
   }
-  if (::Steinberg::FUnknownPrivate::iidEqual(iid, Presonus::IGainReductionInfo::iid))
+  if (::Steinberg::FUnknownPrivate::iidEqual(CLAP_WRAPPER_QUERIED_IID,
+                                             Presonus::IGainReductionInfo::iid))
   {
     if (_plugin && _plugin->_ext._gainreduc)
     {
       DEF_INTERFACE(Presonus::IGainReductionInfo);
     }
   }
-  if (::Steinberg::FUnknownPrivate::iidEqual(iid, Steinberg::Vst::ChannelContext::IInfoListener::iid))
+  if (::Steinberg::FUnknownPrivate::iidEqual(CLAP_WRAPPER_QUERIED_IID,
+                                             Steinberg::Vst::ChannelContext::IInfoListener::iid))
   {
     if (_plugin && _plugin->_ext._trackinfo)
     {
@@ -299,7 +308,8 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
     }
   }
 
-  if (::Steinberg::FUnknownPrivate::iidEqual(iid, Steinberg::Vst::IPrefetchableSupport::iid))
+  if (::Steinberg::FUnknownPrivate::iidEqual(CLAP_WRAPPER_QUERIED_IID,
+                                             Steinberg::Vst::IPrefetchableSupport::iid))
   {
     if (_plugin && _plugin->_ext._render)
     {
@@ -308,7 +318,7 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   }
 
   // add any other interfaces here:
-  //if (::Steinberg::FUnknownPrivate::iidEqual(iid, IExampleSomething::iid))
+  //if (::Steinberg::FUnknownPrivate::iidEqual(CLAP_WRAPPER_QUERIED_IID, IExampleSomething::iid))
   //{
   //  DEF_INTERFACE(IExampleSomething)
   //}
