@@ -74,6 +74,7 @@ class ProcessAdapter
   void process(Steinberg::Vst::ProcessData &data);
   void flush();
   void processOutputParams(Steinberg::Vst::ProcessData &data);
+  void updateSilenceFlags();
   void activateAudioBus(Steinberg::Vst::BusDirection dir, Steinberg::int32 index,
                         Steinberg::TBool state);
 

@@ -432,7 +432,10 @@ void ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
       }
     }
     if (doProcess)
+    {
       _plugin->process(_plugin, &_processData);
+      updateSilenceFlags();
+    }
     else
     {
       if (_ext_params)
@@ -456,6 +459,27 @@ void ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
   processOutputParams(data);
 
   _vstdata = nullptr;
+}
+
+// The host may hand us the output with its silence flags set, and it is the plugin that has to clear
+// them. CLAP plugins do not know about them, so flag the channels that really are silent here.
+void ProcessAdapter::updateSilenceFlags()
+{
+  const auto numBusses = _audiooutputs->size();
+  for (auto i = 0U; i < numBusses; ++i)
+  {
+    auto &bus = _vstdata->outputs[i];
+    bus.silenceFlags = 0;
+    for (auto c = 0; c < bus.numChannels && c < 64; ++c)
+    {
+      const auto *samples = bus.channelBuffers32[c];
+      if (samples &&
+          std::all_of(samples, samples + _vstdata->numSamples, [](float s) { return s == 0.f; }))
+      {
+        bus.silenceFlags |= (Steinberg::uint64)1 << c;
+      }
+    }
+  }
 }
 
 void ProcessAdapter::processOutputParams(Steinberg::Vst::ProcessData &data)
