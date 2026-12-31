@@ -1,4 +1,5 @@
 #include "wrapasvst3.h"
+#include <algorithm>
 #include <pluginterfaces/base/ibstream.h>
 #include <pluginterfaces/base/ustring.h>
 #include <pluginterfaces/vst/ivstevents.h>
@@ -234,7 +235,8 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
         this->_largestBlocksize, this->eventInputs.size(), this->eventOutputs.size(), parameters,
         componentHandler, this, _gesturedparameters,
         _expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_PRESSURE,
-        _expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_TUNING);
+        _expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_TUNING,
+        _inputDialects);
 
     // the freshly created ProcessAdapter needs the current bus activation states
     updateAudioBusses();
@@ -545,6 +547,7 @@ tresult PLUGIN_API ClapAsVst3::setProcessing(TBool state)
       // VST3 has no specific reset - but it should happen when setprocessing is being called
       // https://steinbergmedia.github.io/vst3_dev_portal/pages/Technical+Documentation/Workflow+Diagrams/Audio+Processor+Call+Sequence.html
       _plugin->reset();
+      if (_processAdapter) _processAdapter->requestNoteReset();
 
       _processEverCalled = false;
     }
@@ -762,7 +765,8 @@ tresult PLUGIN_API ClapAsVst3::getParamStringByValue(Vst::ParamID id, Vst::Param
   if (param->getInfo().flags & Vst::ParameterInfo::kIsProgramChange)
   {
     std::string program("Program ");
-    program.append(std::to_string((int)val));
+    // MIDI programs count from 1, as in the program list of the channel's unit
+    program.append(std::to_string((int)val + (param->isMidi ? 1 : 0)));
     UString wrapper(&string[0], str16BufferSize(Steinberg::Vst::String128));
 
     wrapper.assign(program.c_str(), (Steinberg::int32)(program.size() + 1));
@@ -886,16 +890,13 @@ tresult PLUGIN_API ClapAsVst3::getMidiControllerAssignment(int32 busIndex, int16
                                                            Vst::CtrlNumber midiControllerNumber,
                                                            Vst::ParamID &id /*out*/)
 {
-  // for my first Event bus and for MIDI channel 0 and for MIDI CC Volume only
-  if (busIndex == 0)  // && channel == 0) // && midiControllerNumber == Vst::kCtrlVolume)
-  {
-    if (midiControllerNumber < Vst::kCountCtrlNumber)  // with program change
-    {
-      id = _IMidiMappingIDs[channel][midiControllerNumber];
-      return kResultTrue;
-    }
-  }
-  return kResultFalse;
+  // The first event bus only. A host may ask for channels the plugin did not declare,
+  // and those have no parameters.
+  if (busIndex != 0 || channel < 0 || channel >= _numMidiChannels) return kResultFalse;
+  if (midiControllerNumber < 0 || midiControllerNumber >= Vst::kCountCtrlNumber) return kResultFalse;
+
+  id = _IMidiMappingIDs[channel][midiControllerNumber];
+  return kResultTrue;
 }
 
 //----from IPrefetchableSupport--------------------------------
@@ -947,7 +948,7 @@ tresult PLUGIN_API ClapAsVst3::setChannelContextInfos(Vst::IAttributeList *list 
 /** Returns number of supported note change types for event bus index and channel. */
 int32 ClapAsVst3::getNoteExpressionCount(int32 busIndex, int16 channel)
 {
-  if (busIndex == 0 && channel == 0)
+  if (busIndex == 0 && channel >= 0 && channel < _numMidiChannels)
   {
     return _noteExpressions.getNoteExpressionCount();
   }
@@ -958,7 +959,7 @@ int32 ClapAsVst3::getNoteExpressionCount(int32 busIndex, int16 channel)
 tresult ClapAsVst3::getNoteExpressionInfo(int32 busIndex, int16 channel, int32 noteExpressionIndex,
                                           Vst::NoteExpressionTypeInfo &info /*out*/)
 {
-  if (busIndex == 0 && channel == 0)
+  if (busIndex == 0 && channel >= 0 && channel < _numMidiChannels)
   {
     return _noteExpressions.getNoteExpressionInfo(noteExpressionIndex, info);
   }
@@ -1163,13 +1164,18 @@ void ClapAsVst3::addAudioBusFrom(uint32_t index, const clap_audio_port_info_t *i
 
 void ClapAsVst3::addMIDIBusFrom(const clap_note_port_info_t *info, uint32_t index, bool is_input)
 {
-  if ((info->supported_dialects & CLAP_NOTE_DIALECT_MIDI) ||
-      (info->supported_dialects & CLAP_NOTE_DIALECT_CLAP))
+  // Input can be handed over as CLAP notes or as MIDI 1.0. Output is taken from MIDI 2.0
+  // as well, reduced to what VST3 has.
+  uint32_t usable = CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI | CLAP_NOTE_DIALECT_MIDI_MPE;
+  if (!is_input) usable |= CLAP_NOTE_DIALECT_MIDI2;
+
+  if (info->supported_dialects & usable)
   {
-    auto numchannels = 16;
+    uint32_t numchannels = maxMidiChannels;
     if (_vst3specifics)
     {
-      numchannels = _vst3specifics->getNumMIDIChannels(_plugin->_plugin, index);
+      numchannels =
+          (std::min)(_vst3specifics->getNumMIDIChannels(_plugin->_plugin, index), maxMidiChannels);
     }
 
     Steinberg::char16 name16[256];
@@ -1272,7 +1278,8 @@ void ClapAsVst3::setupWrapperSpecifics(const clap_plugin_t *plugin)
   _vst3specifics = (clap_plugin_as_vst3_t *)plugin->get_extension(plugin, CLAP_PLUGIN_AS_VST3);
   if (_vst3specifics)
   {
-    _numMidiChannels = _vst3specifics->getNumMIDIChannels(_plugin->_plugin, 0);
+    _numMidiChannels = static_cast<uint8_t>(
+        (std::min)(_vst3specifics->getNumMIDIChannels(_plugin->_plugin, 0), maxMidiChannels));
     _expressionmap = _vst3specifics->supportedNoteExpressions(_plugin->_plugin);
   }
 }
@@ -1280,6 +1287,7 @@ void ClapAsVst3::setupWrapperSpecifics(const clap_plugin_t *plugin)
 bool ClapAsVst3::checkMIDIDialectSupport()
 {
   // check if the plugin supports noteports and if one of the note ports supports MIDI dialect
+  // MPE is plain MIDI 1.0 as well, with a meaning to its channels
   if (auto noteports = _plugin->_ext._noteports; noteports)
   {
     auto numMIDIInputs = noteports->count(_plugin->_plugin, true);
@@ -1288,7 +1296,7 @@ bool ClapAsVst3::checkMIDIDialectSupport()
       clap_note_port_info_t info;
       if (noteports->get(_plugin->_plugin, i, true, &info))
       {
-        if (info.supported_dialects & CLAP_NOTE_DIALECT_MIDI)
+        if (info.supported_dialects & (CLAP_NOTE_DIALECT_MIDI | CLAP_NOTE_DIALECT_MIDI_MPE))
         {
           return true;
         }
@@ -1373,6 +1381,8 @@ void ClapAsVst3::setupMIDIBusses(const clap_plugin_t *plugin, const clap_plugin_
     clap_note_port_info_t info;
     if (noteports->get(plugin, i, true, &info))
     {
+      // all input goes to the first port, so that is the one that decides
+      if (i == 0) _inputDialects = info.supported_dialects;
       addMIDIBusFrom(&info, i, true);
     }
   }
@@ -1393,6 +1403,15 @@ void ClapAsVst3::setupParameters(const clap_plugin_t *plugin, const clap_plugin_
   // clear the units, they will be rebuild during the parameter conversion
   _moduleToUnit.clear();
   units.clear();
+
+  // so are the program lists and the note expressions: this runs again for a rescan
+  for (const auto &list : programLists)
+  {
+    if (list) list->removeDependent(this);
+  }
+  programLists.clear();
+  programIndexMap.clear();
+  _noteExpressions.removeAll();
 
   {
     Vst::UnitInfo rootInfo;
@@ -1497,8 +1516,9 @@ void ClapAsVst3::setupParameters(const clap_plugin_t *plugin, const clap_plugin_
   // setting up noteexpression
 
   if (_expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_VOLUME)
-    _noteExpressions.addNoteExpressionType(new Vst::NoteExpressionType(
-        Vst::NoteExpressionTypeIDs::kVolumeTypeID, S16("Volume"), S16("Vol"), S16(""), 0, nullptr, 0));
+    _noteExpressions.addNoteExpressionType(
+        new Vst::NoteExpressionType(Vst::NoteExpressionTypeIDs::kVolumeTypeID, S16("Volume"), S16("Vol"),
+                                    S16(""), 0, 0.25 /* 0 dB */, 0., 1., 0, 0));
   if (_expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_PAN)
 
     _noteExpressions.addNoteExpressionType(new Vst::NoteExpressionType(
@@ -1806,15 +1826,11 @@ void ClapAsVst3::param_rescan(clap_param_rescan_flags flags)
   if (this->componentHandler) this->componentHandler->restartComponent(vstflags);
 }
 
-void ClapAsVst3::param_clear(clap_id param, clap_param_clear_flags flags)
+void ClapAsVst3::param_clear(clap_id /*param*/, clap_param_clear_flags /*flags*/)
 {
-  auto vst3id = param & 0x7FFFFFFF;
-  // auto* p = (Vst3Parameter*)(parameters.getParameter(param & 0x7FFFFFFF));
-  if (flags & CLAP_PARAM_CLEAR_ALL)
-  {
-    this->parameters.removeParameter(vst3id);
-  }
-  // all other flags can not be really mapped to VST3 functions
+  // VST3 has no way to ask a host to drop its references or automations. The parameter
+  // itself stays until the CLAP_PARAM_RESCAN_ALL that CLAP requires when one goes away:
+  // removing a single one from the SDK's container shifts the ids of all after it.
 }
 
 // request_flush requests a defered call to flush if there is no processing
@@ -2148,7 +2164,8 @@ void ClapAsVst3::onIdle()
       // setup a ProcessAdapter just for flush with no audio
       Clap::ProcessAdapter pa;
       pa.setupProcessing(_plugin->_plugin, _plugin->_ext._params, audioInputs, audioOutputs, 0, 0, 0,
-                         this->parameters, componentHandler, this, _gesturedparameters, false, false);
+                         this->parameters, componentHandler, this, _gesturedparameters, false, false,
+                         _inputDialects);
       auto thisFn = _plugin->AlwaysAudioThread();  // just to pacify the clap-helper
 
       pa.flush();

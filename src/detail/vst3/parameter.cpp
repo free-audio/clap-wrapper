@@ -140,22 +140,26 @@ Vst3Parameter *Vst3Parameter::create(uint8_t bus, uint8_t channel, uint8_t cc, V
 
   v.id = id;
 
-  auto name = "controller";
-  // the long name might contain the module name
-  // this will change when we split the module to units
-  std::string fullname("MIDI");
-  if (!fullname.empty())
+  std::string name;
+  switch (cc)
   {
-    fullname.append("/");
+    case Vst::ControllerNumbers::kAfterTouch:
+      name = "Aftertouch";
+      break;
+    case Vst::ControllerNumbers::kPitchBend:
+      name = "Pitch Bend";
+      break;
+    case Vst::ControllerNumbers::kCtrlProgramChange:
+      name = "Program Change";
+      break;
+    default:
+      name = "CC " + std::to_string(cc);
+      break;
   }
-  fullname.append("controller");
-  if (fullname.size() >= str16BufferSize(v.title))
-  {
-    fullname = "controller";
-  }
+  const auto fullname = "MIDI Ch " + std::to_string(channel + 1) + " " + name;
 
   utf8_to_utf16l(fullname.c_str(), (uint16_t *)(v.title), str16BufferSize(v.title));
-  utf8_to_utf16l(name, (uint16_t *)v.shortTitle, str16BufferSize(v.shortTitle));
+  utf8_to_utf16l(name.c_str(), (uint16_t *)v.shortTitle, str16BufferSize(v.shortTitle));
 
   // str8ToStr16(v.title, fullname.c_str(), str16BufferSize(v.title));
   // TODO: string shrink algorithm shortening the string a bit
@@ -179,6 +183,7 @@ Vst3Parameter *Vst3Parameter::create(uint8_t bus, uint8_t channel, uint8_t cc, V
   if (cc == Vst::ControllerNumbers::kPitchBend)
   {
     v.stepCount = 16383;
+    v.defaultNormalizedValue = 0.5;  // the centre, not all the way down
   }
 
   return new Vst3Parameter(v, bus, channel, cc);

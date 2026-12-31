@@ -569,9 +569,13 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   // because notifyProgramListChange() is not for a background thread.
   std::atomic<bool> _presetListChanged{false};
 
+  // the note dialects of the first input port
+  uint32_t _inputDialects = CLAP_NOTE_DIALECT_CLAP;
+
   // for IMidiMapping
+  static constexpr uint32_t maxMidiChannels = 16;
   bool _useIMidiMapping = false;
-  Vst::ParamID _IMidiMappingIDs[16][Vst::ControllerNumbers::kCountCtrlNumber] =
+  Vst::ParamID _IMidiMappingIDs[maxMidiChannels][Vst::ControllerNumbers::kCountCtrlNumber] =
       {};  // 16 MappingIDs for 16 Channels
   bool _IMidiMappingEasy = true;
   uint8_t _numMidiChannels = 16;
