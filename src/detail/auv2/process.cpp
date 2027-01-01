@@ -25,6 +25,21 @@ inline bool isParameterEvent(uint16_t type)
   return type == CLAP_EVENT_PARAM_VALUE || type == CLAP_EVENT_PARAM_MOD;
 }
 
+inline bool isMIDIEvent(uint16_t type)
+{
+  return !isParameterEvent(type) && type != CLAP_EVENT_PARAM_GESTURE_BEGIN &&
+         type != CLAP_EVENT_PARAM_GESTURE_END;
+}
+
+// MusicDevice velocities are 0..127 and may be fractional. Whole numbers get the value the
+// MIDI 2.0 translation rules give them (64 is the center, 127 the maximum).
+inline uint16_t velocityToMIDI2(float velocity)
+{
+  const double v = std::clamp(static_cast<double>(velocity), 0.0, 127.0);
+  return static_cast<uint16_t>(
+      std::lround(v <= 64.0 ? v * 512.0 : 32768.0 + (v - 64.0) * 32767.0 / 63.0));
+}
+
 ProcessAdapter::~ProcessAdapter()
 {
   if (_input_ports)
@@ -164,16 +179,151 @@ void ProcessAdapter::setupProcessing(ausdk::AUScope &audioInputs, ausdk::AUScope
   _out_events.try_push = output_events_try_push;
 
   _events.clear();
-  _events.reserve(8192);
+  _events.reserve(kQueueCapacity);
   _eventindices.clear();
   _eventindices.reserve(_events.capacity());
-  _sysexBuffers.prepare(16);
+  _translatedindices.reserve(_events.capacity());
+  _deferredEvents.clear();
+  _deferredEvents.reserve(kQueueCapacity);
+  _limit = {};
+  _deferredLimit = {};
+  _sysexBuffers.prepare(16, kSysExSlotBytes);
 
   _out_events.ctx = this;
 
   _gesturedParameters.reserve(8192);
+}
 
-  _activeNotes.reserve(32);
+// Which release an event is, as channel * 256 + (key or 128 + controller), or -1. These are
+// the events that end something sounding, so losing one would leave a note hanging.
+int ProcessAdapter::releaseSlot(const clap_multi_event_t &event)
+{
+  const auto controllerSlot = [](int channel, int controller, bool isUp)
+  {
+    const bool pedalUp = (controller == 64 || controller == 66) && isUp;
+    const bool channelMode = controller >= 120 && controller != 122;
+    return (pedalUp || channelMode) ? channel * 256 + 128 + controller : -1;
+  };
+
+  switch (event.header.type)
+  {
+    case CLAP_EVENT_NOTE_OFF:
+      return (event.note.channel & 0x0F) * 256 + (event.note.key & 0x7F);
+    case CLAP_EVENT_MIDI:
+    {
+      const int status = event.midi.data[0] & 0xF0;
+      const int channel = event.midi.data[0] & 0x0F;
+      const int data1 = event.midi.data[1] & 0x7F;
+      const int data2 = event.midi.data[2] & 0x7F;
+      if (status == 0x80 || (status == 0x90 && data2 == 0)) return channel * 256 + data1;
+      if (status == 0xB0) return controllerSlot(channel, data1, data2 < 64);
+      return -1;
+    }
+    case CLAP_EVENT_MIDI2:
+    {
+      const uint32_t word = event.midi2.data[0];
+      if ((word >> 28) != 0x4u) return -1;
+      const int channel = (word >> 16) & 0x0F;
+      const int index = (word >> 8) & 0x7F;
+      if (((word >> 20) & 0x0Fu) == 0x8u) return channel * 256 + index;
+      if (((word >> 20) & 0x0Fu) == 0xBu)
+        return controllerSlot(channel, index, event.midi2.data[1] < 0x80000000u);
+      return -1;
+    }
+    default:
+      return -1;
+  }
+}
+
+// Keeps the queue bounded while the host sends MIDI but does not render. The offsets of a
+// queue that long are from many blocks and say nothing about the order any more, so they are
+// dropped and the events stay in the order they arrived. From then on only releases get in,
+// one per key and pedal: no note is started any more, so the first one ends them all.
+bool ProcessAdapter::admit(std::vector<clap_multi_event_t> &events, QueueLimit &limit,
+                           clap_multi_event_t &event)
+{
+  if (isMIDIEvent(event.header.type))
+  {
+    if (!limit.full && limit.numMIDI >= kMaxQueuedMIDI)
+    {
+      limit.full = true;
+      for (auto &e : events) e.header.time = 0;
+    }
+    if (limit.full)
+    {
+      const int slot = releaseSlot(event);
+      if (slot < 0) return false;
+      if (limit.released[static_cast<size_t>(slot)])
+      {
+        // a second note of its own id on this key: let the release that is queued end both
+        if (event.header.type == CLAP_EVENT_NOTE_OFF)
+        {
+          const auto queued = std::find_if(events.rbegin(), events.rend(),
+                                           [&event](const auto &e)
+                                           {
+                                             return e.header.type == CLAP_EVENT_NOTE_OFF &&
+                                                    e.note.channel == event.note.channel &&
+                                                    e.note.key == event.note.key;
+                                           });
+          if (queued != events.rend() && queued->note.note_id != event.note.note_id)
+            queued->note.note_id = -1;
+        }
+        return false;
+      }
+      limit.released.set(static_cast<size_t>(slot));
+    }
+    ++limit.numMIDI;
+  }
+  if (limit.full) event.header.time = 0;
+  return true;
+}
+
+void ProcessAdapter::enqueue(clap_multi_event_t event)
+{
+  if (_delivering)
+  {
+    if (admit(_deferredEvents, _deferredLimit, event)) _deferredEvents.emplace_back(event);
+    return;
+  }
+  if (!admit(_events, _limit, event)) return;
+  _eventindices.emplace_back(_events.size());
+  _events.emplace_back(event);
+}
+
+void ProcessAdapter::beginDelivery()
+{
+  _delivering = true;
+  _sysexInDelivery = _sysexBuffers.used();
+}
+
+void ProcessAdapter::endDelivery()
+{
+  _delivering = false;
+  for (const auto &event : _deferredEvents) enqueue(event);
+  _deferredEvents.clear();
+  _deferredLimit = {};
+}
+
+void ProcessAdapter::settlePendingEvents()
+{
+  sortEventIndices();
+
+  // bring _events itself into that order, in place: ties are resolved by position
+  for (size_t i = 0; i < _events.size(); ++i)
+  {
+    if (_eventindices[i] == i) continue;
+    const auto first = _events[i];
+    size_t to = i;
+    for (size_t from = _eventindices[to]; from != i; from = _eventindices[to])
+    {
+      _events[to] = _events[from];
+      _eventindices[to] = to;
+      to = from;
+    }
+    _events[to] = first;
+    _eventindices[to] = to;
+  }
+  for (auto &e : _events) e.header.time = 0;
 }
 
 void ProcessAdapter::sortEventIndices()
@@ -246,8 +396,157 @@ void ProcessAdapter::reset()
                 _events.end());
   _eventindices.clear();
   for (size_t i = 0; i < _events.size(); ++i) _eventindices.emplace_back(i);
-  _activeNotes.clear();
+  _limit = {};
   _sysexBuffers.reset();
+  for (auto &channel : _channels) channel.resetControllers();
+}
+
+void ProcessAdapter::addExpressionInOrder(const clap_event_header_t &at, clap_note_expression expression,
+                                          int32_t note_id, int16_t channel, int16_t key, double value)
+{
+  // never reallocate here; only a queue that ran full can get this far
+  if (_events.size() == _events.capacity()) return;
+
+  clap_multi_event n;
+  n.header.size = sizeof(clap_event_note_expression_t);
+  n.header.time = at.time;
+  n.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+  n.header.type = CLAP_EVENT_NOTE_EXPRESSION;
+  n.header.flags = at.flags;
+  n.noteexpression.expression_id = expression;
+  n.noteexpression.note_id = note_id;
+  n.noteexpression.port_index = 0;
+  n.noteexpression.channel = channel;
+  n.noteexpression.key = key;
+  n.noteexpression.value = value;
+  _translatedindices.emplace_back(_events.size());
+  _events.emplace_back(n);
+}
+
+// Runs over the sorted events of the block, because the order in which the host queued them
+// need not be the order in which they apply. Pitch bend and channel pressure are still raw
+// MIDI here and are replaced by their expression; other controllers stay as they are.
+void ProcessAdapter::translateControllers()
+{
+  _translatedindices.clear();
+  for (size_t i = 0; i < _eventindices.size(); ++i)
+  {
+    const auto index = _eventindices[i];
+    _translatedindices.emplace_back(index);
+
+    const auto event = _events[index];
+    if (event.header.type == CLAP_EVENT_NOTE_ON)
+    {
+      const auto &note = event.note;
+      const auto &state = _channels[note.channel & 0x0F];
+      if (const double tuning = state.tuning(); tuning != 0.0)
+      {
+        // StartNote() queues the fraction of its pitch right behind the note: one value for both
+        auto *next = (i + 1 < _eventindices.size()) ? &_events[_eventindices[i + 1]] : nullptr;
+        if (note.note_id >= 0 && next && next->header.type == CLAP_EVENT_NOTE_EXPRESSION &&
+            next->noteexpression.expression_id == CLAP_NOTE_EXPRESSION_TUNING &&
+            next->noteexpression.note_id == note.note_id)
+          next->noteexpression.value += tuning;
+        else
+          addExpressionInOrder(event.header, CLAP_NOTE_EXPRESSION_TUNING, note.note_id, note.channel,
+                               note.key, tuning);
+      }
+      if (state.pressure != 0)
+      {
+        addExpressionInOrder(event.header, CLAP_NOTE_EXPRESSION_PRESSURE, note.note_id, note.channel,
+                             note.key, state.pressure / 127.0);
+      }
+      continue;
+    }
+    if (event.header.type != CLAP_EVENT_MIDI) continue;
+
+    const int16_t channel = event.midi.data[0] & 0x0F;
+    const uint8_t data1 = event.midi.data[1] & 0x7F;
+    const uint8_t data2 = event.midi.data[2] & 0x7F;
+    auto &state = _channels[channel];
+    const auto replaceByExpression = [&](clap_note_expression expression, double value)
+    {
+      auto &n = _events[index];
+      n.header.type = CLAP_EVENT_NOTE_EXPRESSION;
+      n.header.size = sizeof(clap_event_note_expression_t);
+      n.noteexpression.expression_id = expression;
+      n.noteexpression.note_id = -1;
+      n.noteexpression.port_index = 0;
+      n.noteexpression.channel = channel;
+      n.noteexpression.key = -1;  // channel-wide (wildcard key)
+      n.noteexpression.value = value;
+    };
+
+    switch (event.midi.data[0] & 0xF0)
+    {
+      case 0xD0:
+        state.pressure = data1;
+        replaceByExpression(CLAP_NOTE_EXPRESSION_PRESSURE, data1 / 127.0);  // range 0..1
+        break;
+      case 0xE0:
+        state.bend = static_cast<uint16_t>((data2 << 7) | data1);
+        replaceByExpression(CLAP_NOTE_EXPRESSION_TUNING, state.tuning());  // semitones
+        break;
+      case 0xB0:
+        switch (data1)
+        {
+          case 101:
+            state.rpnMSB = data2;
+            break;
+          case 100:
+            state.rpnLSB = data2;
+            break;
+          case 99:  // an NRPN is selected instead
+          case 98:
+            state.rpnMSB = state.rpnLSB = 127;
+            break;
+          case 6:
+            if (state.rpnMSB != 0) break;
+            if (state.rpnLSB == 0)
+            {
+              state.bendRange = data2;
+            }
+            else if (state.rpnLSB == 6 && (channel == 0 || channel == 15))
+            {
+              // MPE configuration: the zone's member channels start at +/- 48 semitones, and
+              // those that are no longer in it go back to the default
+              const int step = (channel == 0) ? 1 : -1;
+              const int members = std::min<int>(data2, 15);
+              const int changed = std::max<int>(members, state.zoneMembers);
+              state.bendRange = 2.0;
+              for (int m = 1; m <= changed; ++m)
+                _channels[channel + m * step].bendRange = (m <= members) ? 48.0 : 2.0;
+              state.zoneMembers = static_cast<uint8_t>(members);
+              if (members > 0)
+              {
+                // the other zone keeps what this one and the two manager channels leave
+                auto &other = _channels[15 - channel].zoneMembers;
+                other = static_cast<uint8_t>(std::min<int>(other, std::max(0, 14 - members)));
+              }
+            }
+            break;
+          case 38:  // cents
+            if (state.rpnMSB == 0 && state.rpnLSB == 0)
+              state.bendRange = std::floor(state.bendRange) + data2 / 100.0;
+            break;
+          case 121:
+            // The plugin gets the controller too, but need not know that it concerns the
+            // expressions it was sent instead of pitch bend and pressure.
+            if (state.tuning() != 0.0)
+              addExpressionInOrder(event.header, CLAP_NOTE_EXPRESSION_TUNING, -1, channel, -1, 0.0);
+            if (state.pressure != 0)
+              addExpressionInOrder(event.header, CLAP_NOTE_EXPRESSION_PRESSURE, -1, channel, -1, 0.0);
+            state.resetControllers();
+            break;
+          default:
+            break;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  _eventindices.swap(_translatedindices);
 }
 
 void ProcessAdapter::process(ProcessData &data)
@@ -267,6 +566,7 @@ void ProcessAdapter::process(ProcessData &data)
     }
   }
   sortEventIndices();
+  if (_preferred_midi_dialect == CLAP_NOTE_DIALECT_CLAP) translateControllers();
   _processData.frames_count = data.numSamples;
   _transport.flags = 0;
 
@@ -376,7 +676,8 @@ void ProcessAdapter::process(ProcessData &data)
   // clean up and prepare the events for the next cycle
   _events.clear();
   _eventindices.clear();
-  _sysexBuffers.reset();
+  _limit = {};
+  _sysexBuffers.releaseFirst(_sysexInDelivery);  // the rest came in meanwhile, for the next block
 }
 
 uint32_t ProcessAdapter::input_events_size(const struct clap_input_events *list)
@@ -414,30 +715,25 @@ bool ProcessAdapter::output_events_try_push(const struct clap_output_events *lis
   return self->enqueueOutputEvent(event);
 }
 
+// False means the event was lost for lack of room. One the wrapper has no use for is accepted.
 bool ProcessAdapter::enqueueOutputEvent(const clap_event_header_t *event)
 {
+  // the type numbers below are those of the core event space only
+  if (event->space_id != CLAP_CORE_EVENT_SPACE_ID) return true;
+
   switch (event->type)
   {
-    case CLAP_EVENT_NOTE_ON:
-    case CLAP_EVENT_NOTE_OFF:
-    case CLAP_EVENT_MIDI:
-    {
-      auto nevt = reinterpret_cast<const clap_multi_event_t *>(event);
-      _midiouts->send(*nevt);
-      return true;
-    }
     case CLAP_EVENT_NOTE_END:
-    case CLAP_EVENT_NOTE_CHOKE:
-      removeFromActiveNotes((const clap_event_note *)(event));
       return true;
       break;
+    case CLAP_EVENT_NOTE_CHOKE:
+    case CLAP_EVENT_NOTE_ON:
+    case CLAP_EVENT_NOTE_OFF:
     case CLAP_EVENT_NOTE_EXPRESSION:
-    {
-      auto nevt = reinterpret_cast<const clap_multi_event_t *>(event);
-      _midiouts->send(*nevt);
-      return true;
-    }
-    break;
+    case CLAP_EVENT_MIDI:
+    case CLAP_EVENT_MIDI_SYSEX:
+    case CLAP_EVENT_MIDI2:
+      return _midiouts->send(*reinterpret_cast<const clap_multi_event_t *>(event));
     case CLAP_EVENT_PARAM_VALUE:
     {
       auto ev = (clap_event_param_value *)event;
@@ -475,53 +771,10 @@ bool ProcessAdapter::enqueueOutputEvent(const clap_event_header_t *event)
       return true;
       break;
 
-    case CLAP_EVENT_MIDI_SYSEX:
-    {
-      auto nevt = reinterpret_cast<const clap_multi_event_t *>(event);
-      _midiouts->send(*nevt);
-      return true;
-    }
-    break;
-    case CLAP_EVENT_MIDI2:
-    {
-      auto nevt = reinterpret_cast<const clap_multi_event_t *>(event);
-      _midiouts->send(*nevt);
-      return true;
-    }
-    break;
     default:
       break;
   }
-  return false;
-}
-
-void ProcessAdapter::addToActiveNotes(const clap_event_note *note)
-{
-  for (auto &i : _activeNotes)
-  {
-    if (!i.used)
-    {
-      i.note_id = note->note_id;
-      i.port_index = note->port_index;
-      i.channel = note->channel;
-      i.key = note->key;
-      i.used = true;
-      return;
-    }
-  }
-  _activeNotes.emplace_back(ActiveNote{true, note->note_id, note->port_index, note->channel, note->key});
-}
-
-void ProcessAdapter::removeFromActiveNotes(const clap_event_note *note)
-{
-  for (auto &i : _activeNotes)
-  {
-    if (i.used && i.port_index == note->port_index && i.channel == note->channel &&
-        i.note_id == note->note_id)
-    {
-      i.used = false;
-    }
-  }
+  return true;
 }
 
 void ProcessAdapter::processOutputEvents()
@@ -601,18 +854,7 @@ void ProcessAdapter::addMIDIEvent(UInt32 inStatus, UInt32 inData1, UInt32 inData
           n.midi.data[2] = inData2;
           break;
       }
-      this->_eventindices.emplace_back((this->_events.size()));
-      this->_events.emplace_back(n);
-      // Active-note bookkeeping backs note-expression translation and is only
-      // meaningful for typed CLAP notes; the n.note union fields are only valid
-      // when the CLAP branch above populated them.
-      if (_preferred_midi_dialect == CLAP_NOTE_DIALECT_CLAP)
-      {
-        if (noteOn)
-          addToActiveNotes(&n.note);
-        else
-          removeFromActiveNotes(&n.note);
-      }
+      enqueue(n);
       break;
     }
     case 0xA:  // polyphonic (per-key) pressure / aftertouch
@@ -641,61 +883,15 @@ void ProcessAdapter::addMIDIEvent(UInt32 inStatus, UInt32 inData1, UInt32 inData
         n.midi.data[1] = inData1;
         n.midi.data[2] = inData2;
       }
-      this->_eventindices.emplace_back((this->_events.size()));
-      this->_events.emplace_back(n);
+      enqueue(n);
       break;
-    case 0xD:  // channel pressure (2 bytes) -> channel-wide pressure expression
-      if (_preferred_midi_dialect == CLAP_NOTE_DIALECT_CLAP)
-      {
-        n.header.type = CLAP_EVENT_NOTE_EXPRESSION;
-        n.header.size = sizeof(clap_event_note_expression_t);
-        n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_PRESSURE;
-        n.noteexpression.note_id = -1;
-        n.noteexpression.port_index = 0;
-        n.noteexpression.channel = channel;
-        n.noteexpression.key = -1;                                // channel-wide (wildcard key)
-        n.noteexpression.value = 1.0 * (inData1 & 0x7F) / 127.0;  // range 0..1
-      }
-      else
-      {
-        n.header.type = CLAP_EVENT_MIDI;
-        n.header.size = sizeof(clap_event_midi_t);
-        n.midi.port_index = 0;
-        n.midi.data[0] = inStatus;
-        n.midi.data[1] = inData1;
-        n.midi.data[2] = inData2;
-      }
-      this->_eventindices.emplace_back((this->_events.size()));
-      this->_events.emplace_back(n);
-      break;
-    case 0xE:  // pitch bend -> channel-wide tuning expression (+/- 2 semitones)
-      if (_preferred_midi_dialect == CLAP_NOTE_DIALECT_CLAP)
-      {
-        const int bend14 = ((inData2 & 0x7F) << 7) | (inData1 & 0x7F);
-        n.header.type = CLAP_EVENT_NOTE_EXPRESSION;
-        n.header.size = sizeof(clap_event_note_expression_t);
-        n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_TUNING;
-        n.noteexpression.note_id = -1;
-        n.noteexpression.port_index = 0;
-        n.noteexpression.channel = channel;
-        n.noteexpression.key = -1;                                // channel-wide (wildcard key)
-        n.noteexpression.value = (bend14 - 8192) / 8192.0 * 2.0;  // semitones
-      }
-      else
-      {
-        n.header.type = CLAP_EVENT_MIDI;
-        n.header.size = sizeof(clap_event_midi_t);
-        n.midi.port_index = 0;
-        n.midi.data[0] = inStatus;
-        n.midi.data[1] = inData1;
-        n.midi.data[2] = inData2;
-      }
-      this->_eventindices.emplace_back((this->_events.size()));
-      this->_events.emplace_back(n);
-      break;
+    case 0xD:  // channel pressure (2 bytes)
+    case 0xE:  // pitch bend
+      // For the CLAP dialect process() turns these into expressions, where the order of the
+      // events and with it the state of the channel is known. See translateControllers().
     case 0xB:  // control change
     case 0xC:  // program change (2 bytes)
-      // CLAP has no generic typed event for these; forward as raw MIDI.
+      // CLAP has no generic typed event for the controllers and programs; forward as raw MIDI.
       n.header.type = CLAP_EVENT_MIDI;
       n.header.size = sizeof(clap_event_midi_t);
 
@@ -704,11 +900,32 @@ void ProcessAdapter::addMIDIEvent(UInt32 inStatus, UInt32 inData1, UInt32 inData
       n.midi.data[1] = inData1;
       n.midi.data[2] = inData2;
 
-      this->_eventindices.emplace_back((this->_events.size()));
-      this->_events.emplace_back(n);
+      enqueue(n);
       break;
-    case 0xF:
+    case 0xF:  // system common and realtime
+    {
+      // not SysEx, which has its own entry point, and not the undefined ones
+      constexpr uint16_t passedOn = 0xDD4E;  // F1-F3, F6, F8, FA-FC, FE, FF
+      if ((passedOn & (1U << channel)) == 0) break;
+      // A plugin that asked for CLAP events has the transport for this.
+      if (_preferred_midi_dialect == CLAP_NOTE_DIALECT_CLAP) break;
+      if (_preferred_midi_dialect == CLAP_NOTE_DIALECT_MIDI2)
+      {
+        const uint32_t word =
+            (0x1U << 28) | ((inStatus & 0xFFU) << 16) | ((inData1 & 0x7FU) << 8) | (inData2 & 0x7FU);
+        addMIDI2Event(&word, 1, deltaFrames);
+        break;
+      }
+      n.header.type = CLAP_EVENT_MIDI;
+      n.header.size = sizeof(clap_event_midi_t);
+
+      n.midi.port_index = 0;
+      n.midi.data[0] = inStatus;
+      n.midi.data[1] = inData1;
+      n.midi.data[2] = inData2;
+      enqueue(n);
       break;
+    }
   }
 }
 
@@ -732,8 +949,7 @@ void ProcessAdapter::addMIDI2Event(const uint32_t *words, uint32_t nWords, UInt3
   n.midi2.data[2] = (nWords > 2) ? words[2] : 0;
   n.midi2.data[3] = (nWords > 3) ? words[3] : 0;
 
-  this->_eventindices.emplace_back(this->_events.size());
-  this->_events.emplace_back(n);
+  enqueue(n);
 }
 
 void ProcessAdapter::addSysExEvent(const uint8_t *data, uint32_t length, UInt32 inOffsetSampleFrame)
@@ -742,6 +958,11 @@ void ProcessAdapter::addSysExEvent(const uint8_t *data, uint32_t length, UInt32 
 
   // no IsScheduled bit on this path (see process.h), so never CLAP_EVENT_IS_LIVE
   auto deltaFrames = inOffsetSampleFrame & kMusicDeviceSampleFrameMask_SampleOffset;
+
+  const auto &limit = _delivering ? _deferredLimit : _limit;
+  if (limit.numMIDI >= kMaxQueuedMIDI) return;
+  const size_t pending = _sysexBuffers.bytesInUse();
+  if (pending > 0 && pending + length > kMaxSysExBytes) return;
 
   // keep the payload alive until the plugin consumes it during process()
   const auto &owned = _sysexBuffers.acquire(data, length);
@@ -757,8 +978,7 @@ void ProcessAdapter::addSysExEvent(const uint8_t *data, uint32_t length, UInt32 
   n.sysex.buffer = owned.data();
   n.sysex.size = static_cast<uint32_t>(owned.size());
 
-  this->_eventindices.emplace_back(this->_events.size());
-  this->_events.emplace_back(n);
+  enqueue(n);
 }
 
 void ProcessAdapter::startNote(int32_t note_id, int16_t channel, float pitch, float velocity,
@@ -781,10 +1001,8 @@ void ProcessAdapter::startNote(int32_t note_id, int16_t channel, float pitch, fl
     n.note.note_id = note_id;
     n.note.channel = channel;
     n.note.key = key;
-    n.note.velocity = velocity / 127.0;
-    this->_eventindices.emplace_back(this->_events.size());
-    this->_events.emplace_back(n);
-    addToActiveNotes(&n.note);
+    n.note.velocity = std::clamp(velocity / 127.0, 0.0, 1.0);
+    enqueue(n);
 
     // carry the fractional part of the pitch as a per-note tuning expression
     const double frac = static_cast<double>(pitch) - static_cast<double>(key);
@@ -802,23 +1020,39 @@ void ProcessAdapter::startNote(int32_t note_id, int16_t channel, float pitch, fl
       t.noteexpression.channel = channel;
       t.noteexpression.key = key;
       t.noteexpression.value = frac;
-      this->_eventindices.emplace_back(this->_events.size());
-      this->_events.emplace_back(t);
+      enqueue(t);
     }
+  }
+  else if (_preferred_midi_dialect == CLAP_NOTE_DIALECT_MIDI2)
+  {
+    n.header.type = CLAP_EVENT_MIDI2;
+    n.header.size = sizeof(clap_event_midi2_t);
+    n.midi2.port_index = 0;
+    n.midi2.data[0] = (0x4U << 28) | (0x9U << 20) | (static_cast<uint32_t>(channel & 0x0F) << 16) |
+                      (static_cast<uint32_t>(key) << 8);
+    // never 0: legal here, but a note off for a plugin that translates it to MIDI 1.0
+    n.midi2.data[1] = static_cast<uint32_t>(std::max<uint16_t>(1, velocityToMIDI2(velocity))) << 16;
+    n.midi2.data[2] = n.midi2.data[3] = 0;
+    if (pitch != static_cast<float>(key))
+    {
+      // attribute 3: the pitch of this note, 7 bits of semitones and 9 bits of fraction
+      n.midi2.data[0] |= 0x3U;
+      n.midi2.data[1] |= static_cast<uint32_t>(
+          std::clamp(std::lround(static_cast<double>(pitch) * 512.0), 0L, 0xFFFFL));
+    }
+    enqueue(n);
   }
   else
   {
-    float v = velocity;
-    if (v < 0.f) v = 0.f;
-    if (v > 127.f) v = 127.f;
+    // never 0, which would be a note off
+    const float v = std::clamp(std::round(velocity), 1.f, 127.f);
     n.header.type = CLAP_EVENT_MIDI;
     n.header.size = sizeof(clap_event_midi_t);
     n.midi.port_index = 0;
     n.midi.data[0] = static_cast<uint8_t>(0x90u | (channel & 0x0F));
     n.midi.data[1] = static_cast<uint8_t>(key & 0x7F);
     n.midi.data[2] = static_cast<uint8_t>(v);
-    this->_eventindices.emplace_back(this->_events.size());
-    this->_events.emplace_back(n);
+    enqueue(n);
   }
 }
 
@@ -842,9 +1076,17 @@ void ProcessAdapter::stopNote(int32_t note_id, int16_t channel, UInt32 inOffsetS
     n.note.channel = channel;
     n.note.key = key;
     n.note.velocity = 0.0;
-    this->_eventindices.emplace_back(this->_events.size());
-    this->_events.emplace_back(n);
-    removeFromActiveNotes(&n.note);
+    enqueue(n);
+  }
+  else if (_preferred_midi_dialect == CLAP_NOTE_DIALECT_MIDI2)
+  {
+    n.header.type = CLAP_EVENT_MIDI2;
+    n.header.size = sizeof(clap_event_midi2_t);
+    n.midi2.port_index = 0;
+    n.midi2.data[0] = (0x4U << 28) | (0x8U << 20) | (static_cast<uint32_t>(channel & 0x0F) << 16) |
+                      (static_cast<uint32_t>(key) << 8);
+    n.midi2.data[1] = n.midi2.data[2] = n.midi2.data[3] = 0;
+    enqueue(n);
   }
   else
   {
@@ -854,8 +1096,7 @@ void ProcessAdapter::stopNote(int32_t note_id, int16_t channel, UInt32 inOffsetS
     n.midi.data[0] = static_cast<uint8_t>(0x80u | (channel & 0x0F));
     n.midi.data[1] = static_cast<uint8_t>(key & 0x7F);
     n.midi.data[2] = 0;
-    this->_eventindices.emplace_back(this->_events.size());
-    this->_events.emplace_back(n);
+    enqueue(n);
   }
 }
 
@@ -881,8 +1122,7 @@ void ProcessAdapter::addParameterEvent(const clap_param_info_t &info, double val
   n.param.channel = -1;
   n.param.note_id = -1;
 
-  this->_eventindices.emplace_back(this->_events.size());
-  this->_events.emplace_back(n);
+  enqueue(n);
 }
 
 // Moves the queued parameter events onto another adapter. This exists for one
@@ -919,8 +1159,7 @@ size_t ProcessAdapter::transferPendingParametersTo(ProcessAdapter &other)
     {
       clap_multi_event_t n = _events[i];
       n.header.time = 0;
-      other._eventindices.emplace_back(other._events.size());
-      other._events.emplace_back(n);
+      other.enqueue(n);
       ++moved;
     }
     else
@@ -933,6 +1172,29 @@ size_t ProcessAdapter::transferPendingParametersTo(ProcessAdapter &other)
   _eventindices.clear();
   for (size_t i = 0; i < kept; ++i) _eventindices.emplace_back(i);
 
+  return moved;
+}
+
+size_t ProcessAdapter::transferPendingEventsTo(ProcessAdapter &other)
+{
+  if (&other == this) return 0;
+
+  settlePendingEvents();
+  for (auto event : _events)
+  {
+    if (event.header.type == CLAP_EVENT_MIDI_SYSEX)
+    {
+      other.addSysExEvent(event.sysex.buffer, event.sysex.size, 0);
+      continue;
+    }
+    other.enqueue(event);
+  }
+
+  const size_t moved = _events.size();
+  _events.clear();
+  _eventindices.clear();
+  _limit = {};
+  _sysexBuffers.reset();
   return moved;
 }
 

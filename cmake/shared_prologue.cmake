@@ -115,6 +115,11 @@ target_link_libraries(clap-wrapper-compile-options INTERFACE clap-wrapper-compil
 # below 17, which was never a configuration this project supported.
 target_compile_features(clap-wrapper-compile-options-public INTERFACE cxx_std_17)
 
+if (WIN32)
+    # windows.h defines min and max as macros, which breaks std::min and std::max
+    target_compile_definitions(clap-wrapper-compile-options INTERFACE NOMINMAX)
+endif()
+
 # This is useful for debugging cmake link problems2
 # target_compile_definitions(clap-wrapper-compile-options INTERFACE -DTHIS_BUILD_USED_CLAP_WRAPPER_COMPILE_OPTIONS=1)
 # target_compile_definitions(clap-wrapper-compile-options-public INTERFACE -DTHIS_BUILD_USED_CLAP_WRAPPER_COMPILE_OPTIONS_PUBLIC=1)
