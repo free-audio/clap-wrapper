@@ -26,6 +26,8 @@ function(private_add_aax_wrapper_sources)
            ${sd}/src/detail/aax/categories.h
            ${sd}/src/detail/aax/audioconfig.cpp
            ${sd}/src/detail/aax/audioconfig.h
+           ${sd}/src/detail/aax/midi_output.cpp
+           ${sd}/src/detail/aax/midi_output.h
            ${sd}/src/detail/aax/parameter.cpp
            ${sd}/src/detail/aax/parameter.h
            ${sd}/src/detail/aax/plugview.cpp
@@ -37,7 +39,7 @@ function(private_add_aax_wrapper_sources)
            # ${sd}/src/detail/aax/araaax.h - later
             )
 
-    target_include_directories(${AX_TARGET}-clap-wrapper-aax-lib PRIVATE "${sd}/include")
+    target_include_directories(${tg} PRIVATE "${sd}/include")
 
 endfunction(private_add_aax_wrapper_sources)
 

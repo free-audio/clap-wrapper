@@ -26,7 +26,6 @@
 
 #include <algorithm>
 #include <bitset>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -37,6 +36,7 @@
 
 #include "midi_translation.h"
 #include "multi_event.h"
+#include "output_notes.h"
 
 // The SDK has MIDI event lists. The conditions are those of the AudioUnit SDK's
 // AUSDK_MIDI2_AVAILABLE, which the AUv3 wrapper does without.
@@ -81,11 +81,10 @@ class MIDIOutput
   // The most CoreMIDI allows for one list. Large enough that a render normally makes one callback
   // per port, and that a bank dump still arrives in one piece.
   static constexpr size_t kListSize = 65536;
-  static constexpr size_t kMaxSoundingNotes = 2048;
 
   MIDIOutput(uint32_t index, std::string name) : _index(index), _name(std::move(name))
   {
-    _notes.reserve(kMaxSoundingNotes);
+    _notes.reserve();
   }
   MIDIOutput(const MIDIOutput &) = delete;
   MIDIOutput &operator=(const MIDIOutput &) = delete;
@@ -104,28 +103,14 @@ class MIDIOutput
   // Notes to end at the start of the next render that has somewhere to send them.
   void endAllNotesLater()
   {
-    for (auto &n : _notes) n.ending = true;
+    _notes.endAllLater();
   }
-  bool endNotesLater(const clap_event_note_t &pattern);
+  bool endNotesLater(const clap_event_note_t &pattern)
+  {
+    return _notes.endLater(pattern);
+  }
   // Ends the sounding notes the address matches now, if there are any.
   bool endNotes(const clap_event_note_t &pattern, double velocity = 0.0);
-
-  // a note the host has been sent and not seen the end of
-  struct Note
-  {
-    int32_t id;
-    int16_t channel;
-    int16_t key;
-    bool ending;
-
-    template <class Address>
-    bool matches(const Address &a) const
-    {
-      // a note started without an id is not what an address made of just an id means
-      const bool sameId = a.note_id < 0 || a.note_id == id || (id < 0 && a.channel >= 0 && a.key >= 0);
-      return sameId && (a.channel < 0 || a.channel == channel) && (a.key < 0 || a.key == key);
-    }
-  };
 
  private:
   enum class Format
@@ -147,15 +132,21 @@ class MIDIOutput
 
   void noteOn(const clap_event_note_t &note);
   void noteOff(const clap_event_note_t &note);
-  void noteExpression(const clap_event_note_expression_t &expression);
   void addExpression(const clap_event_note_expression_t &expression);
   void midi(uint8_t status, uint8_t data1, uint8_t data2);
   void midi2(const uint32_t *words);
   void sysEx(const uint8_t *data, uint32_t size);
 
-  void rememberNote(int16_t channel, int16_t key, int32_t id);
-  template <class Predicate, class Ended>
-  bool removeNotes(Predicate &&predicate, Ended &&ended);
+  void rememberNote(int16_t channel, int16_t key, int32_t id)
+  {
+    _notes.add(static_cast<int16_t>(_index), channel, key, id);
+  }
+  // the plugin has sent the note off itself
+  void forgetNote(int16_t channel, int16_t key)
+  {
+    _notes.end([&](const SoundingNote &n) { return n.channel == channel && n.key == key; },
+               [](const SoundingNote &) { return true; });
+  }
   void addNoteOff(int16_t channel, int16_t key, double velocity);
 
   // one complete MIDI 1.0 message in the format of the list
@@ -181,7 +172,7 @@ class MIDIOutput
   Format _format = Format::none;
   uint32_t _time = 0;
   uint32_t _numEvents = 0;
-  std::vector<Note> _notes;
+  SoundingNotes _notes;
 
   // Only the list that will be sent is built, so both formats share the memory.
   alignas(8) uint8_t _buffer[kListSize];
@@ -259,29 +250,9 @@ class MIDIOutputs
 #endif
 
  private:
-  using Clock = std::chrono::steady_clock;
-
-  // An event pushed during a parameter flush belongs to that moment. It goes out with the next
-  // render if there is one soon, and is not played when the host starts again minutes later.
-  static constexpr std::chrono::milliseconds kMaxQueuedAge{200};
-  static constexpr size_t kMaxQueued = 512;
-  // on top of it, for the ends of notes that are in the queue themselves
-  static constexpr size_t kReservedForNoteOffs = 512;
-  static constexpr size_t kMaxQueuedSysEx = 65536;
-
-  struct QueuedEvent
-  {
-    clap_multi_event_t event;
-    size_t sysexOffset;
-    Clock::time_point when;
-    bool endsSoundingNotes;  // a note off for notes the next render ends in any case
-  };
-
   template <class Function>
   void forEachPort(const clap_multi_event_t &event, Function &&function);
   bool enqueue(const clap_multi_event_t &event);
-  void dropOldEvents(Clock::time_point now);
-  bool endsQueuedNote(const clap_event_note_t &off) const;
 
   std::vector<std::unique_ptr<MIDIOutput>> _ports;
   MIDIOutputTarget _target;   // as the host last set it
@@ -290,8 +261,7 @@ class MIDIOutputs
 #if CLAP_WRAPPER_AU_MIDI2
   bool _eventListBlockIsOld = false;
 #endif
-  std::vector<QueuedEvent> _queued;
-  std::vector<uint8_t> _queuedSysEx;
+  PendingOutputEvents _pending;
 };
 
 // ------------------------------------------------------------------ MIDIOutput
@@ -319,8 +289,12 @@ inline void MIDIOutput::beginRender(const MIDIOutputTarget &target)
     endAllNotesLater();
     return;
   }
-  removeNotes([](const Note &n) { return n.ending; },
-              [this](const Note &n) { addNoteOff(n.channel, n.key, 0.0); });
+  _notes.end([](const SoundingNote &n) { return n.ending; },
+             [this](const SoundingNote &n)
+             {
+               addNoteOff(n.channel, n.key, 0.0);
+               return true;
+             });
 }
 
 inline void MIDIOutput::endRender()
@@ -349,7 +323,8 @@ inline void MIDIOutput::send(const clap_multi_event_t &event)
       noteOff(event.note);
       break;
     case CLAP_EVENT_NOTE_EXPRESSION:
-      noteExpression(event.noteexpression);
+      _notes.resolve(event.noteexpression,
+                     [this](const clap_event_note_expression_t &e) { addExpression(e); });
       break;
     case CLAP_EVENT_MIDI:
       midi(event.midi.data[0], event.midi.data[1], event.midi.data[2]);
@@ -402,8 +377,12 @@ inline void MIDIOutput::noteOff(const clap_event_note_t &note)
 inline bool MIDIOutput::endNotes(const clap_event_note_t &pattern, double velocity)
 {
   if (_format == Format::none) return false;
-  return removeNotes([&](const Note &n) { return n.matches(pattern); },
-                     [&](const Note &n) { addNoteOff(n.channel, n.key, velocity); });
+  return _notes.end([&](const SoundingNote &n) { return n.matches(pattern); },
+                    [&](const SoundingNote &n)
+                    {
+                      addNoteOff(n.channel, n.key, velocity);
+                      return true;
+                    });
 }
 
 inline void MIDIOutput::addNoteOff(int16_t channel, int16_t key, double velocity)
@@ -418,33 +397,6 @@ inline void MIDIOutput::addNoteOff(int16_t channel, int16_t key, double velocity
 #endif
   addMessage(static_cast<uint8_t>(0x80 | channel), static_cast<uint8_t>(key),
              static_cast<uint8_t>(unitToInt(velocity, 127)));
-}
-
-inline void MIDIOutput::noteExpression(const clap_event_note_expression_t &expression)
-{
-  if (expression.channel > 15 || expression.key > 127) return;
-
-  // A key of -1 without a note id addresses everything on the channel, which is what the MIDI
-  // channel messages are for.
-  const bool wholeChannel = expression.key < 0 && expression.note_id < 0;
-  if (expression.channel >= 0 && (expression.key >= 0 || wholeChannel))
-  {
-    addExpression(expression);
-    return;
-  }
-
-  uint32_t channelsDone = 0;
-  for (const auto &n : _notes)
-  {
-    if (!n.matches(expression)) continue;
-    if (wholeChannel && (channelsDone & (1u << n.channel))) continue;
-    channelsDone |= 1u << n.channel;
-    auto resolved = expression;
-    resolved.channel = n.channel;
-    if (!wholeChannel) resolved.key = n.key;
-    addExpression(resolved);
-  }
-  if (wholeChannel && channelsDone == 0) addExpression(expression);
 }
 
 inline void MIDIOutput::addExpression(const clap_event_note_expression_t &expression)
@@ -492,8 +444,7 @@ inline void MIDIOutput::midi(uint8_t status, uint8_t data1, uint8_t data2)
   }
   else if (command == 0x80 || command == 0x90)
   {
-    removeNotes([&](const Note &n) { return n.channel == channel && n.key == key; },
-                [](const Note &) {});
+    forgetNote(channel, key);
   }
   addMessage(status, data1, data2);
 }
@@ -533,11 +484,7 @@ inline void MIDIOutput::midi2(const uint32_t *words)
     const int16_t channel = (words[0] >> 16) & 0x0F;
     const int16_t key = (words[0] >> 8) & 0x7F;
     if (command == 0x90) rememberNote(channel, key, -1);
-    if (command == 0x80)
-    {
-      removeNotes([&](const Note &n) { return n.channel == channel && n.key == key; },
-                  [](const Note &) {});
-    }
+    if (command == 0x80) forgetNote(channel, key);
     // the port says where it goes, so the group is always 0
     addMIDI2(words[0] & 0xF0FFFFFFu, words[1]);
     return;
@@ -592,46 +539,6 @@ inline void MIDIOutput::sysEx(const uint8_t *data, uint32_t size)
     addBytes(data + offset, std::min(maxPacket, size - offset));
     deliver();
   }
-}
-
-inline void MIDIOutput::rememberNote(int16_t channel, int16_t key, int32_t id)
-{
-  for (const auto &n : _notes)
-  {
-    if (n.channel == channel && n.key == key && n.id == id) return;
-  }
-  // Room for every key on every channel; beyond that a note is sent, but nobody ends it for the
-  // plugin. Never grows on the render thread.
-  if (_notes.size() < kMaxSoundingNotes) _notes.push_back({id, channel, key, false});
-}
-
-template <class Predicate, class Ended>
-bool MIDIOutput::removeNotes(Predicate &&predicate, Ended &&ended)
-{
-  size_t kept = 0;
-  for (size_t i = 0; i < _notes.size(); ++i)
-  {
-    const Note n = _notes[i];
-    if (predicate(n))
-      ended(n);
-    else
-      _notes[kept++] = n;
-  }
-  const bool found = kept != _notes.size();
-  _notes.resize(kept);
-  return found;
-}
-
-inline bool MIDIOutput::endNotesLater(const clap_event_note_t &pattern)
-{
-  bool found = false;
-  for (auto &n : _notes)
-  {
-    if (!n.matches(pattern)) continue;
-    n.ending = true;
-    found = true;
-  }
-  return found;
 }
 
 inline void MIDIOutput::addMessage(uint8_t status, uint8_t data1, uint8_t data2)
@@ -787,8 +694,7 @@ inline void MIDIOutputs::addPort(const clap_note_port_info_t *info)
   std::string name;
   if (info) name.assign(info->name, strnlen(info->name, sizeof(info->name)));
   _ports.emplace_back(std::make_unique<MIDIOutput>(static_cast<uint32_t>(_ports.size()), name));
-  _queued.reserve(kMaxQueued + kReservedForNoteOffs);
-  _queuedSysEx.reserve(kMaxQueuedSysEx);
+  _pending.reserve();
 }
 
 inline CFArrayRef MIDIOutputs::copyNames() const
@@ -859,13 +765,6 @@ inline bool MIDIOutputs::enqueue(const clap_multi_event_t &event)
   forEachPort(event, [&](MIDIOutput &) { anyPort = true; });
   if (!anyPort) return true;
 
-  const bool isSysEx = event.header.type == CLAP_EVENT_MIDI_SYSEX;
-  if (isSysEx && (!event.sysex.buffer || event.sysex.size == 0)) return true;  // nothing to send
-  const size_t sysexSize = isSysEx ? event.sysex.size : 0;
-
-  const auto now = Clock::now();
-  dropOldEvents(now);
-
   // The end of a note the host is playing must arrive however late the next render is.
   bool endsNotes = false;
   const auto off = asNoteOff(event.header);
@@ -874,76 +773,7 @@ inline bool MIDIOutputs::enqueue(const clap_multi_event_t &event)
     forEachPort(event, [&](MIDIOutput &port) { endsNotes |= port.endNotesLater(*off); });
   }
 
-  if (_queued.size() >= kMaxQueued || _queuedSysEx.size() + sysexSize > kMaxQueuedSysEx)
-  {
-    // a note that was accepted must not be left without its end
-    if (!off || _queued.size() == kMaxQueued + kReservedForNoteOffs || !endsQueuedNote(*off))
-      return endsNotes;
-  }
-
-  QueuedEvent queued{};
-  std::memcpy(&queued.event, &event, std::min<size_t>(event.header.size, sizeof(queued.event)));
-  queued.event.header.time = 0;
-  queued.sysexOffset = _queuedSysEx.size();
-  queued.when = now;
-  queued.endsSoundingNotes = endsNotes;
-  if (sysexSize > 0)
-  {
-    _queuedSysEx.insert(_queuedSysEx.end(), event.sysex.buffer, event.sysex.buffer + sysexSize);
-  }
-  _queued.push_back(queued);
-  return true;
-}
-
-inline bool MIDIOutputs::endsQueuedNote(const clap_event_note_t &off) const
-{
-  return std::any_of(
-      _queued.begin(), _queued.end(),
-      [&](const QueuedEvent &q)
-      {
-        int32_t port = 0;
-        MIDIOutput::Note on{-1, 0, 0, false};
-        switch (q.event.header.type)
-        {
-          case CLAP_EVENT_NOTE_ON:
-            port = q.event.note.port_index;
-            on = {q.event.note.note_id, q.event.note.channel, q.event.note.key, false};
-            break;
-          case CLAP_EVENT_MIDI:
-            if ((q.event.midi.data[0] & 0xF0) != 0x90 || (q.event.midi.data[2] & 0x7F) == 0)
-              return false;
-            port = q.event.midi.port_index;
-            on.channel = q.event.midi.data[0] & 0x0F;
-            on.key = q.event.midi.data[1] & 0x7F;
-            break;
-          case CLAP_EVENT_MIDI2:
-          {
-            const uint32_t word = q.event.midi2.data[0];
-            const uint32_t type = word >> 28;
-            const bool isOn =
-                ((word >> 16) & 0xF0u) == 0x90 && (type == 0x4 || (type == 0x2 && (word & 0x7Fu) != 0));
-            if (!isOn) return false;
-            port = q.event.midi2.port_index;
-            on.channel = static_cast<int16_t>((word >> 16) & 0x0Fu);
-            on.key = static_cast<int16_t>((word >> 8) & 0x7Fu);
-            break;
-          }
-          default:
-            return false;
-        }
-        return (off.port_index < 0 || off.port_index == port) && on.matches(off);
-      });
-}
-
-inline void MIDIOutputs::dropOldEvents(Clock::time_point now)
-{
-  const auto fresh = std::find_if(_queued.begin(), _queued.end(),
-                                  [&](const auto &q) { return now - q.when <= kMaxQueuedAge; });
-  if (fresh == _queued.begin()) return;
-  const size_t bytes = fresh == _queued.end() ? _queuedSysEx.size() : fresh->sysexOffset;
-  _queued.erase(_queued.begin(), fresh);
-  _queuedSysEx.erase(_queuedSysEx.begin(), _queuedSysEx.begin() + static_cast<ptrdiff_t>(bytes));
-  for (auto &q : _queued) q.sysexOffset -= bytes;
+  return _pending.add(event, endsNotes);
 }
 
 inline void MIDIOutputs::beginRender(const AudioTimeStamp &timestamp, uint32_t frames)
@@ -954,27 +784,9 @@ inline void MIDIOutputs::beginRender(const AudioTimeStamp &timestamp, uint32_t f
   _rendering = true;
   for (auto &p : _ports) p->beginRender(_current);
 
-  if (_queued.empty()) return;
-  const auto now = Clock::now();
-  for (auto &q : _queued)
-  {
-    if (now - q.when > kMaxQueuedAge) continue;
-    if (q.event.header.type == CLAP_EVENT_MIDI_SYSEX)
-    {
-      q.event.sysex.buffer = _queuedSysEx.data() + q.sysexOffset;
-    }
-    if (q.endsSoundingNotes)
-    {
-      // Those have just been ended. What is left to end is a note from the queue, and without one
-      // a second note off would go out.
-      const auto off = asNoteOff(q.event.header);
-      forEachPort(q.event, [&](MIDIOutput &port) { port.endNotes(*off); });
-      continue;
-    }
-    send(q.event);
-  }
-  _queued.clear();
-  _queuedSysEx.clear();
+  _pending.deliver([this](const clap_multi_event_t &event) { send(event); },
+                   [this](const clap_multi_event_t &event, const clap_event_note_t &off)
+                   { forEachPort(event, [&](MIDIOutput &port) { port.endNotes(off); }); });
 }
 
 inline void MIDIOutputs::endRender()
@@ -987,8 +799,7 @@ inline void MIDIOutputs::endRender()
 inline void MIDIOutputs::endAllNotes()
 {
   for (auto &p : _ports) p->endAllNotesLater();
-  _queued.clear();
-  _queuedSysEx.clear();
+  _pending.clear();
 }
 
 }  // namespace ClapWrapper::detail::shared

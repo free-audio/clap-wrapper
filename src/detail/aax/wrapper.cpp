@@ -176,12 +176,16 @@ static void DescribeAlgorithmComponent(AAX_IComponentDescriptor *outDesc,
   // Global MIDI node — not currently used
   err = outDesc->AddPrivateData(globalNodeID, sizeof(float), AAX_ePrivateDataOptions_DefaultOptions);
 
+  // a mask the aax-info leaves at 0 is not set; a node without channels would be of no use
+  const auto channelMask = [](uint32_t mask) { return mask != 0 ? mask : 0xFFFFu; };
+
   // Local MIDI input node
   if (businfo.has_midi_in)
   {
     if (aax_plugin_info && aax_plugin_info->midi_in_name)
       err = outDesc->AddMIDINode(localInputNodeID, AAX_eMIDINodeType_LocalInput,
-                                 aax_plugin_info->midi_in_name, aax_plugin_info->midi_in_channel_mask);
+                                 aax_plugin_info->midi_in_name,
+                                 channelMask(aax_plugin_info->midi_in_channel_mask));
     else
       err = outDesc->AddMIDINode(localInputNodeID, AAX_eMIDINodeType_LocalInput,
                                  businfo.midi_in_name.c_str(), 0xFFFF);
@@ -197,7 +201,8 @@ static void DescribeAlgorithmComponent(AAX_IComponentDescriptor *outDesc,
   {
     if (aax_plugin_info && aax_plugin_info->midi_out_name)
       err = outDesc->AddMIDINode(localOutputNodeID, AAX_eMIDINodeType_LocalOutput,
-                                 aax_plugin_info->midi_out_name, aax_plugin_info->midi_out_channel_mask);
+                                 aax_plugin_info->midi_out_name,
+                                 channelMask(aax_plugin_info->midi_out_channel_mask));
     else
       err = outDesc->AddMIDINode(localOutputNodeID, AAX_eMIDINodeType_LocalOutput,
                                  businfo.midi_out_name.c_str(), 0xFFFF);
@@ -663,6 +668,16 @@ AAX_Result ClapAsAAX::EffectInit()
     }
   }
 
+  if (_plugin && !_plugin->_ext._noteports)
+  {
+    const auto *info = CLAPAAX::getAAXInfo(_library, _plugin->_plugin->desc->id);
+    if (info && (info->midi_in_name || info->midi_out_name))
+    {
+      LOGINFO("the aax-info of '{}' names MIDI nodes, but the plugin has no note ports",
+              _plugin->_plugin->desc->id);
+    }
+  }
+
   if (!_plugin)
   {
     // Pro Tools does not create an instance whose EffectInit() failed
@@ -695,6 +710,25 @@ AAX_Result ClapAsAAX::ResetFieldData(AAX_CFieldIndex iFieldIndex, void *oData, u
     privatedata->wrapper = (ClapAsAAX *)this;  // wrap away the weird const of the function declaration
     privatedata->serial = _registrySerial;
     return AAX_SUCCESS;
+  }
+
+  // The host asks for private data only, and for all of it before the first render. So a MIDI node
+  // that comes here is none: the component was described without it.
+  if (iFieldIndex == AAX_FIELD_INDEX(SAAX_Wrapper_AlgorithmicContext, mInputNode))
+  {
+    if (_midi.inputNode)
+    {
+      LOGINFO("the plugin takes MIDI, but was described without a MIDI input");
+    }
+    _inputNodeIsPlaceholder = true;
+  }
+  if (iFieldIndex == AAX_FIELD_INDEX(SAAX_Wrapper_AlgorithmicContext, mOutputNode))
+  {
+    if (_midi.outputNode)
+    {
+      LOGINFO("the plugin sends MIDI, but was described without a MIDI output");
+    }
+    _outputNodeIsPlaceholder = true;
   }
 
   //Call into the base class to clear all other private data.
@@ -1049,7 +1083,9 @@ void ClapAsAAX::setupMIDIBusses(const clap_plugin_t *plugin, const clap_plugin_n
   _midi.inputNode = info.has_midi_in;
   _midi.outputNode = info.has_midi_out;
   _midi.portIndex = info.midi_in_port_index;
-  _midi.preferMidiDialect = info.midi_in_prefers_midi;
+  _midi.dialect = info.midi_in_dialect;
+  _midi.portSupportsMidi = info.midi_in_supports_midi;
+  if (_midi.outputNode) _midiState.output.reserve();
 }
 
 // The name a parameter is shown with: its module path, then its own name.
@@ -1445,6 +1481,11 @@ void ClapAsAAX::onIdle()
 
   restartIfRequested();
 
+  if ([[maybe_unused]] const uint32_t lost = _lostMidi.exchange(0))
+  {
+    LOGINFO("{} MIDI input events did not fit", lost);
+  }
+
   if (auto size = _guiResizeRequest.exchange(kNoResizeRequest); size != kNoResizeRequest)
   {
     // a refused size is not reverted with set_size(), as in the VST3 wrapper
@@ -1495,16 +1536,19 @@ bool ClapAsAAX::activatePlugin()
       placeholderOutChannels = (uint32_t)AAX_STEM_FORMAT_CHANNEL_COUNT(stem_out);
     }
 
-    // process() renders and silences through the adapter, so on a restart it
-    // is replaced between two renders
-    std::unique_lock<ClapWrapper::detail::shared::SpinLock> adapterLock(_processOrFlushLock);
-    _processAdapter = std::make_unique<AAXProcessAdapter>();
-    _processAdapter->setupProcessing(_plugin->_plugin, _plugin->getSampleRate(), _plugin->_ext._params,
-                                     _plugin->_ext._audioports, this, _gesturedparameters,
-                                     _paramsToProcess, _midi, placeholderInChannels,
-                                     placeholderOutChannels, _aax_ctrl);
+    auto adapter = std::make_unique<AAXProcessAdapter>();
+    adapter->setupProcessing(_plugin->_plugin, _plugin->getSampleRate(), _plugin->_ext._params,
+                             _plugin->_ext._audioports, this, _gesturedparameters, _paramsToProcess,
+                             _midi, _midiState, placeholderInChannels, placeholderOutChannels,
+                             _aax_ctrl);
+    {
+      // process() renders and silences through the adapter, so on a restart it
+      // is replaced between two renders
+      ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
+      _processAdapter.swap(adapter);
+    }
+    adapter.reset();  // the previous one, not under the lock a render waits for
 
-    adapterLock.unlock();
     // Latch on the plugin's answer, not ahead of it: CLAP forbids deactivate()
     // on a plugin that never activated, and _activated is what deactivatePlugin()
     // and the destructor decide that from. The adapter stays: Pro Tools renders
@@ -1570,6 +1614,8 @@ void ClapAsAAX::stopProcessing()
     _processing = false;
     _plugin->stop_processing();
   }
+  // also of a plugin that was not processing: it can send notes from a parameter flush
+  _midiState.output.endAllNotes();
 }
 
 namespace
@@ -1618,6 +1664,8 @@ void ClapAsAAX::resetInstance()
   // [audio-thread & active]: in its stead, between two renders of this instance
   ClapWrapper::detail::shared::SpinLockGuard guard(_processOrFlushLock);
   _plugin->reset();
+  _midiState.output.endAllNotes();
+  // bend and pressure stay: the host's controllers have not moved, and it does not send them again
 }
 
 void ClapAsAAX::setRenderMode(clap_plugin_render_mode mode)

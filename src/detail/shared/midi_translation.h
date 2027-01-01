@@ -149,6 +149,14 @@ inline int midi2ChannelVoiceToMidi1(const uint32_t data[4], uint8_t out[3])
   }
 }
 
+// 0..1 to 0..max, clamped and rounded; NaN gives 0.
+inline uint32_t unitToInt(double value, uint32_t max)
+{
+  if (!(value > 0.0)) return 0;
+  if (value >= 1.0) return max;
+  return static_cast<uint32_t>(std::floor(value * max + 0.5));
+}
+
 // Down-convert a CLAP note-expression event to a single MIDI 1.0 channel-voice
 // message: PRESSURE with a key maps to polyphonic key pressure (0xA0), channel-wide
 // PRESSURE (key < 0) to channel pressure (0xD0), and TUNING to pitch bend (0xE0,
@@ -162,28 +170,23 @@ inline int noteExpressionToMidi1(const clap_event_note_expression_t &ne, uint8_t
   {
     case CLAP_NOTE_EXPRESSION_PRESSURE:
     {
-      double v = ne.value;
-      if (v < 0.0) v = 0.0;
-      if (v > 1.0) v = 1.0;
+      const auto value = static_cast<uint8_t>(unitToInt(ne.value, 127));
       if (ne.key >= 0)
       {
         out[0] = static_cast<uint8_t>(0xA0u | channel);
         out[1] = static_cast<uint8_t>(ne.key & 0x7F);
-        out[2] = static_cast<uint8_t>(v * 127.0);
+        out[2] = value;
         return 3;
       }
       out[0] = static_cast<uint8_t>(0xD0u | channel);
-      out[1] = static_cast<uint8_t>(v * 127.0);
+      out[1] = value;
       out[2] = 0;
       return 2;
     }
     case CLAP_NOTE_EXPRESSION_TUNING:
     {
-      double normalized = ne.value / 2.0;
-      if (normalized < -1.0) normalized = -1.0;
-      if (normalized > 1.0) normalized = 1.0;
-      uint32_t bend = static_cast<uint32_t>((normalized + 1.0) * 8192.0);
-      if (bend > 16383u) bend = 16383u;
+      // -2..2 to 0..16384 with the center at 8192, and the last step cut off
+      const uint32_t bend = (std::min)(unitToInt((ne.value + 2.0) / 4.0, 16384), 16383u);
       out[0] = static_cast<uint8_t>(0xE0u | channel);
       out[1] = static_cast<uint8_t>(bend & 0x7Fu);
       out[2] = static_cast<uint8_t>((bend >> 7) & 0x7Fu);
@@ -232,14 +235,6 @@ inline uint32_t midi1MessageSize(uint8_t status)
     default:
       return 0;
   }
-}
-
-// 0..1 to 0..max, clamped and rounded; NaN gives 0.
-inline uint32_t unitToInt(double value, uint32_t max)
-{
-  if (!(value > 0.0)) return 0;
-  if (value >= 1.0) return max;
-  return static_cast<uint32_t>(std::floor(value * max + 0.5));
 }
 
 // The notes a typed or raw event ends, as an address to match them with: note off, choke, and the
@@ -532,7 +527,11 @@ class SysEx7GroupReassembler
  public:
   SysEx7GroupReassembler(size_t reservedBytes, size_t maxBytes) : _maxBytes(maxBytes)
   {
-    for (auto &g : _groups) g.message.reserve(reservedBytes);
+    reserve(reservedBytes);
+  }
+  void reserve(size_t bytes)
+  {
+    for (auto &g : _groups) g.message.reserve(bytes);
   }
 
   // Feed one SysEx7 packet (two UMP words). Returns the message, framed with 0xF0/0xF7, when

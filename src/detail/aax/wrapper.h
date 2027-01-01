@@ -39,9 +39,13 @@
 
 // Wrapper
 #include "detail/os/osutil.h"
+#include "detail/shared/channel_expressions.h"
+#include "detail/shared/midi_translation.h"
+#include "detail/shared/multi_event.h"
 #include "detail/shared/spinlock.h"
 #include "detail/clap/automation.h"
 #include "clap_proxy.h"
+#include "midi_output.h"
 #include "parameter.h"
 #include "process.h"
 
@@ -49,6 +53,7 @@
 #include <map>
 #include <string>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include "../clap/automation.h"
@@ -65,15 +70,7 @@ constexpr uint32_t gAAXMaxBlockSizeInSamples = (1 << AAX_eAudioBufferLengthNativ
 class AAXProcessAdapter
 {
  public:
-  typedef union clap_multi_event
-  {
-    clap_event_header_t header;
-    clap_event_note_t note;
-    clap_event_midi_t midi;
-    clap_event_midi_sysex_t sysex;
-    clap_event_param_value_t param;
-    clap_event_note_expression_t noteexpression;
-  } clap_multi_event_t;
+  using clap_multi_event_t = ClapWrapper::detail::shared::clap_multi_event_t;
 
   clap_process_t _process;  // process_t for clap
 
@@ -85,23 +82,48 @@ class AAXProcessAdapter
     bool inputNode = false;
     bool outputNode = false;
     uint16_t portIndex = 0;  // the note port the input node feeds
-    bool preferMidiDialect = true;
+    // what the input is translated to, see CLAPAAX::plugin_bus_info_t
+    uint32_t dialect = CLAP_NOTE_DIALECT_MIDI;
+    bool portSupportsMidi = true;
+  };
+  // The nodes of one render; null for those there are none of.
+  struct MidiNodes
+  {
+    AAX_IMIDINode *input = nullptr;
+    AAX_IMIDINode *output = nullptr;
+  };
+  // What outlives a restart of the plugin, and with it this adapter: the host sends controllers
+  // once, and waits for the end of the notes it was sent.
+  struct MidiState
+  {
+    AAXMidiOutput output;
+    ClapWrapper::detail::shared::ChannelExpressions channels;
+    ClapWrapper::detail::shared::Midi1ToMidi2 toMidi2;
   };
 
   ~AAXProcessAdapter();
   void setupProcessing(const clap_plugin_t *plugin, double samplerate,
                        const clap_plugin_params_t *ext_param, const clap_plugin_audio_ports *ext_audio,
                        Clap::IAutomation *automation, std::vector<clap_id> &gesturedParameters,
-                       ParamChangeQueue &inqueue, const MidiSetup &midi, uint32_t placeholderInChannels,
-                       uint32_t placeholderOutChannels, const AAX_IController *controller);
+                       ParamChangeQueue &inqueue, const MidiSetup &midi, MidiState &midiState,
+                       uint32_t placeholderInChannels, uint32_t placeholderOutChannels,
+                       const AAX_IController *controller);
   // steadyTime: the samples of every render since the instance was created
-  void process(SAAX_Wrapper_AlgorithmicContext *context, int64_t steadyTime);
-  // Zero every output channel of this render context. Used in place of
-  // process() when CLAP does not allow the plugin to be rendered.
-  void silenceOutputs(SAAX_Wrapper_AlgorithmicContext *context);
+  void process(SAAX_Wrapper_AlgorithmicContext *context, const MidiNodes &nodes, int64_t steadyTime);
+  // In place of process() when CLAP does not allow the plugin to be rendered: silence, the end of
+  // the notes the plugin left, and of the input only what it changes in MidiState.
+  void processSilence(SAAX_Wrapper_AlgorithmicContext *context, const MidiNodes &nodes);
   void flush();
+  // the MIDI input that did not fit since the last call
+  uint32_t takeLostMidi()
+  {
+    return std::exchange(_lostMidi, 0);
+  }
 
  private:
+  // zeroes every output channel of this render context
+  void silenceOutputs(SAAX_Wrapper_AlgorithmicContext *context);
+
   // moves the host's queued parameter changes into _events
   void drainParameterQueue();
 
@@ -113,17 +135,6 @@ class AAXProcessAdapter
 
   Clap::IAutomation *_automation = nullptr;
 
-  // for Note Expressions - check if we need that
-  struct ActiveNote
-  {
-    bool used = false;
-    int32_t note_id;  // -1 if unspecified, otherwise >=0
-    int16_t port_index;
-    int16_t channel;  // 0..15
-    int16_t key;      // 0..127
-  };
-  std::vector<ActiveNote> _activeNotes;
-
   // raw pointer for compatibility with C API
   clap_audio_buffer_t *_input_ports = nullptr;
   clap_audio_buffer_t *_output_ports = nullptr;
@@ -134,12 +145,17 @@ class AAXProcessAdapter
 
   std::vector<clap_multi_event_t> _events;
   std::vector<size_t> _eventindices;
+  std::vector<size_t> _translatedindices;  // scratch of MidiState::channels
   // the events one render can hand over, reserved at setup; MIDI beyond its
   // share is dropped, parameter changes beyond theirs stay queued
-  static constexpr size_t kMaxMidiEvents = 1024;
+  static constexpr size_t kMaxMidiEvents = 8192;
+  // on top of it, for what ends a note: losing that would leave it hanging
+  static constexpr size_t kReservedForReleases = 4096;
   size_t _maxParamEvents = 0;
-  size_t _maxEvents = 0;
+  size_t _numMidiEvents = 0;  // of this render
+  uint32_t _lostMidi = 0;
   void pushEvent(const clap_multi_event_t &event);
+  void pushMidiEvent(const clap_multi_event_t &event, bool isRelease);
   double _samplerate = 44100;
 
   // The channel pointers the ports hand out, port after port. The host only
@@ -162,19 +178,6 @@ class AAXProcessAdapter
                                      const clap_event_header_t *event);
 
   bool enqueueOutputEvent(const clap_event_header_t *event);
-  void addToActiveNotes(const clap_event_note *note);
-  void removeFromActiveNotes(const clap_event_note *note);
-
-  // Post a single MIDI 1.0 message (up to 3 bytes) to the AAX local MIDI
-  // output node, filtered to the channel-voice messages Pro Tools routes out
-  // of a plug-in. No-op when the plugin declares no MIDI out (node is a
-  // placeholder / nullptr). Called from enqueueOutputEvent while the plugin
-  // is inside process() and _outputNode is valid.
-  void postMIDI1(uint32_t timestamp, const uint8_t *bytes, uint32_t length);
-
-  // Post a (possibly long) SysEx message as a series of <=4-byte AAX packets
-  // sharing one timestamp. Best-effort: Pro Tools does not route plug-in SysEx.
-  void postSysEx(uint32_t timestamp, const uint8_t *data, uint32_t size);
 
   // the functions for the event list callback
   static uint32_t CLAP_ABI input_events_size(const struct clap_input_events *list);
@@ -183,12 +186,17 @@ class AAXProcessAdapter
 
   // MIDI
   MidiSetup _midi;
+  MidiState *_midiState = nullptr;
+
+  // The host's MIDI for this render as events in the order they apply, added to _events.
+  void readMidiInput(AAX_IMIDINode *node, uint32_t frames);
+  void addMidiMessage(uint32_t time, const uint8_t *data);
 
   // Incoming SysEx comes in packets of up to four bytes. A message is put
   // together in _sysexIn and, once complete, copied to _sysexPool, which holds
   // the messages handed to one process() call. Both are sized at setup; a
   // message that does not fit is dropped.
-  static constexpr size_t kMaxSysExSize = 4096;
+  static constexpr size_t kMaxSysExSize = 65536;
   static constexpr size_t kSysExPoolSize = 4 * kMaxSysExSize;
   std::vector<uint8_t> _sysexIn;
   size_t _sysexInSize = 0;
@@ -198,14 +206,8 @@ class AAXProcessAdapter
   size_t _sysexPoolUsed = 0;
 
   // true for a packet that belongs to a SysEx message
-  bool collectSysEx(const AAX_CMidiPacket *packet);
+  bool collectSysEx(const AAX_CMidiPacket *packet, uint32_t time);
   void emitSysEx();
-
-  // Local MIDI output node for the current process() call, captured from the
-  // AAX algorithm context when the component registered one. Only valid for
-  // the duration of process(); reset to nullptr afterwards so a stale node can
-  // never be posted to.
-  AAX_IMIDINode *_outputNode = nullptr;
 
   // Placeholder-stem passthrough: a pure-MIDI CLAP (no audio ports) is wrapped
   // as an AAX MIDI-effect component that still carries a Mono/Stereo audio bus.
@@ -403,8 +405,15 @@ class ClapAsAAX : public AAX_CEffectParameters,
 
   std::vector<clap_audio_port_configuration_request> _configuration_requests;
 
-  // the local MIDI nodes the component registered, see setupMIDIBusses()
+  // the local MIDI nodes the component should have, see setupMIDIBusses()
   AAXProcessAdapter::MidiSetup _midi;
+  // Fields of the algorithm context the host holds placeholder data in, as the component was
+  // described without the node. Set by ResetFieldData(), which is const.
+  mutable std::atomic<bool> _inputNodeIsPlaceholder{false};
+  mutable std::atomic<bool> _outputNodeIsPlaceholder{false};
+  // under _processOrFlushLock
+  AAXProcessAdapter::MidiState _midiState;
+  std::atomic<uint32_t> _lostMidi{0};  // logged from onIdle()
 
   ParamChangeQueue _paramsToProcess;
 

@@ -62,7 +62,7 @@ class ChannelExpressions
   };
 
   void addExpressionInOrder(const clap_event_header_t &at, clap_note_expression expression,
-                            int32_t note_id, int16_t channel, int16_t key, double value);
+                            int32_t note_id, int16_t port, int16_t channel, int16_t key, double value);
 
   std::array<ChannelState, 16> _channels;
 
@@ -73,7 +73,8 @@ class ChannelExpressions
 
 inline void ChannelExpressions::addExpressionInOrder(const clap_event_header_t &at,
                                                      clap_note_expression expression, int32_t note_id,
-                                                     int16_t channel, int16_t key, double value)
+                                                     int16_t port, int16_t channel, int16_t key,
+                                                     double value)
 {
   // never reallocate here; only a queue that ran full can get this far
   if (_events->size() == _events->capacity()) return;
@@ -86,7 +87,7 @@ inline void ChannelExpressions::addExpressionInOrder(const clap_event_header_t &
   n.header.flags = at.flags;
   n.noteexpression.expression_id = expression;
   n.noteexpression.note_id = note_id;
-  n.noteexpression.port_index = 0;
+  n.noteexpression.port_index = port;
   n.noteexpression.channel = channel;
   n.noteexpression.key = key;
   n.noteexpression.value = value;
@@ -122,18 +123,19 @@ inline void ChannelExpressions::translate(std::vector<clap_multi_event_t> &event
             next->noteexpression.note_id == note.note_id)
           next->noteexpression.value += tuning;
         else
-          addExpressionInOrder(event.header, CLAP_NOTE_EXPRESSION_TUNING, note.note_id, note.channel,
-                               note.key, tuning);
+          addExpressionInOrder(event.header, CLAP_NOTE_EXPRESSION_TUNING, note.note_id, note.port_index,
+                               note.channel, note.key, tuning);
       }
       if (state.pressure != 0)
       {
-        addExpressionInOrder(event.header, CLAP_NOTE_EXPRESSION_PRESSURE, note.note_id, note.channel,
-                             note.key, state.pressure / 127.0);
+        addExpressionInOrder(event.header, CLAP_NOTE_EXPRESSION_PRESSURE, note.note_id, note.port_index,
+                             note.channel, note.key, state.pressure / 127.0);
       }
       continue;
     }
     if (event.header.type != CLAP_EVENT_MIDI) continue;
 
+    const auto port = static_cast<int16_t>(event.midi.port_index);
     const int16_t channel = event.midi.data[0] & 0x0F;
     const uint8_t data1 = event.midi.data[1] & 0x7F;
     const uint8_t data2 = event.midi.data[2] & 0x7F;
@@ -145,7 +147,7 @@ inline void ChannelExpressions::translate(std::vector<clap_multi_event_t> &event
       n.header.size = sizeof(clap_event_note_expression_t);
       n.noteexpression.expression_id = expression;
       n.noteexpression.note_id = -1;
-      n.noteexpression.port_index = 0;
+      n.noteexpression.port_index = port;
       n.noteexpression.channel = channel;
       n.noteexpression.key = -1;  // channel-wide (wildcard key)
       n.noteexpression.value = value;
@@ -207,9 +209,11 @@ inline void ChannelExpressions::translate(std::vector<clap_multi_event_t> &event
             // The plugin gets the controller too, but need not know that it concerns the
             // expressions it was sent instead of pitch bend and pressure.
             if (state.tuning() != 0.0)
-              addExpressionInOrder(event.header, CLAP_NOTE_EXPRESSION_TUNING, -1, channel, -1, 0.0);
+              addExpressionInOrder(event.header, CLAP_NOTE_EXPRESSION_TUNING, -1, port, channel, -1,
+                                   0.0);
             if (state.pressure != 0)
-              addExpressionInOrder(event.header, CLAP_NOTE_EXPRESSION_PRESSURE, -1, channel, -1, 0.0);
+              addExpressionInOrder(event.header, CLAP_NOTE_EXPRESSION_PRESSURE, -1, port, channel, -1,
+                                   0.0);
             state.resetControllers();
             break;
           default:
