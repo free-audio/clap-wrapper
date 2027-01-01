@@ -4,6 +4,8 @@
 #include "AAX_IComponentDescriptor.h"
 #include "AAX_IPropertyMap.h"
 
+#include "../shared/midi_translation.h"
+
 namespace CLAPAAX
 {
 // clang-format off
@@ -203,6 +205,28 @@ static const sAAXStemIndexToClapMap_t *stemForChannelCount(uint32_t channels)
   return nullptr;
 }
 
+// The first note port that speaks MIDI, or without one the first with any other dialect.
+static bool findNotePort(const clap_plugin_t *plugin, const clap_plugin_note_ports_t *noteports,
+                         bool isInput, clap_note_port_info_t &result, uint32_t &index)
+{
+  constexpr uint32_t translated =
+      CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI_MPE | CLAP_NOTE_DIALECT_MIDI2;
+  bool found = false;
+  const uint32_t count = noteports->count(plugin, isInput);
+  for (uint32_t i = 0; i < count; ++i)
+  {
+    clap_note_port_info_t info{};
+    if (!noteports->get(plugin, i, isInput, &info)) continue;
+    const bool isMidi = (info.supported_dialects & CLAP_NOTE_DIALECT_MIDI) != 0;
+    if (!isMidi && (found || (info.supported_dialects & translated) == 0)) continue;
+    result = info;
+    index = i;
+    found = true;
+    if (isMidi) break;
+  }
+  return found;
+}
+
 void getMidiNodes(const clap_plugin_info_as_aax_t *aaxinfo, const clap_plugin_t *plugin,
                   const clap_plugin_note_ports_t *noteports, plugin_bus_info_t &result)
 {
@@ -217,38 +241,41 @@ void getMidiNodes(const clap_plugin_info_as_aax_t *aaxinfo, const clap_plugin_t 
   }
   if (!plugin || !noteports) return;
 
-  clap_note_port_info_t info;
-  bool found = false;
-  const uint32_t numIn = noteports->count(plugin, true);
-  for (uint32_t i = 0; i < numIn && !found; ++i)
+  clap_note_port_info_t info{};
+  uint32_t index = 0;
+  bool found = findNotePort(plugin, noteports, true, info, index);
+  if (found && !aaxinfo)
   {
-    if (noteports->get(plugin, i, true, &info) && (info.supported_dialects & CLAP_NOTE_DIALECT_MIDI))
-    {
-      found = true;
-      result.midi_in_port_index = (uint16_t)i;
-      result.midi_in_prefers_midi = (info.preferred_dialect & CLAP_NOTE_DIALECT_MIDI) != 0;
-      if (!aaxinfo)
-      {
-        result.has_midi_in = true;
-        result.midi_in_name = info.name;
-      }
-    }
+    result.has_midi_in = true;
+    result.midi_in_name = info.name;
   }
-  // a node the aax-info names for a plugin without a MIDI note port feeds port 0
-  if (!found && numIn > 0 && noteports->get(plugin, 0, true, &info))
+  // a node the aax-info names for a plugin whose ports name no dialect feeds port 0
+  if (!found && aaxinfo)
+    found = noteports->count(plugin, true) > 0 && noteports->get(plugin, 0, true, &info);
+  if (found)
   {
-    result.midi_in_prefers_midi = (info.preferred_dialect & CLAP_NOTE_DIALECT_MIDI) != 0;
+    using ClapWrapper::detail::shared::chooseInputDialect;
+    constexpr uint32_t midi = CLAP_NOTE_DIALECT_MIDI | CLAP_NOTE_DIALECT_MIDI_MPE;
+    const uint32_t dialect = chooseInputDialect(info.preferred_dialect, info.supported_dialects);
+    result.midi_in_port_index = (uint16_t)index;
+    result.midi_in_dialect = (dialect & midi)                      ? CLAP_NOTE_DIALECT_MIDI
+                             : (dialect & CLAP_NOTE_DIALECT_MIDI2) ? CLAP_NOTE_DIALECT_MIDI2
+                                                                   : CLAP_NOTE_DIALECT_CLAP;
+    // a port that names no dialect gets what it always got
+    result.midi_in_supports_midi = info.supported_dialects == 0 || (info.supported_dialects & midi) != 0;
+  }
+  else if (result.has_midi_in)
+  {
+    LOGINFO("the aax-info of '{}' names a MIDI input, but the plugin has no note input port",
+            plugin->desc->id);
+    result.has_midi_in = false;
   }
 
   if (aaxinfo) return;
-  const uint32_t numOut = noteports->count(plugin, false);
-  for (uint32_t i = 0; i < numOut && !result.has_midi_out; ++i)
+  if (findNotePort(plugin, noteports, false, info, index))
   {
-    if (noteports->get(plugin, i, false, &info) && (info.supported_dialects & CLAP_NOTE_DIALECT_MIDI))
-    {
-      result.has_midi_out = true;
-      result.midi_out_name = info.name;
-    }
+    result.has_midi_out = true;
+    result.midi_out_name = info.name;
   }
 }
 
@@ -448,14 +475,14 @@ plugin_bus_info_t getAvailableBusConfigs(Clap::Library *factory, uint32_t index)
 
       // Pure-MIDI plugin (no audio ports) with MIDI: Pro Tools MIDI-effect
       // plugins are audio components that pass audio through (see the AAX SDK's
-      // DemoMIDI_Transpose). Offer placeholder Mono and Stereo stems so the
-      // effect can be inserted on mono/stereo Instrument tracks; the wrapper
-      // passes the AAX audio through untouched at process time (the CLAP itself
-      // sees no audio ports).
+      // DemoMIDI_Transpose). Offer placeholder stems in every format, as the
+      // SDK's Pro Tools guide asks for: an effect is only listed on Instrument
+      // tracks of a format it has. The wrapper passes the AAX audio through
+      // untouched at process time (the CLAP itself sees no audio ports).
       if (!hasAudioPorts && result.stemformats.empty() && (result.has_midi_in || result.has_midi_out))
       {
-        result.stemformats.push_back({"Mono", AAX_eStemFormat_Mono, AAX_eStemFormat_Mono});
-        result.stemformats.push_back({"Stereo", AAX_eStemFormat_Stereo, AAX_eStemFormat_Stereo});
+        for (const auto &m : aaxchannelmaps)
+          result.stemformats.push_back({m.identifier, m.aaxStemformat, m.aaxStemformat});
       }
 
 #if (CLAP_WRAPPER_LOGLEVEL == 2)

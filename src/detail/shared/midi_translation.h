@@ -19,7 +19,12 @@
     correctness-critical bit manipulation.
 */
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 #include <clap/clap.h>
 
@@ -144,6 +149,14 @@ inline int midi2ChannelVoiceToMidi1(const uint32_t data[4], uint8_t out[3])
   }
 }
 
+// 0..1 to 0..max, clamped and rounded; NaN gives 0.
+inline uint32_t unitToInt(double value, uint32_t max)
+{
+  if (!(value > 0.0)) return 0;
+  if (value >= 1.0) return max;
+  return static_cast<uint32_t>(std::floor(value * max + 0.5));
+}
+
 // Down-convert a CLAP note-expression event to a single MIDI 1.0 channel-voice
 // message: PRESSURE with a key maps to polyphonic key pressure (0xA0), channel-wide
 // PRESSURE (key < 0) to channel pressure (0xD0), and TUNING to pitch bend (0xE0,
@@ -157,28 +170,23 @@ inline int noteExpressionToMidi1(const clap_event_note_expression_t &ne, uint8_t
   {
     case CLAP_NOTE_EXPRESSION_PRESSURE:
     {
-      double v = ne.value;
-      if (v < 0.0) v = 0.0;
-      if (v > 1.0) v = 1.0;
+      const auto value = static_cast<uint8_t>(unitToInt(ne.value, 127));
       if (ne.key >= 0)
       {
         out[0] = static_cast<uint8_t>(0xA0u | channel);
         out[1] = static_cast<uint8_t>(ne.key & 0x7F);
-        out[2] = static_cast<uint8_t>(v * 127.0);
+        out[2] = value;
         return 3;
       }
       out[0] = static_cast<uint8_t>(0xD0u | channel);
-      out[1] = static_cast<uint8_t>(v * 127.0);
+      out[1] = value;
       out[2] = 0;
       return 2;
     }
     case CLAP_NOTE_EXPRESSION_TUNING:
     {
-      double normalized = ne.value / 2.0;
-      if (normalized < -1.0) normalized = -1.0;
-      if (normalized > 1.0) normalized = 1.0;
-      uint32_t bend = static_cast<uint32_t>((normalized + 1.0) * 8192.0);
-      if (bend > 16383u) bend = 16383u;
+      // -2..2 to 0..16384 with the center at 8192, and the last step cut off
+      const uint32_t bend = (std::min)(unitToInt((ne.value + 2.0) / 4.0, 16384), 16383u);
       out[0] = static_cast<uint8_t>(0xE0u | channel);
       out[1] = static_cast<uint8_t>(bend & 0x7Fu);
       out[2] = static_cast<uint8_t>((bend >> 7) & 0x7Fu);
@@ -188,6 +196,230 @@ inline int noteExpressionToMidi1(const clap_event_note_expression_t &ne, uint8_t
       return 0;
   }
 }
+
+// Length of a complete MIDI 1.0 message with this status byte; 0 for SysEx framing, undefined status
+// bytes and data bytes.
+inline uint32_t midi1MessageSize(uint8_t status)
+{
+  switch (status & 0xF0u)
+  {
+    case 0x80:
+    case 0x90:
+    case 0xA0:
+    case 0xB0:
+    case 0xE0:
+      return 3;
+    case 0xC0:
+    case 0xD0:
+      return 2;
+    case 0xF0:
+      break;
+    default:
+      return 0;
+  }
+  switch (status)
+  {
+    case 0xF2:  // song position
+      return 3;
+    case 0xF1:  // MTC quarter frame
+    case 0xF3:  // song select
+      return 2;
+    case 0xF6:  // tune request
+    case 0xF8:  // clock
+    case 0xFA:  // start
+    case 0xFB:  // continue
+    case 0xFC:  // stop
+    case 0xFE:  // active sensing
+    case 0xFF:  // reset
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+// The notes a typed or raw event ends, as an address to match them with: note off, choke, and the
+// MIDI 1.0 and 2.0 note offs. Nothing for any other event.
+inline std::optional<clap_event_note_t> asNoteOff(const clap_event_header_t &event)
+{
+  clap_event_note_t note{};
+  note.header = event;
+  note.note_id = -1;
+  switch (event.type)
+  {
+    case CLAP_EVENT_NOTE_OFF:
+    case CLAP_EVENT_NOTE_CHOKE:
+      return reinterpret_cast<const clap_event_note_t &>(event);
+    case CLAP_EVENT_MIDI:
+    {
+      const auto &midi = reinterpret_cast<const clap_event_midi_t &>(event);
+      const uint8_t command = midi.data[0] & 0xF0u;
+      if (command != 0x80 && !(command == 0x90 && midi.data[2] == 0)) return std::nullopt;
+      note.port_index = static_cast<int16_t>(midi.port_index);
+      note.channel = midi.data[0] & 0x0F;
+      note.key = midi.data[1] & 0x7F;
+      return note;
+    }
+    case CLAP_EVENT_MIDI2:
+    {
+      const auto &midi2 = reinterpret_cast<const clap_event_midi2_t &>(event);
+      const uint32_t word = midi2.data[0];
+      const uint32_t type = word >> 28;
+      const uint32_t command = (word >> 16) & 0xF0u;
+      const bool off =
+          (command == 0x80 && (type == 0x2 || type == 0x4)) ||
+          (command == 0x90 && type == 0x2 && (word & 0x7Fu) == 0);  // velocity 0 is a note in MIDI 2.0
+      if (!off) return std::nullopt;
+      note.port_index = static_cast<int16_t>(midi2.port_index);
+      note.channel = static_cast<int16_t>((word >> 16) & 0x0Fu);
+      note.key = static_cast<int16_t>((word >> 8) & 0x7Fu);
+      return note;
+    }
+    default:
+      return std::nullopt;
+  }
+}
+
+// First word of a MIDI 2.0 channel-voice message (MT 0x4), group 0. `index` is the note or
+// controller number.
+inline uint32_t midi2Word0(uint8_t status, uint8_t channel, uint8_t index)
+{
+  return (0x4u << 28) | (static_cast<uint32_t>((status & 0xF0u) | (channel & 0x0Fu)) << 16) |
+         (static_cast<uint32_t>(index & 0x7Fu) << 8);
+}
+
+// A bend in semitones as the 32-bit value of a MIDI 2.0 (per-note) pitch bend with this range.
+inline uint32_t bendToUint32(double semitones, double range)
+{
+  const double value = 2147483648.0 * (1.0 + semitones / range);  // 0x80000000 is the center
+  if (!(value > 0.0)) return 0;
+  return value >= 4294967295.0 ? 0xFFFFFFFFu : static_cast<uint32_t>(value);
+}
+
+// Widens a MIDI 1.0 value to MIDI 2.0 resolution the way the UMP specification asks for: minimum,
+// center and maximum map onto each other, and narrowing it again gives the original value.
+inline uint32_t scaleUpMidiValue(uint32_t value, uint32_t srcBits, uint32_t dstBits)
+{
+  const uint32_t shift = dstBits - srcBits;
+  uint32_t result = value << shift;
+  if (value <= (1u << (srcBits - 1))) return result;
+  // above the center, fill the new bits by repeating all but the top bit of the value
+  const uint32_t repeatBits = srcBits - 1;
+  uint32_t repeat = value & ((1u << repeatBits) - 1);
+  repeat = shift > repeatBits ? repeat << (shift - repeatBits) : repeat >> (repeatBits - shift);
+  for (; repeat != 0; repeat >>= repeatBits) result |= repeat;
+  return result;
+}
+
+// Translates a stream of MIDI 1.0 channel-voice messages to MIDI 2.0 ones (MT 0x4, group 0). MIDI 2.0
+// has messages of their own for RPN/NRPN and carries the bank in the program change, so the
+// controllers that select those are held back until the message they belong to.
+class Midi1ToMidi2
+{
+ public:
+  // Returns false if the message only changed the state held here.
+  bool convert(uint8_t status, uint8_t data1, uint8_t data2, uint32_t out[2])
+  {
+    const uint8_t command = status & 0xF0u;
+    const uint8_t channel = status & 0x0Fu;
+    out[0] = midi2Word0(command, channel, data1);
+    switch (command)
+    {
+      case 0x90:
+        if (data2 == 0)  // a note off in MIDI 1.0, a note in MIDI 2.0
+        {
+          out[0] = midi2Word0(0x80, channel, data1);
+          out[1] = 0;
+          return true;
+        }
+        out[1] = scaleUpMidiValue(data2, 7, 16) << 16;
+        return true;
+      case 0x80:
+        out[1] = scaleUpMidiValue(data2, 7, 16) << 16;
+        return true;
+      case 0xA0:
+        out[1] = scaleUpMidiValue(data2, 7, 32);
+        return true;
+      case 0xB0:
+        return convertController(_channels[channel], channel, data1, data2, out);
+      case 0xC0:
+      {
+        const auto &c = _channels[channel];
+        out[0] = midi2Word0(command, channel, 0) | (c.hasBank ? 1u : 0u);
+        out[1] = (static_cast<uint32_t>(data1) << 24) |
+                 (c.hasBank ? (static_cast<uint32_t>(c.bankMsb) << 8) | c.bankLsb : 0u);
+        return true;
+      }
+      case 0xD0:
+        out[0] = midi2Word0(command, channel, 0);
+        out[1] = scaleUpMidiValue(data1, 7, 32);
+        return true;
+      case 0xE0:
+        out[0] = midi2Word0(command, channel, 0);
+        out[1] = scaleUpMidiValue((static_cast<uint32_t>(data2) << 7) | data1, 14, 32);
+        return true;
+      default:
+        return false;
+    }
+  }
+
+ private:
+  struct Channel
+  {
+    uint8_t bankMsb = 0, bankLsb = 0;
+    uint8_t parameterMsb = 0x7F, parameterLsb = 0x7F;  // 7F/7F: none selected
+    uint8_t dataMsb = 0;
+    bool hasBank = false;
+    bool isNrpn = false;
+  };
+
+  static bool convertController(Channel &c, uint8_t channel, uint8_t controller, uint8_t value,
+                                uint32_t out[2])
+  {
+    switch (controller)
+    {
+      case 0:
+        c.bankMsb = value;
+        c.bankLsb = 0;
+        c.hasBank = true;
+        return false;
+      case 32:
+        c.bankLsb = value;
+        c.hasBank = true;
+        return false;
+      case 98:
+      case 99:
+      case 100:
+      case 101:
+      {
+        const bool isNrpn = controller < 100;
+        if (isNrpn != c.isNrpn) c.parameterMsb = c.parameterLsb = 0x7F;
+        c.isNrpn = isNrpn;
+        ((controller & 1) ? c.parameterMsb : c.parameterLsb) = value;
+        c.dataMsb = 0;
+        return false;
+      }
+      case 6:
+      case 38:
+      {
+        // without a selected parameter it is a controller like any other
+        if (c.parameterMsb == 0x7F && c.parameterLsb == 0x7F) break;
+        // the coarse value goes out at once, as the fine one may never come
+        if (controller == 6) c.dataMsb = value;
+        const uint32_t v = (static_cast<uint32_t>(c.dataMsb) << 7) | (controller == 38 ? value : 0u);
+        out[0] = midi2Word0(c.isNrpn ? 0x30 : 0x20, channel, c.parameterMsb) | c.parameterLsb;
+        out[1] = scaleUpMidiValue(v, 14, 32);
+        return true;
+      }
+      default:
+        break;
+    }
+    out[0] = midi2Word0(0xB0, channel, controller);
+    out[1] = scaleUpMidiValue(value, 7, 32);
+    return true;
+  }
+
+  Channel _channels[16];
+};
 
 // Pack a SysEx payload into MT 0x3 UMP SysEx7 packets. The 0xF0/0xF7 framing is
 // stripped (UMP SysEx7 carries only the content bytes), up to 6 bytes per 64-bit
@@ -287,6 +519,67 @@ class SysEx7Reassembler
   std::vector<uint8_t> _framed;
 };
 
+// Reassembles SysEx7 packets of all 16 UMP groups, each on its own: a host may interleave
+// them. Stricter than SysEx7Reassembler: a continue or end without a start is discarded,
+// and so is a message that grows past maxBytes.
+class SysEx7GroupReassembler
+{
+ public:
+  SysEx7GroupReassembler(size_t reservedBytes, size_t maxBytes) : _maxBytes(maxBytes)
+  {
+    reserve(reservedBytes);
+  }
+  void reserve(size_t bytes)
+  {
+    for (auto &g : _groups) g.message.reserve(bytes);
+  }
+
+  // Feed one SysEx7 packet (two UMP words). Returns the message, framed with 0xF0/0xF7, when
+  // the packet completes one, otherwise nullptr. Valid until the next packet of that group.
+  const std::vector<uint8_t> *feed(uint32_t w0, uint32_t w1)
+  {
+    auto &group = _groups[(w0 >> 24) & 0xFu];
+    const uint32_t status = (w0 >> 20) & 0xFu;
+    if (status > 0x3) return nullptr;
+    const uint32_t numBytes = std::min<uint32_t>((w0 >> 16) & 0xFu, 6);
+    const uint8_t bytes[6] = {static_cast<uint8_t>(w0 >> 8),  static_cast<uint8_t>(w0),
+                              static_cast<uint8_t>(w1 >> 24), static_cast<uint8_t>(w1 >> 16),
+                              static_cast<uint8_t>(w1 >> 8),  static_cast<uint8_t>(w1)};
+
+    if (status == 0x0 || status == 0x1)
+    {
+      group.message.assign(1, 0xF0);
+      group.open = true;
+    }
+    if (!group.open) return nullptr;
+    if (group.message.size() + numBytes + 1 > _maxBytes)
+    {
+      group.open = false;
+      return nullptr;
+    }
+    group.message.insert(group.message.end(), bytes, bytes + numBytes);
+    if (status == 0x1 || status == 0x2) return nullptr;
+
+    group.message.push_back(0xF7);
+    group.open = false;
+    return &group.message;
+  }
+
+  void reset()
+  {
+    for (auto &g : _groups) g.open = false;
+  }
+
+ private:
+  struct Group
+  {
+    std::vector<uint8_t> message;
+    bool open = false;
+  };
+  std::array<Group, 16> _groups;
+  size_t _maxBytes;
+};
+
 // Per-cycle pool of byte buffers owning SysEx payloads (clap_event_midi_sysex_t
 // only borrows a pointer). acquire() copies into a recycled buffer whose heap
 // capacity survives reset(), so steady-state audio-thread use does not allocate;
@@ -329,6 +622,29 @@ class SysExBufferPool
     auto &b = _buffers[_used++];
     b.assign(data, data + size);
     return b;
+  }
+
+  // number of payloads handed out since the last reset()
+  size_t used() const
+  {
+    return _used;
+  }
+
+  size_t bytesInUse() const
+  {
+    size_t bytes = 0;
+    for (size_t i = 0; i < _used; ++i) bytes += _buffers[i].size();
+    return bytes;
+  }
+
+  // like reset(), but for the oldest entries only: the later ones, and the pointers
+  // handed out for them, stay valid
+  void releaseFirst(size_t entries)
+  {
+    entries = std::min(entries, _used);
+    std::rotate(_buffers.begin(), _buffers.begin() + static_cast<std::ptrdiff_t>(entries),
+                _buffers.begin() + static_cast<std::ptrdiff_t>(_used));
+    _used -= entries;
   }
 
   // mark all entries free without releasing their storage
