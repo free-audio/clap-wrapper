@@ -74,12 +74,13 @@ struct Fixture
   Clap::ProcessAdapter adapter;
   std::vector<AnyEvent> received;
 
-  explicit Fixture(uint32_t dialects = CLAP_NOTE_DIALECT_CLAP, bool polyPressure = true)
+  explicit Fixture(uint32_t dialects = CLAP_NOTE_DIALECT_CLAP, bool polyPressure = true,
+                   uint32_t preferred = CLAP_NOTE_DIALECT_CLAP)
   {
     plugin.process = pluginProcess;
     parameters.init(8);
     adapter.setupProcessing(&plugin, nullptr, audioIn, audioOut, blockSize, 1, 1, parameters, nullptr,
-                            nullptr, gestures, polyPressure, true, dialects);
+                            nullptr, gestures, polyPressure, true, dialects, preferred);
   }
 
   ParamID addController(uint8_t channel, uint8_t controller)
@@ -366,6 +367,48 @@ void testMidiDialectNotes()
   in.addEvent(on);
   auto &r = f.receive(&in);
   CHECK(r.size() == 1 && r[0].header.type == CLAP_EVENT_NOTE_ON && r[0].note.note_id == 5);
+}
+
+void testPreferredDialect()
+{
+  constexpr uint32_t clap = CLAP_NOTE_DIALECT_CLAP, midi = CLAP_NOTE_DIALECT_MIDI,
+                     mpe = CLAP_NOTE_DIALECT_MIDI_MPE, midi2 = CLAP_NOTE_DIALECT_MIDI2;
+  const struct
+  {
+    uint32_t supported, preferred;
+    bool asMidi;
+  } cases[] = {
+      {clap | midi, clap, false},
+      {clap | midi, midi, true},
+      {clap | midi | mpe, mpe, true},
+      {clap | mpe, midi, false},            // prefers what it does not support
+      {clap | midi | midi2, midi2, false},  // no MIDI 2.0 input in the wrapper
+      {clap | midi, 0, false},
+      {midi, clap, true},
+      {midi | midi2, midi2, true},
+  };
+  for (const auto &c : cases)
+  {
+    Fixture f(c.supported, true, c.preferred);
+    EventList in(4);
+    for (auto e : {noteOn(5, 2, 60, 1.f), pressure(5, 2, 60, 1.f), noteOff(5, 2, 60, 0.f, 9)})
+      in.addEvent(e);
+    auto &r = f.receive(&in);
+    CHECK(r.size() == 3);
+    if (r.size() != 3) continue;
+    if (c.asMidi)
+    {
+      CHECK(isMidi(r[0], 0x92, 60, 127));
+      CHECK(isMidi(r[1], 0xA2, 60, 127));
+      CHECK(isMidi(r[2], 0x82, 60, 0));
+    }
+    else
+    {
+      CHECK(r[0].header.type == CLAP_EVENT_NOTE_ON);
+      CHECK(r[1].header.type == CLAP_EVENT_NOTE_EXPRESSION);
+      CHECK(r[2].header.type == CLAP_EVENT_NOTE_OFF);
+    }
+  }
 }
 
 void testPolyPressure()
@@ -689,6 +732,7 @@ int main()
   testEveryPoint();
   testSameSampleOrder();
   testMidiDialectNotes();
+  testPreferredDialect();
   testPolyPressure();
   testExpressions();
   testActiveNotes();

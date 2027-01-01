@@ -574,6 +574,7 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
 
   // the note dialects of the first input port
   uint32_t _inputDialects = CLAP_NOTE_DIALECT_CLAP;
+  uint32_t _preferredInputDialect = CLAP_NOTE_DIALECT_CLAP;
 
   // for IMidiMapping
   static constexpr uint32_t maxMidiChannels = 16;

@@ -235,8 +235,8 @@ tresult PLUGIN_API ClapAsVst3::setActive(TBool state)
         this->_largestBlocksize, this->eventInputs.size(), this->eventOutputs.size(), parameters,
         componentHandler, this, _gesturedparameters,
         _expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_PRESSURE,
-        _expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_TUNING,
-        _inputDialects);
+        _expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_TUNING, _inputDialects,
+        _preferredInputDialect);
 
     // the freshly created ProcessAdapter needs the current bus activation states
     updateAudioBusses();
@@ -1384,7 +1384,11 @@ void ClapAsVst3::setupMIDIBusses(const clap_plugin_t *plugin, const clap_plugin_
     if (noteports->get(plugin, i, true, &info))
     {
       // all input goes to the first port, so that is the one that decides
-      if (i == 0) _inputDialects = info.supported_dialects;
+      if (i == 0)
+      {
+        _inputDialects = info.supported_dialects;
+        _preferredInputDialect = info.preferred_dialect;
+      }
       addMIDIBusFrom(&info, i, true);
     }
   }
@@ -2267,7 +2271,7 @@ void ClapAsVst3::onIdle()
       Clap::ProcessAdapter pa;
       pa.setupProcessing(_plugin->_plugin, _plugin->_ext._params, audioInputs, audioOutputs, 0, 0, 0,
                          this->parameters, componentHandler, this, _gesturedparameters, false, false,
-                         _inputDialects);
+                         _inputDialects, _preferredInputDialect);
       auto thisFn = _plugin->AlwaysAudioThread();  // just to pacify the clap-helper
 
       pa.flush();

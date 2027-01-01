@@ -31,7 +31,7 @@ void ProcessAdapter::setupProcessing(const clap_plugin_t *plugin, const clap_plu
                                      Steinberg::Vst::IComponentHandler *componenthandler,
                                      IAutomation *automation, std::vector<clap_id> &gesturedParameters,
                                      bool enablePolyPressure, bool supportsTuningNoteExpression,
-                                     uint32_t inputDialects)
+                                     uint32_t inputDialects, uint32_t preferredInputDialect)
 {
   _plugin = plugin;
   _ext_params = ext_params;
@@ -130,11 +130,12 @@ void ProcessAdapter::setupProcessing(const clap_plugin_t *plugin, const clap_plu
   _supportsPolyPressure = enablePolyPressure;
   _supportsTuningNoteExpression = supportsTuningNoteExpression;
 
-  // VST3 notes carry an id and expressions, which only CLAP notes can take over. So
-  // they stay CLAP notes for every port that accepts them, and turn into MIDI for a
-  // port that takes nothing but MIDI.
-  _notesAsMidi = !(inputDialects & CLAP_NOTE_DIALECT_CLAP) &&
-                 (inputDialects & (CLAP_NOTE_DIALECT_MIDI | CLAP_NOTE_DIALECT_MIDI_MPE));
+  // Notes follow the preference of the port. If that is a dialect it does not support or
+  // one the wrapper has no input for (MIDI 2.0), they are CLAP notes where possible, as
+  // only those keep the note id and the expressions.
+  const uint32_t midiDialects = inputDialects & (CLAP_NOTE_DIALECT_MIDI | CLAP_NOTE_DIALECT_MIDI_MPE);
+  _notesAsMidi = (inputDialects & CLAP_NOTE_DIALECT_CLAP) ? (midiDialects & preferredInputDialect) != 0
+                                                          : midiDialects != 0;
 }
 
 void ProcessAdapter::activateAudioBus(Steinberg::Vst::BusDirection dir, int32 index, TBool state)

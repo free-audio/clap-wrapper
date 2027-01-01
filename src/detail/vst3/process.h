@@ -72,7 +72,8 @@ class ProcessAdapter
                        Steinberg::Vst::ParameterContainer &params,
                        Steinberg::Vst::IComponentHandler *componenthandler, IAutomation *automation,
                        std::vector<clap_id> &gesturedParameters, bool enablePolyPressure,
-                       bool supportsTuningNoteExpression, uint32_t inputDialects);
+                       bool supportsTuningNoteExpression, uint32_t inputDialects,
+                       uint32_t preferredInputDialect);
   void process(Steinberg::Vst::ProcessData &data);
   void flush();
   // Forget all notes, in and out, when the next block starts. Any thread.
@@ -182,7 +183,7 @@ class ProcessAdapter
 
   bool _supportsPolyPressure = false;
   bool _supportsTuningNoteExpression = false;
-  bool _notesAsMidi = false;  // the note port does not take CLAP notes
+  bool _notesAsMidi = false;  // the note port prefers MIDI, or takes nothing else
 };
 
 }  // namespace Clap
