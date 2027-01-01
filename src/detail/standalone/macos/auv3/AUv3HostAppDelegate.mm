@@ -5,7 +5,10 @@
 #import <CoreAudioKit/CoreAudioKit.h>
 #import <CoreMIDI/CoreMIDI.h>
 
+#include "../../auv3_host_midi.h"
+
 #include <iostream>
+#include <memory>
 #include <dlfcn.h>
 
 // --- FourCC helper: convert a 4-char string like "aufx" to a uint32_t ---
@@ -14,10 +17,6 @@ static uint32_t fourCCFromString(const char *s)
   if (!s || strlen(s) < 4) return 0;
   return ((uint32_t)s[0] << 24) | ((uint32_t)s[1] << 16) | ((uint32_t)s[2] << 8) | (uint32_t)s[3];
 }
-
-// --- MIDI input state ---
-static MIDIClientRef sMIDIClient = 0;
-static MIDIPortRef sMIDIInputPort = 0;
 
 @implementation AUv3HostAppDelegate
 {
@@ -29,7 +28,9 @@ static MIDIPortRef sMIDIInputPort = 0;
   NSString *_settingsPath;
 
   // MIDI
-  AUScheduleMIDIEventBlock _scheduleMIDIBlock;
+  MIDIClientRef _midiClient;
+  std::unique_ptr<free_audio::auv3_host::MIDIInput> _midiInput;
+  std::unique_ptr<free_audio::auv3_host::MIDIOutput> _midiOutput;
 }
 
 // ---------------------------------------------------------------------------
@@ -75,7 +76,7 @@ static MIDIPortRef sMIDIInputPort = 0;
   {
     [_engine stop];
 
-    if (_avAudioUnit)
+    if (_avAudioUnit.engine == _engine)
     {
       [_engine detachNode:_avAudioUnit];
     }
@@ -349,37 +350,24 @@ static MIDIPortRef sMIDIInputPort = 0;
             << std::endl;
 
   [self restoreState];
+  [self setupMIDI];
   [self setupEngine];
   [self setupGUI];
-  [self setupMIDI];
 }
 
 - (void)finishSetupWithAUAudioUnit:(AUAudioUnit *)au
 {
-  // Direct appex loading path: we have an AUAudioUnit but no AVAudioUnit.
-  // We can still set up audio I/O using the AUAudioUnit's render block directly,
-  // and request the view controller for GUI.
+  // Direct appex loading path: we have an AUAudioUnit but no AVAudioUnit, so the engine renders it
+  // through source nodes, and the GUI comes from the factory's view controller.
 
-  std::cout << "[auv3-standalone] Setting up with direct AUAudioUnit (no AVAudioEngine)" << std::endl;
+  std::cout << "[auv3-standalone] Setting up with direct AUAudioUnit" << std::endl;
 
   // Store the raw AU -- we need to keep it alive
   _directAU = au;
 
-  // Allocate render resources
-  NSError *error = nil;
-  if (![au allocateRenderResourcesAndReturnError:&error])
-  {
-    std::cout << "[auv3-standalone] ERROR: allocateRenderResources failed: " <<
-        [error.localizedDescription UTF8String] << std::endl;
-  }
-  else
-  {
-    std::cout << "[auv3-standalone] Render resources allocated" << std::endl;
-  }
-
-  // Set up the GUI from the AUAudioUnit directly
+  [self setupMIDI];
+  [self setupSourceNodeEngine];
   [self setupGUIFromAUAudioUnit:au];
-  [self setupMIDIForAUAudioUnit:au];
 }
 
 // ---------------------------------------------------------------------------
@@ -453,18 +441,18 @@ static MIDIPortRef sMIDIInputPort = 0;
 {
   uint32_t auType = fourCCFromString(AU_TYPE_STR);
 
-  // A MIDI processor (aumi) may expose no audio output busses at all —
-  // connecting it into the audio graph would throw. Its MIDI path doesn't
-  // need the engine graph, so skip it entirely.
-  if (_avAudioUnit.AUAudioUnit.outputBusses.count == 0)
+  [self connectMIDIOutput];
+
+  // AVAudioEngine accepts a MIDI processor (aumi) as a node, but never renders it. And
+  // connecting an AU without audio output busses would throw.
+  if (auType == kAudioUnitType_MIDIProcessor || _avAudioUnit.AUAudioUnit.outputBusses.count == 0)
   {
-    std::cout << "[auv3-standalone] AU has no audio output busses — skipping audio engine graph"
-              << std::endl;
+    std::cout << "[auv3-standalone] Rendering the AU through a source node" << std::endl;
+    [self setupSourceNodeEngine];
     return;
   }
 
-  BOOL wantInput = (auType == kAudioUnitType_Effect || auType == kAudioUnitType_MIDIProcessor) &&
-                   _avAudioUnit.AUAudioUnit.inputBusses.count > 0;
+  BOOL wantInput = auType == kAudioUnitType_Effect && _avAudioUnit.AUAudioUnit.inputBusses.count > 0;
 
   // Decide whether the hardware input is usable BEFORE building the real
   // engine. Merely accessing engine.inputNode binds the hardware input to
@@ -542,6 +530,69 @@ static MIDIPortRef sMIDIInputPort = 0;
     std::cout << "[auv3-standalone] Engine started. Sample rate: " << outputFormat.sampleRate << " Hz"
               << std::endl;
   }
+}
+
+// For an AU the engine cannot host as a node of its own: one that is not registered, a MIDI
+// processor, and one without audio outputs, whose MIDI still needs somebody to render it.
+- (void)setupSourceNodeEngine
+{
+  AUAudioUnit *au = self.audioUnit;
+  if (@available(macOS 10.15, *))
+  {
+    [self connectMIDIOutput];
+
+    if (_engine) [_engine stop];
+    if (au.renderResourcesAllocated) [au deallocateRenderResources];
+    _engine = [[AVAudioEngine alloc] init];
+    const double sampleRate = [_engine.outputNode inputFormatForBus:0].sampleRate;
+    AVAudioFormat *stereo =
+        [[AVAudioFormat alloc] initStandardFormatWithSampleRate:sampleRate > 0 ? sampleRate : 48000.0
+                                                       channels:2];
+    const NSUInteger busCount = au.outputBusses.count;
+    // a bus that is not stereo keeps its format, which the mixer converts
+    for (NSUInteger i = 0; i < busCount; ++i) [au.outputBusses[i] setFormat:stereo error:nil];
+    au.maximumFramesToRender = 4096;
+
+    NSError *error = nil;
+    if (![au allocateRenderResourcesAndReturnError:&error])
+    {
+      std::cout << "[auv3-standalone] ERROR: allocateRenderResources failed: " <<
+          [error.localizedDescription UTF8String] << std::endl;
+      [self reportError:@"Failed to start the Audio Unit" details:error.localizedDescription];
+      return;
+    }
+
+    @try
+    {
+      for (NSUInteger i = 0; i < std::max<NSUInteger>(busCount, 1); ++i)
+      {
+        AVAudioFormat *format = i < busCount ? au.outputBusses[i].format : stereo;
+        AVAudioSourceNode *node = free_audio::auv3_host::makeSourceNode(au, i, format);
+        [_engine attachNode:node];
+        [_engine connect:node to:_engine.mainMixerNode format:format];
+      }
+    }
+    @catch (NSException *e)
+    {
+      [self reportError:@"Failed to set up audio engine"
+                details:e.reason ?: @"Invalid audio graph configuration"];
+      return;
+    }
+    if (![_engine startAndReturnError:&error])
+    {
+      std::cout << "[auv3-standalone] ERROR: Failed to start engine: " <<
+          [error.localizedDescription UTF8String] << std::endl;
+      [self reportError:@"Failed to start audio engine" details:error.localizedDescription];
+    }
+    return;
+  }
+  std::cout << "[auv3-standalone] WARNING: this AU can only be rendered on macOS 10.15 or later"
+            << std::endl;
+}
+
+- (AUAudioUnit *)audioUnit
+{
+  return _avAudioUnit ? _avAudioUnit.AUAudioUnit : _directAU;
 }
 
 // ---------------------------------------------------------------------------
@@ -660,101 +711,81 @@ static MIDIPortRef sMIDIInputPort = 0;
   });
 }
 
-- (void)setupMIDIForAUAudioUnit:(AUAudioUnit *)au
-{
-  _scheduleMIDIBlock = au.scheduleMIDIEventBlock;
-  if (!_scheduleMIDIBlock)
-  {
-    std::cout << "[auv3-standalone] AU does not accept MIDI (direct)" << std::endl;
-    return;
-  }
-
-  // Reuse the same MIDI setup logic
-  OSStatus status = MIDIClientCreate(CFSTR("ClapWrapperAUv3Standalone"), NULL, NULL, &sMIDIClient);
-  if (status != noErr) return;
-
-  status = MIDIInputPortCreate(sMIDIClient, CFSTR("Input"), midiInputCallback,
-                               (__bridge void *)_scheduleMIDIBlock, &sMIDIInputPort);
-  if (status != noErr) return;
-
-  ItemCount numSources = MIDIGetNumberOfSources();
-  for (ItemCount i = 0; i < numSources; ++i)
-  {
-    MIDIEndpointRef src = MIDIGetSource(i);
-    MIDIPortConnectSource(sMIDIInputPort, src, NULL);
-  }
-  std::cout << "[auv3-standalone] MIDI connected (direct) to " << numSources << " source(s)"
-            << std::endl;
-}
-
 // ---------------------------------------------------------------------------
 #pragma mark - MIDI
 // ---------------------------------------------------------------------------
 
-static void midiInputCallback(const MIDIPacketList *pktlist, void *readProcRefCon, void *srcConnRefCon)
-{
-  AUScheduleMIDIEventBlock block = (__bridge AUScheduleMIDIEventBlock)readProcRefCon;
-  if (!block) return;
-
-  const MIDIPacket *packet = &pktlist->packet[0];
-  for (UInt32 i = 0; i < pktlist->numPackets; ++i)
-  {
-    if (packet->length > 0 && packet->length <= 3)
-    {
-      block(AUEventSampleTimeImmediate, 0, packet->length, packet->data);
-    }
-    packet = MIDIPacketNext(packet);
-  }
-}
-
 - (void)setupMIDI
 {
-  _scheduleMIDIBlock = _avAudioUnit.AUAudioUnit.scheduleMIDIEventBlock;
-  if (!_scheduleMIDIBlock)
+  AUAudioUnit *au = self.audioUnit;
+  AUScheduleMIDIEventBlock schedule = au.scheduleMIDIEventBlock;
+  const BOOL hasOutput = au.MIDIOutputNames.count > 0;
+  if (!schedule && !hasOutput)
   {
-    std::cout << "[auv3-standalone] AU does not accept MIDI" << std::endl;
+    std::cout << "[auv3-standalone] AU has no MIDI" << std::endl;
     return;
   }
 
-  OSStatus status = MIDIClientCreate(CFSTR("ClapWrapperAUv3Standalone"), NULL, NULL, &sMIDIClient);
+  __weak typeof(self) weakSelf = self;
+  OSStatus status = MIDIClientCreateWithBlock(CFSTR("ClapWrapperAUv3Standalone"), &_midiClient,
+                                              ^(const MIDINotification *message) {
+                                                // A device was plugged in or removed. CoreMIDI
+                                                // may tell on any thread.
+                                                if (message->messageID == kMIDIMsgSetupChanged)
+                                                  dispatch_async(dispatch_get_main_queue(), ^{
+                                                    [weakSelf connectMIDISources];
+                                                  });
+                                              });
   if (status != noErr)
   {
     std::cout << "[auv3-standalone] Failed to create MIDI client: " << status << std::endl;
     return;
   }
 
-  status = MIDIInputPortCreate(sMIDIClient, CFSTR("Input"), midiInputCallback,
-                               (__bridge void *)_scheduleMIDIBlock, &sMIDIInputPort);
-  if (status != noErr)
+  if (hasOutput)
   {
-    std::cout << "[auv3-standalone] Failed to create MIDI input port: " << status << std::endl;
-    return;
+    _midiOutput = std::make_unique<free_audio::auv3_host::MIDIOutput>();
+    status = _midiOutput->open(_midiClient, @AUV3_STANDALONE_OUTPUT_NAME " Out");
+    if (status != noErr)
+    {
+      std::cout << "[auv3-standalone] Failed to create MIDI output: " << status << std::endl;
+      _midiOutput.reset();
+    }
   }
 
-  // Connect to all available MIDI sources
-  ItemCount numSources = MIDIGetNumberOfSources();
-  for (ItemCount i = 0; i < numSources; ++i)
+  if (schedule)
   {
-    MIDIEndpointRef src = MIDIGetSource(i);
-    MIDIPortConnectSource(sMIDIInputPort, src, NULL);
+    _midiInput = std::make_unique<free_audio::auv3_host::MIDIInput>();
+    status = _midiInput->open(_midiClient, schedule);
+    if (status != noErr)
+    {
+      std::cout << "[auv3-standalone] Failed to create MIDI input port: " << status << std::endl;
+      _midiInput.reset();
+    }
+    [self connectMIDISources];
   }
+}
 
-  std::cout << "[auv3-standalone] MIDI connected to " << numSources << " source(s)" << std::endl;
+- (void)connectMIDISources
+{
+  if (!_midiInput) return;
+  const size_t count = _midiInput->connectAll(_midiOutput ? _midiOutput->source() : 0);
+  std::cout << "[auv3-standalone] MIDI connected to " << count << " source(s)" << std::endl;
+}
+
+// Before every allocation of render resources: the framework forgets the block when they are
+// released. Never while the AU renders, which crashes inside the framework.
+- (void)connectMIDIOutput
+{
+  if (_midiOutput) self.audioUnit.MIDIOutputEventBlock = _midiOutput->block();
 }
 
 - (void)teardownMIDI
 {
-  if (sMIDIInputPort)
-  {
-    MIDIPortDispose(sMIDIInputPort);
-    sMIDIInputPort = 0;
-  }
-  if (sMIDIClient)
-  {
-    MIDIClientDispose(sMIDIClient);
-    sMIDIClient = 0;
-  }
-  _scheduleMIDIBlock = nil;
+  _midiInput.reset();
+  _midiOutput.reset();
+  if (_midiClient) MIDIClientDispose(_midiClient);
+  _midiClient = 0;
 }
 
 // ---------------------------------------------------------------------------

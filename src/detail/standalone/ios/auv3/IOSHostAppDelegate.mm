@@ -27,8 +27,9 @@
 #import <CoreAudioKit/CoreAudioKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMIDI/CoreMIDI.h>
-#include <atomic>
-#include <mach/mach_time.h>
+#include <memory>
+
+#include "../../auv3_host_midi.h"
 
 static OSType FourCCFromString(const char *s)
 {
@@ -50,30 +51,11 @@ static OSType FourCCFromString(const char *s)
 #define AUV3_FACTORY_CLASS_NAME_STR ""
 #endif
 
-// MIDI-out ring. Render thread (single producer) writes packets here; a
-// dispatch-timer drain (single consumer) emits them via MIDIReceived on a
-// virtual CoreMIDI source so other apps can subscribe. Power-of-two size
-// for fast index masking; 512 slots @ ~1ms drain is far more headroom than
-// any reasonable plugin will use.
-namespace
-{
-struct MidiOutPacket
-{
-  AUEventSampleTime time;
-  uint8_t length;
-  uint8_t data[3];
-};
-constexpr uint32_t kMidiOutRingSize = 512;
-constexpr uint32_t kMidiOutRingMask = kMidiOutRingSize - 1;
-static_assert((kMidiOutRingSize & kMidiOutRingMask) == 0, "kMidiOutRingSize must be a power of two");
-}  // namespace
-
 @interface IOSHostViewController : UIViewController
 {
-  // C++ ivars — std::atomic isn't expressible through @property.
-  std::atomic<uint32_t> _midiOutHead;  // reader cursor, drain side
-  std::atomic<uint32_t> _midiOutTail;  // writer cursor, render side
-  MidiOutPacket _midiOutRing[kMidiOutRingSize];
+  // C++ ivars — not expressible through @property.
+  std::unique_ptr<free_audio::auv3_host::MIDIInput> _midiInput;
+  std::unique_ptr<free_audio::auv3_host::MIDIOutput> _midiOutput;
 }
 @property(nonatomic, strong) AUAudioUnit *audioUnit;
 @property(nonatomic, strong) UIViewController *pluginViewController;
@@ -81,30 +63,7 @@ static_assert((kMidiOutRingSize & kMidiOutRingMask) == 0, "kMidiOutRingSize must
 @property(nonatomic, strong) AVAudioEngine *audioEngine;
 @property(nonatomic, strong) NSMutableArray<AVAudioSourceNode *> *auSourceNodes;
 @property(nonatomic, assign) MIDIClientRef midiClient;
-@property(nonatomic, assign) MIDIPortRef midiInputPort;
-@property(nonatomic, assign) MIDIEndpointRef midiVirtualSource;
-@property(nonatomic, strong) dispatch_source_t midiOutDrainTimer;
-@property(nonatomic, copy) AUScheduleMIDIEventBlock scheduleMIDIBlock;
 @end
-
-// CoreMIDI receive callback. Runs on a dedicated high-priority MIDI thread.
-// We forward each short (status + up to 2 data bytes) packet directly to
-// the AU's scheduleMIDIEventBlock, which is safe to call from any thread.
-// SysEx and other long packets are dropped — the AU's short-event API
-// won't accept them in a single call; wiring SysEx would require splitting
-// across the block's length limit or using the newer MIDI2 event list API.
-static void IOSHostMIDIReadProc(const MIDIPacketList *pktlist, void *readProcRefCon, void *srcConnRefCon)
-{
-  AUScheduleMIDIEventBlock block = (__bridge AUScheduleMIDIEventBlock)readProcRefCon;
-  if (!block) return;
-  const MIDIPacket *packet = &pktlist->packet[0];
-  for (UInt32 i = 0; i < pktlist->numPackets; ++i)
-  {
-    if (packet->length > 0 && packet->length <= 3)
-      block(AUEventSampleTimeImmediate, 0, packet->length, packet->data);
-    packet = MIDIPacketNext(packet);
-  }
-}
 
 @implementation IOSHostViewController
 
@@ -185,13 +144,9 @@ static void IOSHostMIDIReadProc(const MIDIPacketList *pktlist, void *readProcRef
   self.audioUnit = au;
   self.pluginViewController = (UIViewController *)factory;
 
-  // MIDI client + input port + connections. Done before the audio graph
-  // because setupMIDIOutput (next) needs the MIDI client to register a
-  // virtual source, and the AU's MIDIOutputEventBlock must be set BEFORE
-  // allocateRenderResources is called inside buildEngineGraph (the
-  // wrapper captures the block at allocate time).
+  // MIDI client + input port + connections, and a virtual source for the AU's
+  // output, which buildEngineGraph connects.
   [self setupMIDI];
-  [self setupMIDIOutput];
 
   // Audio graph setup. Routes the AU's render output to the system mixer
   // so notes actually produce sound. Effects (aufx) aren't currently
@@ -208,10 +163,13 @@ static void IOSHostMIDIReadProc(const MIDIPacketList *pktlist, void *readProcRef
 {
   // An AU only accepts MIDI if it exposes scheduleMIDIEventBlock; pure
   // audio effects return nil here. aumu/aumi instruments set it.
-  self.scheduleMIDIBlock = self.audioUnit.scheduleMIDIEventBlock;
-  if (!self.scheduleMIDIBlock)
+  AUScheduleMIDIEventBlock schedule = self.audioUnit.scheduleMIDIEventBlock;
+  // Without MIDI output ports there is no virtual source either, which would
+  // be a phantom in the MIDI routing UI of other apps.
+  const BOOL hasOutput = self.audioUnit.MIDIOutputNames.count > 0;
+  if (!schedule && !hasOutput)
   {
-    NSLog(@"[ios-host] AU does not accept MIDI (no scheduleMIDIEventBlock)");
+    NSLog(@"[ios-host] AU has no MIDI");
     return;
   }
 
@@ -219,10 +177,14 @@ static void IOSHostMIDIReadProc(const MIDIPacketList *pktlist, void *readProcRef
   // MIDIClientCreateWithBlock (iOS 9+) is preferred over the C-callback
   // MIDIClientCreate because it lets us react to topology changes
   // (new USB keyboard plugged in after launch) inline.
+  __weak typeof(self) weakSelf = self;
   OSStatus st = MIDIClientCreateWithBlock(CFSTR("ClapWrapperIOSStandalone"), &client,
                                           ^(const MIDINotification *message) {
                                             if (message->messageID == kMIDIMsgSetupChanged)
-                                              [self connectAllMIDISources];
+                                              // this may be any thread
+                                              dispatch_async(dispatch_get_main_queue(), ^{
+                                                [weakSelf connectAllMIDISources];
+                                              });
                                           });
   if (st != noErr)
   {
@@ -231,144 +193,53 @@ static void IOSHostMIDIReadProc(const MIDIPacketList *pktlist, void *readProcRef
   }
   self.midiClient = client;
 
-  MIDIPortRef port = 0;
-  st = MIDIInputPortCreate(client, CFSTR("Input"), IOSHostMIDIReadProc,
-                           (__bridge void *)self.scheduleMIDIBlock, &port);
-  if (st != noErr)
-  {
-    NSLog(@"[ios-host] MIDIInputPortCreate failed: %d", (int)st);
-    return;
-  }
-  self.midiInputPort = port;
+  if (hasOutput) [self setupMIDIOutput];
 
-  [self connectAllMIDISources];
+  if (schedule)
+  {
+    _midiInput = std::make_unique<free_audio::auv3_host::MIDIInput>();
+    st = _midiInput->open(client, schedule);
+    if (st != noErr)
+    {
+      NSLog(@"[ios-host] MIDIInputPortCreate failed: %d", (int)st);
+      _midiInput.reset();
+    }
+    [self connectAllMIDISources];
+  }
 }
 
 - (void)connectAllMIDISources
 {
-  if (!self.midiInputPort) return;
-  ItemCount count = MIDIGetNumberOfSources();
-  for (ItemCount i = 0; i < count; ++i)
-  {
-    MIDIEndpointRef src = MIDIGetSource(i);
-    // Idempotent — CoreMIDI ignores a duplicate connect call with
-    // kMIDIUnknownProperty status rather than creating two routes.
-    MIDIPortConnectSource(self.midiInputPort, src, NULL);
-  }
+  if (!_midiInput) return;
+  const size_t count = _midiInput->connectAll(_midiOutput ? _midiOutput->source() : 0);
   NSLog(@"[ios-host] MIDI connected to %lu source(s)", (unsigned long)count);
 }
 
 - (void)setupMIDIOutput
 {
-  if (!self.audioUnit || !self.midiClient) return;
-
-  // Skip when the plugin doesn't expose any MIDI output ports — saves the
-  // user a phantom virtual source in their MIDI routing UI.
-  if (self.audioUnit.MIDIOutputNames.count == 0)
-  {
-    NSLog(@"[ios-host] AU has no MIDI output ports — skipping MIDI-out");
-    return;
-  }
-
-  // Reset ring cursors before any producer can start writing.
-  _midiOutHead.store(0, std::memory_order_relaxed);
-  _midiOutTail.store(0, std::memory_order_relaxed);
-
   NSString *displayName = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleDisplayName"];
   if (displayName.length == 0)
     displayName = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleName"];
   if (displayName.length == 0) displayName = @"Clap Wrapper";
   NSString *sourceName = [NSString stringWithFormat:@"%@ Out", displayName];
 
-  MIDIEndpointRef src = 0;
-  OSStatus st = MIDISourceCreate(self.midiClient, (__bridge CFStringRef)sourceName, &src);
+  _midiOutput = std::make_unique<free_audio::auv3_host::MIDIOutput>();
+  const OSStatus st = _midiOutput->open(self.midiClient, sourceName);
   if (st != noErr)
   {
     NSLog(@"[ios-host] MIDISourceCreate failed: %d", (int)st);
+    _midiOutput.reset();
     return;
   }
-  self.midiVirtualSource = src;
-
-  // Render-thread block. Writes are bounded — no allocation, no Obj-C
-  // method dispatch, no locks. Pointers (not self) are captured by value
-  // so the block doesn't trigger a weak-load on every call. Lifetime: the
-  // ring lives in the VC's ivars, which outlives the AU (we tear the AU
-  // down in dealloc/teardown before the VC goes away).
-  auto *ringPtr = _midiOutRing;
-  auto *headPtr = &_midiOutHead;
-  auto *tailPtr = &_midiOutTail;
-
-  self.audioUnit.MIDIOutputEventBlock =
-      ^OSStatus(AUEventSampleTime sampleTime, uint8_t cable, NSInteger length, const uint8_t *data) {
-        (void)cable;
-        if (length <= 0 || length > 3) return noErr;
-        uint32_t tail = tailPtr->load(std::memory_order_relaxed);
-        uint32_t head = headPtr->load(std::memory_order_acquire);
-        uint32_t next = (tail + 1) & kMidiOutRingMask;
-        if (next == head) return noErr;  // ring full — drop
-        MidiOutPacket &slot = ringPtr[tail];
-        slot.time = sampleTime;
-        slot.length = (uint8_t)length;
-        for (NSInteger i = 0; i < length && i < 3; ++i) slot.data[i] = data[i];
-        tailPtr->store(next, std::memory_order_release);
-        return noErr;
-      };
-
-  // 1ms drain timer on a user-initiated background queue. MIDIReceived
-  // takes kernel locks and is not RT-safe to call from render context;
-  // the ring + timer pair keeps that work off the audio thread.
-  dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-  dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
-  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), 1 * NSEC_PER_MSEC,
-                            100 * NSEC_PER_USEC);
-
-  MIDIEndpointRef capturedSrc = src;
-  dispatch_source_set_event_handler(timer, ^{
-    uint32_t head = headPtr->load(std::memory_order_relaxed);
-    uint32_t tail = tailPtr->load(std::memory_order_acquire);
-    while (head != tail)
-    {
-      MidiOutPacket &slot = ringPtr[head];
-      // We lose the AU's per-event sampleTime fidelity here in
-      // exchange for simplicity — packets are stamped at drain time.
-      // For a synth dev host the resulting <=1ms jitter is fine; if a
-      // future use case needs sample-accurate output, wire the
-      // sampleTime through into a HostTime conversion via
-      // mach_timebase_info.
-      MIDIPacketList list;
-      MIDIPacket *pkt = MIDIPacketListInit(&list);
-      pkt = MIDIPacketListAdd(&list, sizeof(list), pkt, mach_absolute_time(), slot.length, slot.data);
-      if (pkt) MIDIReceived(capturedSrc, &list);
-      head = (head + 1) & kMidiOutRingMask;
-    }
-    headPtr->store(head, std::memory_order_release);
-  });
-  self.midiOutDrainTimer = timer;
-  dispatch_resume(timer);
-
   NSLog(@"[ios-host] MIDI-out: virtual source \"%@\" ready (%lu port(s) advertised)", sourceName,
         (unsigned long)self.audioUnit.MIDIOutputNames.count);
-}
-
-- (void)tearDownMIDIOutput
-{
-  if (self.midiOutDrainTimer)
-  {
-    dispatch_source_cancel(self.midiOutDrainTimer);
-    self.midiOutDrainTimer = nil;
-  }
-  if (_midiVirtualSource)
-  {
-    MIDIEndpointDispose(_midiVirtualSource);
-    _midiVirtualSource = 0;
-  }
 }
 
 - (void)dealloc
 {
   [[NSNotificationCenter defaultCenter] removeObserver:self];
-  [self tearDownMIDIOutput];
-  if (_midiInputPort) MIDIPortDispose(_midiInputPort);
+  _midiInput.reset();
+  _midiOutput.reset();
   if (_midiClient) MIDIClientDispose(_midiClient);
 }
 
@@ -422,11 +293,7 @@ static void IOSHostMIDIReadProc(const MIDIPacketList *pktlist, void *readProcRef
   double sr = session.sampleRate > 0 ? session.sampleRate : 48000.0;
   AVAudioFormat *stereoFmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:sr channels:2];
   NSUInteger outBusCount = self.audioUnit.outputBusses.count;
-  if (outBusCount == 0)
-  {
-    NSLog(@"[ios-host] AU declares no output busses — no audio graph to build");
-    return;
-  }
+  if (outBusCount == 0) NSLog(@"[ios-host] AU declares no output busses — rendering it for its MIDI");
   for (NSUInteger i = 0; i < outBusCount; ++i)
   {
     AUAudioUnitBus *bus = self.audioUnit.outputBusses[i];
@@ -440,34 +307,23 @@ static void IOSHostMIDIReadProc(const MIDIPacketList *pktlist, void *readProcRef
   // comfortably above any iOS session buffer size we're likely to see.
   self.audioUnit.maximumFramesToRender = 4096;
 
+  // The framework forgets the block whenever render resources are released.
+  if (_midiOutput) self.audioUnit.MIDIOutputEventBlock = _midiOutput->block();
+
   if (![self.audioUnit allocateRenderResourcesAndReturnError:&err])
   {
     NSLog(@"[ios-host] allocateRenderResources failed: %@", err);
     return;
   }
 
-  // Use renderBlock — NOT internalRenderBlock. renderBlock is the
-  // public entry that wraps the internal block with parameter
-  // automation + MIDI event scheduling; internalRenderBlock is what the
-  // AU subclass *implements* and calling it directly skips the plumbing
-  // that delivers MIDI events from scheduleMIDIEventBlock into the
-  // render cycle.
-  AURenderBlock auRender = self.audioUnit.renderBlock;
-
   self.audioEngine = [[AVAudioEngine alloc] init];
   self.auSourceNodes = [NSMutableArray arrayWithCapacity:outBusCount];
 
-  for (NSUInteger i = 0; i < outBusCount; ++i)
+  // One node per output bus. An AU without any still needs one that renders it.
+  for (NSUInteger i = 0; i < MAX(outBusCount, (NSUInteger)1); ++i)
   {
-    AVAudioFormat *auFormat = self.audioUnit.outputBusses[i].format;
-    NSInteger busIndex = (NSInteger)i;
-    AVAudioSourceNode *srcNode = [[AVAudioSourceNode alloc]
-        initWithFormat:auFormat
-           renderBlock:^OSStatus(BOOL *isSilence, const AudioTimeStamp *timestamp,
-                                 AVAudioFrameCount frameCount, AudioBufferList *outputData) {
-             AudioUnitRenderActionFlags flags = 0;
-             return auRender(&flags, timestamp, frameCount, busIndex, outputData, NULL);
-           }];
+    AVAudioFormat *auFormat = i < outBusCount ? self.audioUnit.outputBusses[i].format : stereoFmt;
+    AVAudioSourceNode *srcNode = free_audio::auv3_host::makeSourceNode(self.audioUnit, i, auFormat);
     [self.audioEngine attachNode:srcNode];
     [self.audioEngine connect:srcNode to:self.audioEngine.mainMixerNode format:auFormat];
     [self.auSourceNodes addObject:srcNode];
