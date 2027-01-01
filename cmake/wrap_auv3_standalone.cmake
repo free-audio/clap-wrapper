@@ -101,8 +101,9 @@ function(target_add_auv3_standalone_wrapper)
     # --- Suppress ObjC nullability warnings bleeding into C++ ---
     target_compile_options(${AUSA_TARGET} PRIVATE -Wno-nullability-completeness)
 
-    # --- Frameworks (no RtAudio/RtMidi, no CLAP SDK) ---
+    # --- Frameworks (no RtAudio/RtMidi; of the CLAP SDK only the headers) ---
     target_link_libraries(${AUSA_TARGET} PRIVATE
+            clap
             "-framework AVFoundation"
             "-framework AudioToolbox"
             "-framework CoreAudio"

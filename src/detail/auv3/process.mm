@@ -64,14 +64,15 @@ void ProcessAdapter::setupProcessing(uint32_t numInputBusses, const uint32_t *in
                                      uint32_t numOutputBusses, const uint32_t *outputChannelCounts,
                                      const clap_plugin_t *plugin, const clap_plugin_params_t *ext_params,
                                      Clap::IAutomation *automation, uint32_t numMaxSamples,
-                                     uint32_t preferredMIDIDialect, uint32_t supportedMIDIDialects)
+                                     uint32_t preferredMIDIDialect, uint32_t supportedMIDIDialects,
+                                     ClapWrapper::detail::shared::MIDIOutputs *midiOutputs)
 {
+  _midiOutputs = midiOutputs;
   _plugin = plugin;
   _ext_params = ext_params;
   _automation = automation;
   _preferred_midi_dialect =
       ClapWrapper::detail::shared::chooseInputDialect(preferredMIDIDialect, supportedMIDIDialects);
-  _midi_understands_midi2 = (supportedMIDIDialects & CLAP_NOTE_DIALECT_MIDI2) != 0;
 
   // Setup silent buffers
   if (numMaxSamples > 0)
@@ -153,7 +154,9 @@ void ProcessAdapter::setupProcessing(uint32_t numInputBusses, const uint32_t *in
   {
     _outputStorageOffset[i + 1] = _outputStorageOffset[i] + outputChannelCounts[i];
   }
-  _outputStorage.resize(_outputStorageOffset[_numOutputs]);
+  // without outputs: what a host gets that wants the placeholder bus in a buffer of the unit
+  constexpr size_t placeholderChannels = 2;
+  _outputStorage.resize(_numOutputs > 0 ? _outputStorageOffset[_numOutputs] : placeholderChannels);
   for (auto &buf : _outputStorage) buf.resize(numMaxSamples, 0.0f);
   _lastProcessedSampleTime = std::numeric_limits<double>::quiet_NaN();
 
@@ -180,23 +183,20 @@ void ProcessAdapter::setupProcessing(uint32_t numInputBusses, const uint32_t *in
   _out_events.try_push = output_events_try_push;
 
   _events.clear();
-  _events.reserve(8192);
+  _events.reserve(kEventCapacity);
   _eventindices.clear();
-  _eventindices.reserve(8192);
+  _eventindices.reserve(kEventCapacity);
+  _translatedindices.reserve(kEventCapacity);
 
-  // Reserved up front so enqueueOutputEvent normally never allocates on
-  // the render thread. Should a plugin ever push more than 8192 output
-  // events in one block, we accept the (rare, one-time) growth rather
-  // than drop events — the vector never shrinks, so it amortizes to zero.
+  // Parameter events only. Reserved up front so enqueueOutputEvent normally never
+  // allocates on the render thread. Should a plugin ever push more than 8192 of
+  // them in one block, we accept the (rare, one-time) growth rather than drop
+  // events — the vector never shrinks, so it amortizes to zero.
   _outevents.clear();
   _outevents.reserve(8192);
-  _sysexBuffers.prepare(16);
-  _sysexOutBuffers.prepare(16);
+  _sysexBuffers.prepare(16, kSysExSlotBytes);
 
-  _activeNotes.clear();
-  _activeNotes.reserve(32);
-  _reorderScratch.clear();
-  _reorderScratch.reserve(128);
+  _heldKeys.fill({});
   _nextNoteId = 0;
 }
 
@@ -221,7 +221,16 @@ void ProcessAdapter::sortEventIndices()
             });
 }
 
-void ProcessAdapter::reorderSameSampleOrphanOffs(AVAudioFrameCount frameCount)
+void ProcessAdapter::resetMIDIInput()
+{
+  _heldKeys.fill({});
+  _channels.resetControllers();
+  _sysexReassembler.reset();
+  // the next render is a new one, even if the host starts again at the same time
+  _lastProcessedSampleTime = std::numeric_limits<double>::quiet_NaN();
+}
+
+void ProcessAdapter::resolveNotes(AVAudioFrameCount frameCount)
 {
   // Apple's AU scheduler does not guarantee arrival-order delivery for
   // events tagged AUEventSampleTimeImmediate. A very short keyboard tap
@@ -232,92 +241,114 @@ void ProcessAdapter::reorderSameSampleOrphanOffs(AVAudioFrameCount frameCount)
   // the NOTE_ON, starts a voice — and that voice never gets a release.
   // User-visible symptom: stuck notes on fast taps.
   //
-  // Fix: walk the already-sorted event list and shadow-replay the plugin's
-  // active-note set. If we see a NOTE_OFF for a key that is NOT currently
-  // active AND the immediately-following event is a same-time NOTE_ON for
-  // the same (port, channel, key), swap the two so NOTE_ON precedes
-  // NOTE_OFF, and (when frameCount allows) bump the NOTE_OFF to offset+1
-  // so downstream consumers that don't honour stable tiebreak still see
-  // the off strictly after the on.
+  // Fix: walk the already-sorted event list along with the keys that are
+  // held. If we see a NOTE_OFF for a key that is NOT held AND the
+  // immediately-following event is a same-time NOTE_ON for the same key,
+  // swap the two so NOTE_ON precedes NOTE_OFF, and (when frameCount allows)
+  // bump the NOTE_OFF to offset+1 so downstream consumers that don't honour
+  // stable tiebreak still see the off strictly after the on.
   //
-  // A legitimate retrigger [NOTE_OFF, NOTE_ON] for a key whose voice IS
-  // playing hits the "already active" branch and is left untouched.
-  if (_eventindices.empty()) return;
-
-  // Reused member scratch — a local vector would malloc/free on the render
-  // thread every cycle.
-  auto &active = _reorderScratch;
-  active.clear();
-
-  auto packKey = [](int16_t port, int16_t channel, int16_t key) -> uint32_t
-  {
-    return ((uint32_t)(uint16_t)port << 16) | ((uint32_t)(uint16_t)channel << 8) |
-           ((uint32_t)(uint16_t)(key & 0x7f));
-  };
-
+  // A legitimate retrigger [NOTE_OFF, NOTE_ON] for a key that IS held, from
+  // this block or an earlier one, is left untouched.
+  //
+  // The note ids are given out on the same walk, as they follow from the
+  // final order.
   for (size_t i = 0; i < _eventindices.size(); ++i)
   {
     auto &e = _events[_eventindices[i]];
-    if (e.header.type == CLAP_EVENT_NOTE_ON)
+    switch (e.header.type)
     {
-      active.emplace_back(packKey(e.note.port_index, e.note.channel, e.note.key));
-      continue;
-    }
-    if (e.header.type != CLAP_EVENT_NOTE_OFF) continue;
-
-    uint32_t k = packKey(e.note.port_index, e.note.channel, e.note.key);
-    auto it = std::find(active.begin(), active.end(), k);
-    if (it != active.end())
-    {
-      // Legitimate off (or retrigger pair) — leave order alone.
-      active.erase(it);
-      continue;
-    }
-
-    // Orphan off. Only reorder if the very next event is a same-time
-    // NOTE_ON for the same key triple; that's the reordered press-release
-    // pattern. Any other orphan off (spurious off, truly unmatched) is
-    // left alone — the plugin will just drop it as before.
-    if (i + 1 >= _eventindices.size()) continue;
-    auto &next = _events[_eventindices[i + 1]];
-    if (next.header.type != CLAP_EVENT_NOTE_ON) continue;
-    if (next.header.time != e.header.time) continue;
-    uint32_t nk = packKey(next.note.port_index, next.note.channel, next.note.key);
-    if (nk != k) continue;
-
-    std::swap(_eventindices[i], _eventindices[i + 1]);
-    if (frameCount > 1 && e.header.time + 1 < frameCount)
-    {
-      e.header.time = e.header.time + 1;
-      // The bump happens after sorting, so restore monotonicity: bubble the
-      // NOTE_OFF (now at i+1) past any remaining events still at the old
-      // time, otherwise the plugin would see an event at t+1 followed by
-      // events at t — a violation of CLAP's sorted-input contract.
-      for (size_t j = i + 1;
-           j + 1 < _eventindices.size() && _events[_eventindices[j + 1]].header.time < e.header.time;
-           ++j)
+      case CLAP_EVENT_NOTE_ON:
       {
-        std::swap(_eventindices[j], _eventindices[j + 1]);
+        auto &key = heldKey(e.note.channel, e.note.key);
+        e.note.note_id = synthesizeNoteId();
+        // a second note without an off in between: the next off has to end both
+        key.noteId = key.held ? -1 : e.note.note_id;
+        key.held = true;
+        break;
       }
+
+      case CLAP_EVENT_NOTE_OFF:
+      {
+        auto &key = heldKey(e.note.channel, e.note.key);
+        if (key.held)
+        {
+          e.note.note_id = key.noteId;
+          key = {};
+          break;
+        }
+
+        // Orphan off. Only reorder if the very next event is a same-time
+        // NOTE_ON for the same key; that's the reordered press-release
+        // pattern. Any other orphan off (spurious off, truly unmatched) is
+        // left alone — the plugin will just drop it as before.
+        if (i + 1 >= _eventindices.size()) break;
+        const auto &next = _events[_eventindices[i + 1]];
+        if (next.header.type != CLAP_EVENT_NOTE_ON || next.header.time != e.header.time ||
+            next.note.channel != e.note.channel || next.note.key != e.note.key)
+          break;
+
+        std::swap(_eventindices[i], _eventindices[i + 1]);
+        if (frameCount > 1 && e.header.time + 1 < frameCount)
+        {
+          e.header.time = e.header.time + 1;
+          // The bump happens after sorting, so restore monotonicity: bubble the
+          // NOTE_OFF (now at i+1) past any remaining events still at the old
+          // time, otherwise the plugin would see an event at t+1 followed by
+          // events at t — a violation of CLAP's sorted-input contract.
+          for (size_t j = i + 1;
+               j + 1 < _eventindices.size() && _events[_eventindices[j + 1]].header.time < e.header.time;
+               ++j)
+          {
+            std::swap(_eventindices[j], _eventindices[j + 1]);
+          }
+        }
+        // Position i is now the NOTE_ON, which has not been looked at yet.
+        --i;
+        break;
+      }
+
+      case CLAP_EVENT_NOTE_EXPRESSION:
+        if (e.noteexpression.key >= 0)
+        {
+          const auto &key = heldKey(e.noteexpression.channel, e.noteexpression.key);
+          e.noteexpression.note_id = key.held ? key.noteId : -1;
+        }
+        break;
+
+      case CLAP_EVENT_MIDI:
+        // All sound off, all notes off, and the mode changes that imply it. The notes may still
+        // get their offs, which are no orphans then. Such an off ends whatever is left on the key.
+        if ((e.midi.data[0] & 0xF0) == 0xB0 &&
+            (e.midi.data[1] == 120 || (e.midi.data[1] >= 123 && e.midi.data[1] <= 127)))
+        {
+          for (int16_t key = 0; key < 128; ++key) heldKey(e.midi.data[0] & 0x0F, key).noteId = -1;
+        }
+        break;
+
+      default:
+        break;
     }
-
-    PROCLOG("reorderSameSampleOrphanOffs: swapped orphan off-then-on "
-            "port=%d ch=%d key=%d on.t=%u off.t=%u",
-            (int)e.note.port_index, (int)e.note.channel, (int)e.note.key, (unsigned)next.header.time,
-            (unsigned)e.header.time);
-
-    // Re-examine position i on the next iteration — it is now the NOTE_ON,
-    // which needs to enter `active` via the normal NOTE_ON branch. The
-    // following iteration will then see the NOTE_OFF at i+1 and erase it.
-    --i;
   }
+}
+
+void ProcessAdapter::addEvent(const clap_multi_event_t &event)
+{
+  _eventindices.emplace_back(_events.size());
+  _events.emplace_back(event);
 }
 
 void ProcessAdapter::translateMidi1Bytes(uint8_t status, uint8_t data1, uint8_t data2,
                                          uint32_t sampleOffset)
 {
-  uint8_t strippedStatus = (status >> 4) & 0x0F;
-  uint8_t channel = status & 0x0F;
+  // a data byte or SysEx framing is no message, and what the message does not use may be anything
+  const uint32_t size = ClapWrapper::detail::shared::midi1MessageSize(status);
+  if (size == 0) return;
+  data1 = (size > 1) ? (data1 & 0x7F) : 0;
+  data2 = (size > 2) ? (data2 & 0x7F) : 0;
+
+  const uint8_t command = status & 0xF0;
+  const uint8_t channel = status & 0x0F;
 
   clap_multi_event_t n;
   memset(&n, 0, sizeof(n));
@@ -327,99 +358,153 @@ void ProcessAdapter::translateMidi1Bytes(uint8_t status, uint8_t data1, uint8_t 
 
   if (_preferred_midi_dialect == CLAP_NOTE_DIALECT_CLAP)
   {
-    if (strippedStatus == 0x09 && data2 > 0)  // Note On
+    if (command == 0x90 || command == 0x80)
     {
-      n.header.type = CLAP_EVENT_NOTE_ON;
+      // MIDI 1.0: a note on with velocity 0 is a note off
+      const bool noteOn = (command == 0x90 && data2 > 0);
+      n.header.type = noteOn ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_OFF;
       n.header.size = sizeof(clap_event_note_t);
       n.note.port_index = 0;
-      n.note.note_id = synthesizeNoteId();
-      n.note.key = data1 & 0x7F;
-      n.note.velocity = (float)(data2 & 0x7F) / 127.0f;
+      n.note.note_id = -1;  // see resolveNotes()
+      n.note.key = data1;
+      n.note.velocity = data2 / 127.0;
       n.note.channel = channel;
-
-      _eventindices.emplace_back(_events.size());
-      _events.emplace_back(n);
-      addToActiveNotes(&n.note);
+      addEvent(n);
       return;
     }
-    else if (strippedStatus == 0x08 || (strippedStatus == 0x09 && data2 == 0))  // Note Off
-    {
-      n.header.type = CLAP_EVENT_NOTE_OFF;
-      n.header.size = sizeof(clap_event_note_t);
-      n.note.port_index = 0;
-      n.note.key = data1 & 0x7F;
-      n.note.velocity = (strippedStatus == 0x08) ? (float)(data2 & 0x7F) / 127.0f : 0.0f;
-      n.note.channel = channel;
-      // Pair with the matching NOTE_ON's synthesized id (must run
-      // before removeFromActiveNotes drops the active record).
-      n.note.note_id = lookupNoteId(n.note.port_index, n.note.channel, n.note.key);
-
-      _eventindices.emplace_back(_events.size());
-      _events.emplace_back(n);
-      removeFromActiveNotes(&n.note);
-      return;
-    }
-    else if (strippedStatus == 0x0A)  // Poly Aftertouch → per-note PRESSURE
+    if (command == 0xA0)  // Poly Aftertouch → per-note PRESSURE
     {
       n.header.type = CLAP_EVENT_NOTE_EXPRESSION;
       n.header.size = sizeof(clap_event_note_expression_t);
       n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_PRESSURE;
       n.noteexpression.port_index = 0;
       n.noteexpression.channel = channel;
-      n.noteexpression.key = data1 & 0x7F;
-      n.noteexpression.note_id =
-          lookupNoteId(n.noteexpression.port_index, n.noteexpression.channel, n.noteexpression.key);
-      n.noteexpression.value = (double)(data2 & 0x7F) / 127.0;
-
-      _eventindices.emplace_back(_events.size());
-      _events.emplace_back(n);
+      n.noteexpression.key = data1;
+      n.noteexpression.note_id = -1;  // see resolveNotes()
+      n.noteexpression.value = data2 / 127.0;
+      addEvent(n);
       return;
     }
-    else if (strippedStatus == 0x0D)  // Channel Pressure → channel-wide PRESSURE
-    {
-      n.header.type = CLAP_EVENT_NOTE_EXPRESSION;
-      n.header.size = sizeof(clap_event_note_expression_t);
-      n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_PRESSURE;
-      n.noteexpression.port_index = 0;
-      n.noteexpression.channel = channel;
-      n.noteexpression.key = -1;  // wildcard: all keys on this channel
-      n.noteexpression.note_id = -1;
-      n.noteexpression.value = (double)(data1 & 0x7F) / 127.0;
-
-      _eventindices.emplace_back(_events.size());
-      _events.emplace_back(n);
-      return;
-    }
-    else if (strippedStatus == 0x0E)  // Pitch Bend → channel-wide TUNING
-    {
-      n.header.type = CLAP_EVENT_NOTE_EXPRESSION;
-      n.header.size = sizeof(clap_event_note_expression_t);
-      n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_TUNING;
-      n.noteexpression.port_index = 0;
-      n.noteexpression.channel = channel;
-      n.noteexpression.key = -1;  // wildcard: all keys on this channel
-      n.noteexpression.note_id = -1;
-      // MIDI pitch bend: 14-bit value (0-16383), center at 8192
-      // Convert to CLAP semitones: ±2 semitones (MIDI default range)
-      uint16_t bendValue = ((uint16_t)(data2 & 0x7F) << 7) | (data1 & 0x7F);
-      n.noteexpression.value = ((double)bendValue - 8192.0) / 8192.0 * 2.0;
-
-      _eventindices.emplace_back(_events.size());
-      _events.emplace_back(n);
-      return;
-    }
+    // Channel pressure and pitch bend become expressions once the order of the events is known.
+    // See ChannelExpressions.
+  }
+  else if (_preferred_midi_dialect == CLAP_NOTE_DIALECT_MIDI2)
+  {
+    // type 1 is a system message, type 2 a MIDI 1.0 channel voice message
+    const uint32_t type = (command == 0xF0) ? 0x1u : 0x2u;
+    const uint32_t word =
+        (ClapWrapper::detail::shared::midi1ToUmpWord(status, data1, data2) & 0x0FFFFFFFu) | (type << 28);
+    addMIDI2Event(&word, 1, sampleOffset);
+    return;
   }
 
-  // Fall through for non-note MIDI or MIDI dialect preference
+  // Everything CLAP has no typed event for, and every message for a plugin that prefers MIDI
   n.header.type = CLAP_EVENT_MIDI;
   n.header.size = sizeof(clap_event_midi_t);
   n.midi.port_index = 0;
   n.midi.data[0] = status;
   n.midi.data[1] = data1;
   n.midi.data[2] = data2;
+  addEvent(n);
+}
 
-  _eventindices.emplace_back(_events.size());
-  _events.emplace_back(n);
+void ProcessAdapter::addMIDI2Event(const uint32_t *words, uint32_t numWords, uint32_t sampleOffset)
+{
+  clap_multi_event_t n;
+  memset(&n, 0, sizeof(n));
+  n.header.time = sampleOffset;
+  n.header.type = CLAP_EVENT_MIDI2;
+  n.header.size = sizeof(clap_event_midi2_t);
+  n.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+  n.midi2.port_index = 0;
+  for (uint32_t i = 0; i < numWords && i < 4; ++i) n.midi2.data[i] = words[i];
+  addEvent(n);
+}
+
+void ProcessAdapter::addSysExEvent(const uint8_t *data, uint32_t size, uint32_t sampleOffset)
+{
+  clap_multi_event_t n;
+  memset(&n, 0, sizeof(n));
+  n.header.time = sampleOffset;
+  n.header.type = CLAP_EVENT_MIDI_SYSEX;
+  n.header.size = sizeof(clap_event_midi_sysex_t);
+  n.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+  n.sysex.port_index = 0;
+  n.sysex.buffer = data;
+  n.sysex.size = size;
+  addEvent(n);
+}
+
+void ProcessAdapter::translateEventList(const MIDIEventList &list, uint32_t sampleOffset,
+                                        AVAudioFrameCount frameCount)
+{
+  const bool midi2 = (list.protocol == kMIDIProtocol_2_0);
+  const bool wantsUMP = (_preferred_midi_dialect == CLAP_NOTE_DIALECT_MIDI2);
+
+  // The list is scheduled for sampleOffset. Apple does not say what the time stamps inside it
+  // count: take them as sample offsets, as on the output side, unless they are too large for that,
+  // as host times are. It may hand over the packets one by one, each in a list of its own, so what
+  // is past the end of the block goes to its last sample, which keeps them in order.
+  constexpr MIDITimeStamp kMaxOffset = 1 << 20;
+  uint32_t offset = sampleOffset;
+  const MIDIEventPacket *packet = &list.packet[0];
+  for (UInt32 p = 0; p < list.numPackets; ++p)
+  {
+    if (packet->timeStamp < kMaxOffset && frameCount > 0)
+    {
+      const auto inBlock =
+          std::min<uint32_t>(sampleOffset + static_cast<uint32_t>(packet->timeStamp), frameCount - 1);
+      offset = std::max(offset, inBlock);
+    }
+
+    for (UInt32 i = 0; i < packet->wordCount;)
+    {
+      const uint32_t *words = &packet->words[i];
+      const uint32_t w0 = words[0];
+      const uint32_t numWords = ClapWrapper::detail::shared::umpMessageWordCount(w0);
+      if (i + numWords > packet->wordCount) break;  // truncated packet
+      i += numWords;
+
+      const uint32_t type = w0 >> 28;
+      const auto status = static_cast<uint8_t>(w0 >> 16);
+      switch (type)
+      {
+        case 0x4:  // MIDI 2.0 channel voice
+          if (midi2 && wantsUMP)
+          {
+            addMIDI2Event(words, numWords, offset);
+          }
+          else
+          {
+            // for a plugin that prefers another dialect: the MIDI 1.0 translation, which is
+            // aware of it
+            uint8_t bytes[3];
+            if (ClapWrapper::detail::shared::midi2ChannelVoiceToMidi1(words, bytes) > 0)
+              translateMidi1Bytes(bytes[0], bytes[1], bytes[2], offset);
+          }
+          break;
+        case 0x1:  // system common and realtime
+        case 0x2:  // MIDI 1.0 channel voice
+          if ((type == 0x1) == (status >= 0xF0))
+            translateMidi1Bytes(status, (w0 >> 8) & 0xFF, w0 & 0xFF, offset);
+          break;
+        case 0x3:  // SysEx7, which may span several packets, lists and blocks
+          if (const auto *message = _sysexReassembler.feed(w0, words[1]))
+          {
+            const auto &owned =
+                _sysexBuffers.acquire(message->data(), static_cast<uint32_t>(message->size()));
+            addSysExEvent(owned.data(), static_cast<uint32_t>(owned.size()), offset);
+          }
+          break;
+        case 0x5:  // 8 bit data (SysEx8)
+          if (wantsUMP) addMIDI2Event(words, numWords, offset);
+          break;
+        default:  // utility, flex data and stream messages are not translated
+          break;
+      }
+    }
+    packet = MIDIEventPacketNext(packet);
+  }
 }
 
 void ProcessAdapter::translateAUv3Events(const AURenderEvent *head, AUEventSampleTime bufferStartTime,
@@ -494,8 +579,7 @@ void ProcessAdapter::translateAUv3Events(const AURenderEvent *head, AUEventSampl
         n.param.note_id = -1;
         n.param.cookie = cookieIt->second;
 
-        _eventindices.emplace_back(_events.size());
-        _events.emplace_back(n);
+        addEvent(n);
         break;
       }
 
@@ -503,7 +587,9 @@ void ProcessAdapter::translateAUv3Events(const AURenderEvent *head, AUEventSampl
       {
         auto &me = event->MIDI;
         PROCLOG("translateEvent: %02x %02x %02x", (int)me.data[0], (int)me.data[1], (int)me.data[2]);
-        translateMidi1Bytes(me.data[0], me.data[1], me.data[2], sampleOffset);
+        // the bytes past its length are not part of the event
+        if (me.length > 0 && me.length >= ClapWrapper::detail::shared::midi1MessageSize(me.data[0]))
+          translateMidi1Bytes(me.data[0], me.data[1], me.data[2], sampleOffset);
         break;
       }
 
@@ -511,96 +597,14 @@ void ProcessAdapter::translateAUv3Events(const AURenderEvent *head, AUEventSampl
       {
         // SysEx uses the same AUMIDIEvent struct with extended data
         auto &se = event->MIDI;
-        n.header.type = CLAP_EVENT_MIDI_SYSEX;
-        n.header.size = sizeof(clap_event_midi_sysex_t);
-        n.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-        n.header.time = sampleOffset;
-        n.header.flags = 0;
-        n.sysex.port_index = 0;
-        n.sysex.buffer = se.data;
-        n.sysex.size = se.length;
-
-        _eventindices.emplace_back(_events.size());
-        _events.emplace_back(n);
+        if (se.length > 0) addSysExEvent(se.data, se.length, sampleOffset);
         break;
       }
 
       case AURenderEventMIDIEventList:
       {
         if (__builtin_available(macOS 12.0, iOS 15.0, *))
-        {
-          const MIDIEventList *evtlist = &event->MIDIEventsList.eventList;
-          const bool midi2 = (evtlist->protocol == kMIDIProtocol_2_0);
-          const MIDIEventPacket *pkt = &evtlist->packet[0];
-          for (UInt32 p = 0; p < evtlist->numPackets; ++p)
-          {
-            for (UInt32 i = 0; i < pkt->wordCount;)
-            {
-              const uint32_t w0 = pkt->words[i];
-              const uint32_t nWords = ClapWrapper::detail::shared::umpMessageWordCount(w0);
-              if (i + nWords > pkt->wordCount) break;  // truncated packet
-              const uint32_t mt = (w0 >> 28) & 0xFu;
-
-              if (midi2 && mt == 0x4u)
-              {
-                if (_midi_understands_midi2)
-                {
-                  // forward the MIDI 2.0 channel-voice message raw
-                  clap_multi_event_t m;
-                  memset(&m, 0, sizeof(m));
-                  m.header.time = sampleOffset;
-                  m.header.type = CLAP_EVENT_MIDI2;
-                  m.header.size = sizeof(clap_event_midi2_t);
-                  m.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-                  m.midi2.port_index = 0;
-                  m.midi2.data[0] = pkt->words[i];
-                  m.midi2.data[1] = (nWords > 1) ? pkt->words[i + 1] : 0;
-                  m.midi2.data[2] = (nWords > 2) ? pkt->words[i + 2] : 0;
-                  m.midi2.data[3] = (nWords > 3) ? pkt->words[i + 3] : 0;
-                  _eventindices.emplace_back(_events.size());
-                  _events.emplace_back(m);
-                }
-                else
-                {
-                  // plugin doesn't speak MIDI2: down-convert and reuse the
-                  // dialect-aware MIDI 1.0 translation
-                  uint8_t bytes[3];
-                  if (ClapWrapper::detail::shared::midi2ChannelVoiceToMidi1(&pkt->words[i], bytes) > 0)
-                    translateMidi1Bytes(bytes[0], bytes[1], bytes[2], sampleOffset);
-                }
-              }
-              else if (mt == 0x2u)
-              {
-                // MIDI 1.0 channel voice packed in one UMP word
-                translateMidi1Bytes((w0 >> 16) & 0xFF, (w0 >> 8) & 0xFF, w0 & 0xFF, sampleOffset);
-              }
-              else if (mt == 0x3u)
-              {
-                // UMP SysEx7 (may span multiple packets)
-                const uint32_t w1 = (nWords > 1) ? pkt->words[i + 1] : 0u;
-                if (_sysexReassembler.feed(w0, w1))
-                {
-                  const auto &msg = _sysexReassembler.framedMessage();
-                  const auto &owned = _sysexBuffers.acquire(msg.data(), (uint32_t)msg.size());
-                  clap_multi_event_t s;
-                  memset(&s, 0, sizeof(s));
-                  s.header.time = sampleOffset;
-                  s.header.type = CLAP_EVENT_MIDI_SYSEX;
-                  s.header.size = sizeof(clap_event_midi_sysex_t);
-                  s.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-                  s.sysex.port_index = 0;
-                  s.sysex.buffer = owned.data();
-                  s.sysex.size = (uint32_t)owned.size();
-                  _eventindices.emplace_back(_events.size());
-                  _events.emplace_back(s);
-                }
-              }
-              // other message types (utility / system) are not translated
-              i += nWords;
-            }
-            pkt = MIDIEventPacketNext(pkt);
-          }
-        }
+          translateEventList(event->MIDIEventsList.eventList, sampleOffset, frameCount);
         break;
       }
 
@@ -665,10 +669,11 @@ AUAudioUnitStatus ProcessAdapter::process(AudioUnitRenderActionFlags *actionFlag
   // Sort events by timestamp (stable in arrival order for same-time ties).
   sortEventIndices();
 
-  // Guard against the AU scheduler reordering a same-block NOTE_ON/NOTE_OFF
-  // pair into NOTE_OFF-first order, which otherwise causes stuck notes in
-  // plugins that silently drop orphan note-offs.
-  reorderSameSampleOrphanOffs(frameCount);
+  if (_preferred_midi_dialect == CLAP_NOTE_DIALECT_CLAP)
+  {
+    resolveNotes(frameCount);
+    _channels.translate(_events, _eventindices, _translatedindices);
+  }
 
   _processData.frames_count = frameCount;
 
@@ -800,152 +805,13 @@ AUAudioUnitStatus ProcessAdapter::process(AudioUnitRenderActionFlags *actionFlag
     }
   }
 
-  // Process once for all buses
+  // Process once for all buses. MIDI the plugin pushes is translated as it comes, and sent to
+  // the host at the end or when a list is full.
+  _midiOutputs->beginRender(*timestamp, frameCount);
   _plugin->process(_plugin, &_processData);
+  _midiOutputs->endRender();
 
-  // Process output events. Prefer the modern UMP / MIDIEventList block when the
-  // host provided one (built as protocol-1.0 UMP; the framework up-converts to the
-  // host's negotiated protocol), otherwise fall back to the legacy 3-byte block.
-  // Scoped so the earlier `goto copyOutput` (multi-bus copy path) does not jump
-  // across these initializations.
-  {
-    uint8_t umpBuffer[8192];
-    MIDIEventList *umpList = nullptr;
-    MIDIEventPacket *umpCur = nullptr;
-    bool useUMP = false;
-    if (__builtin_available(macOS 12.0, iOS 15.0, *))
-    {
-      if (midiOutputEventListBlock)
-      {
-        umpList = (MIDIEventList *)umpBuffer;
-        umpCur = MIDIEventListInit(umpList, kMIDIProtocol_1_0);
-        useUMP = true;
-      }
-    }
-
-    // Emit one MIDI 1.0 message either as an MT 0x2 UMP word or via the legacy block.
-    // `off` is the sample offset within this render cycle: MIDIEventList packet
-    // timestamps are offsets relative to the AudioTimeStamp the list block is
-    // invoked with (AudioUnitProperties.h), while the legacy 3-byte block takes
-    // absolute sample time.
-    auto emitMidi1 = [&](uint32_t off, const uint8_t *bytes, ByteCount len)
-    {
-      if (useUMP)
-      {
-        if (__builtin_available(macOS 12.0, iOS 15.0, *))
-        {
-          if (!umpCur) return;
-          uint32_t w = ClapWrapper::detail::shared::midi1ToUmpWord(bytes[0], len > 1 ? bytes[1] : 0,
-                                                                   len > 2 ? bytes[2] : 0);
-          umpCur = MIDIEventListAdd(umpList, sizeof(umpBuffer), umpCur, (MIDITimeStamp)off, 1, &w);
-        }
-      }
-      else if (midiOutputEventBlock)
-      {
-        midiOutputEventBlock(timestamp->mSampleTime + off, 0, len, bytes);
-      }
-    };
-
-    for (auto &evt : _outevents)
-    {
-      const uint32_t off = evt.header.time;
-      switch (evt.header.type)
-      {
-        case CLAP_EVENT_PARAM_VALUE:
-          if (_automation)
-          {
-            _automation->onPerformEdit(&evt.param);
-          }
-          break;
-        case CLAP_EVENT_PARAM_GESTURE_BEGIN:
-        {
-          auto *ge = (clap_event_param_gesture *)&evt;
-          if (_automation) _automation->onBeginEdit(ge->param_id);
-          break;
-        }
-        case CLAP_EVENT_PARAM_GESTURE_END:
-        {
-          auto *ge = (clap_event_param_gesture *)&evt;
-          if (_automation) _automation->onEndEdit(ge->param_id);
-          break;
-        }
-        case CLAP_EVENT_MIDI:
-          emitMidi1(off, evt.midi.data, 3);
-          break;
-        case CLAP_EVENT_NOTE_ON:
-        {
-          uint8_t data[3] = {(uint8_t)(0x90 | (evt.note.channel & 0x0F)), (uint8_t)(evt.note.key & 0x7F),
-                             (uint8_t)(evt.note.velocity * 127.0f)};
-          emitMidi1(off, data, 3);
-          break;
-        }
-        case CLAP_EVENT_NOTE_OFF:
-        {
-          uint8_t data[3] = {(uint8_t)(0x80 | (evt.note.channel & 0x0F)), (uint8_t)(evt.note.key & 0x7F),
-                             (uint8_t)(evt.note.velocity * 127.0f)};
-          emitMidi1(off, data, 3);
-          break;
-        }
-        case CLAP_EVENT_NOTE_EXPRESSION:
-        {
-          // Pressure maps to poly/channel aftertouch and tuning to pitch bend;
-          // expressions MIDI 1.0 cannot represent (volume/pan/vibrato/…) are dropped.
-          uint8_t data[3];
-          int len = ClapWrapper::detail::shared::noteExpressionToMidi1(evt.noteexpression, data);
-          if (len > 0) emitMidi1(off, data, (ByteCount)len);
-          break;
-        }
-        case CLAP_EVENT_MIDI2:
-        {
-          // The output list is declared kMIDIProtocol_1_0, and MT-0x4 words are
-          // only valid in a MIDI 2.0 protocol stream — down-convert for both
-          // delivery paths; the framework up-converts the list to the host's
-          // negotiated protocol.
-          uint8_t bytes[3];
-          int len = ClapWrapper::detail::shared::midi2ChannelVoiceToMidi1(evt.midi2.data, bytes);
-          if (len > 0) emitMidi1(off, bytes, (ByteCount)len);
-          break;
-        }
-        case CLAP_EVENT_MIDI_SYSEX:
-        {
-          if (useUMP)
-          {
-            if (__builtin_available(macOS 12.0, iOS 15.0, *))
-            {
-              ClapWrapper::detail::shared::packSysEx7(evt.sysex.buffer, evt.sysex.size,
-                                                      [&](uint32_t w0, uint32_t w1)
-                                                      {
-                                                        if (!umpCur) return;
-                                                        uint32_t words[2] = {w0, w1};
-                                                        umpCur = MIDIEventListAdd(
-                                                            umpList, sizeof(umpBuffer), umpCur,
-                                                            (MIDITimeStamp)off, 2, words);
-                                                      });
-            }
-          }
-          else if (midiOutputEventBlock)
-          {
-            // the legacy block accepts an arbitrary-length MIDI 1.0 byte stream
-            midiOutputEventBlock(timestamp->mSampleTime + off, 0, evt.sysex.size, evt.sysex.buffer);
-          }
-          break;
-        }
-        default:
-          break;
-      }
-    }
-
-    if (useUMP)
-    {
-      if (__builtin_available(macOS 12.0, iOS 15.0, *))
-      {
-        if (umpList && umpList->numPackets > 0)
-          midiOutputEventListBlock(timestamp->mSampleTime, 0, umpList);
-      }
-    }
-    _outevents.clear();
-    _sysexOutBuffers.reset();
-  }
+  sendParameterOutput();
 
 copyOutput:
   // Hand the stored output to the host for this bus. A null mData is the
@@ -968,6 +834,17 @@ copyOutput:
       }
       outputData->mBuffers[ch].mDataByteSize = frameCount * sizeof(float);
     }
+  }
+  else if (outputData && _numOutputs == 0)
+  {
+    for (uint32_t ch = 0; ch < outputData->mNumberBuffers; ++ch)
+    {
+      auto &buffer = outputData->mBuffers[ch];
+      if (!buffer.mData && ch < _outputStorage.size()) buffer.mData = _outputStorage[ch].data();
+      buffer.mDataByteSize = frameCount * sizeof(float);
+      if (buffer.mData) memset(buffer.mData, 0, buffer.mDataByteSize);
+    }
+    if (actionFlags) *actionFlags |= kAudioUnitRenderAction_OutputIsSilence;
   }
 
   return noErr;
@@ -1022,36 +899,10 @@ void ProcessAdapter::flush()
 
   _ext_params->flush(_plugin, &_in_events, &_out_events);
 
-  // Only parameter events can leave a flush. MIDI and note output the plugin
-  // pushed here has no render to ride on — the AU MIDI output blocks may only
-  // be called from inside the render — so it is dropped rather than delivered
-  // out of time.
-  for (auto &evt : _outevents)
-  {
-    if (evt.header.space_id != CLAP_CORE_EVENT_SPACE_ID) continue;
-    switch (evt.header.type)
-    {
-      case CLAP_EVENT_PARAM_VALUE:
-        if (_automation) _automation->onPerformEdit(&evt.param);
-        break;
-      case CLAP_EVENT_PARAM_GESTURE_BEGIN:
-      {
-        auto *ge = (clap_event_param_gesture *)&evt;
-        if (_automation) _automation->onBeginEdit(ge->param_id);
-        break;
-      }
-      case CLAP_EVENT_PARAM_GESTURE_END:
-      {
-        auto *ge = (clap_event_param_gesture *)&evt;
-        if (_automation) _automation->onEndEdit(ge->param_id);
-        break;
-      }
-      default:
-        break;
-    }
-  }
-  _outevents.clear();
-  _sysexOutBuffers.reset();
+  // MIDI and note output the plugin pushed here has no render to ride on — the
+  // AU MIDI output blocks may only be called from inside the render — so
+  // MIDIOutputs keeps it for the next one, if that comes soon.
+  sendParameterOutput();
 
   _events.clear();
   _eventindices.clear();
@@ -1110,51 +961,60 @@ bool ProcessAdapter::output_events_try_push(const struct clap_output_events *lis
   return self->enqueueOutputEvent(event);
 }
 
+// False means the event was lost for lack of room. One the wrapper has no use for is accepted.
 bool ProcessAdapter::enqueueOutputEvent(const clap_event_header_t *event)
 {
-  if (event->size <= sizeof(clap_multi_event_t))
+  // the type numbers below are those of the core event space only
+  if (event->space_id != CLAP_CORE_EVENT_SPACE_ID) return true;
+
+  switch (event->type)
   {
-    clap_multi_event_t e;
-    memcpy(&e, event, event->size);
-    if (event->space_id == CLAP_CORE_EVENT_SPACE_ID && event->type == CLAP_EVENT_MIDI_SYSEX)
+    case CLAP_EVENT_NOTE_ON:
+    case CLAP_EVENT_NOTE_OFF:
+    case CLAP_EVENT_NOTE_CHOKE:
+    case CLAP_EVENT_NOTE_EXPRESSION:
+    case CLAP_EVENT_MIDI:
+    case CLAP_EVENT_MIDI_SYSEX:
+    case CLAP_EVENT_MIDI2:
+      return _midiOutputs->send(*reinterpret_cast<const clap_multi_event_t *>(event));
+
+    case CLAP_EVENT_PARAM_VALUE:
+    case CLAP_EVENT_PARAM_GESTURE_BEGIN:
+    case CLAP_EVENT_PARAM_GESTURE_END:
     {
-      // the sysex payload is only valid during try_push — take an owning copy
-      // into a pooled buffer (steady state does not allocate)
-      if (!e.sysex.buffer || e.sysex.size == 0) return true;  // empty message, nothing to deliver
-      e.sysex.buffer = _sysexOutBuffers.acquire(e.sysex.buffer, e.sysex.size).data();
+      clap_multi_event_t e;
+      memset(&e, 0, sizeof(e));
+      memcpy(&e, event, std::min<size_t>(event->size, sizeof(e)));
+      _outevents.emplace_back(e);
+      return true;
     }
-    _outevents.emplace_back(e);
-    return true;
+
+    default:
+      return true;
   }
-  return false;
 }
 
-void ProcessAdapter::addToActiveNotes(const clap_event_note_t *note)
+void ProcessAdapter::sendParameterOutput()
 {
-  for (auto &i : _activeNotes)
+  for (auto &evt : _outevents)
   {
-    if (!i.used)
+    if (!_automation) break;
+    switch (evt.header.type)
     {
-      i.note_id = note->note_id;
-      i.port_index = note->port_index;
-      i.channel = note->channel;
-      i.key = note->key;
-      i.used = true;
-      return;
+      case CLAP_EVENT_PARAM_VALUE:
+        _automation->onPerformEdit(&evt.param);
+        break;
+      case CLAP_EVENT_PARAM_GESTURE_BEGIN:
+        _automation->onBeginEdit(reinterpret_cast<const clap_event_param_gesture *>(&evt)->param_id);
+        break;
+      case CLAP_EVENT_PARAM_GESTURE_END:
+        _automation->onEndEdit(reinterpret_cast<const clap_event_param_gesture *>(&evt)->param_id);
+        break;
+      default:
+        break;
     }
   }
-  _activeNotes.emplace_back(ActiveNote{true, note->note_id, note->port_index, note->channel, note->key});
-}
-
-void ProcessAdapter::removeFromActiveNotes(const clap_event_note_t *note)
-{
-  for (auto &i : _activeNotes)
-  {
-    if (i.used && i.port_index == note->port_index && i.channel == note->channel && i.key == note->key)
-    {
-      i.used = false;
-    }
-  }
+  _outevents.clear();
 }
 
 int32_t ProcessAdapter::synthesizeNoteId()
@@ -1165,15 +1025,6 @@ int32_t ProcessAdapter::synthesizeNoteId()
   // we reset to 0 on overflow rather than emit a negative ID.
   if (_nextNoteId < 0) _nextNoteId = 0;
   return _nextNoteId++;
-}
-
-int32_t ProcessAdapter::lookupNoteId(int16_t port_index, int16_t channel, int16_t key) const
-{
-  for (const auto &i : _activeNotes)
-  {
-    if (i.used && i.port_index == port_index && i.channel == channel && i.key == key) return i.note_id;
-  }
-  return -1;
 }
 
 }  // namespace Clap::AUv3

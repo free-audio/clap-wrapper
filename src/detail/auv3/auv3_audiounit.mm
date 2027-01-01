@@ -27,7 +27,9 @@
 #include <vector>
 #include <map>
 #include <unordered_map>
+#include <utility>
 #include <dlfcn.h>
+#include <pthread.h>
 
 static os_log_t _auv3Log()
 {
@@ -54,6 +56,8 @@ static thread_local bool s_suppressParamObserverEcho = false;
 - (void)_wireParameterObserver;
 - (void)_applyGUISizeWidth:(uint32_t)width height:(uint32_t)height;
 - (void)_applyRenderMode;
+- (void)_updateMIDIOutput;
+- (void)_releaseClapRenderResources;
 - (BOOL)_applyBusFormatsToPlugin;
 @end
 
@@ -157,7 +161,51 @@ class AUv3ImplDetail : public Clap::IHost, public Clap::IAutomation, public os::
   uint32_t _midi_preferred_dialect = CLAP_NOTE_DIALECT_CLAP;
   uint32_t _midi_supported_dialects = 0;
   bool _midi_wants_midi_input = false;
-  std::vector<NSString *> _midiOutputNames;
+
+  // Under _processLock, like everything else that touches them. They outlive the process adapter:
+  // notes the host was sent have to be ended, and controllers the host sent stay in force.
+  ClapWrapper::detail::shared::MIDIOutputs _midiOutputs;
+  Clap::AUv3::ProcessAdapter::ChannelStates _channelStates;
+  // The blocks are what _midiOutputs uses, and kept alive here.
+  struct HostMIDIOutput
+  {
+    AUMIDIOutputEventBlock eventBlock = nil;
+    id eventListBlock = nil;
+    MIDIProtocolID protocol = kMIDIProtocol_1_0;
+  };
+  HostMIDIOutput _hostMIDIOutput;
+
+  // The thread that is in process() and so holds _processLock. The host gets the MIDI output there,
+  // and may answer by setting another block, which then waits for the end of the render.
+  std::atomic<pthread_t> _renderThread{nullptr};
+  HostMIDIOutput _nextHostMIDIOutput;  // these two only for that thread
+  bool _hostMIDIOutputChanged = false;
+
+  bool isRenderThread() const
+  {
+    return _renderThread.load() == pthread_self();
+  }
+
+  // Under _processLock. `next` gets the previous blocks, for the caller to release.
+  void exchangeHostMIDIOutput(HostMIDIOutput &next)
+  {
+    std::swap(_hostMIDIOutput, next);
+    _midiOutputs.setEventBlock(_hostMIDIOutput.eventBlock);
+    (void)_midiOutputs.exchangeEventListBlock(_hostMIDIOutput.eventListBlock);
+    _midiOutputs.setProtocol(_hostMIDIOutput.protocol);
+  }
+
+  void finishRender()
+  {
+    // the previous blocks stay in _nextHostMIDIOutput, as this is no place to release them
+    if (std::exchange(_hostMIDIOutputChanged, false)) exchangeHostMIDIOutput(_nextHostMIDIOutput);
+  }
+
+  uint32_t midiInputDialect() const
+  {
+    return ClapWrapper::detail::shared::chooseInputDialect(_midi_preferred_dialect,
+                                                           _midi_supported_dialects);
+  }
 
   // Parameters
   AUParameterTree *_parameterTree = nil;
@@ -467,6 +515,14 @@ class AUv3ImplDetail : public Clap::IHost, public Clap::IAutomation, public os::
     _probedLayouts.push_back(std::move(probed));
   }
 
+  // Hosts cannot initialize an audio unit without an output bus, which a note effect has no port
+  // for. It gets a silent bus, as in the AUv2 wrapper, that the plugin is not told about.
+  static constexpr uint32_t kPlaceholderChannels = 2;
+  bool hasPlaceholderOutput() const
+  {
+    return _outputBusInfos.empty();
+  }
+
   // The main-bus (in, out) pairs this audio unit advertises, in the order
   // channelCapabilities reports them. A pair outside this list is one the
   // plugin was never found to accept.
@@ -489,7 +545,7 @@ class AUv3ImplDetail : public Clap::IHost, public Clap::IAutomation, public os::
     for (const auto &bus : _inputBusInfos) inCounts.push_back(bus.channelCount);
     for (const auto &bus : _outputBusInfos) outCounts.push_back(bus.channelCount);
     if (inCounts.empty()) inCounts.push_back(0);
-    if (outCounts.empty()) outCounts.push_back(0);
+    if (hasPlaceholderOutput()) outCounts.push_back(kPlaceholderChannels);
     for (uint32_t ic : inCounts)
       for (uint32_t oc : outCounts) add(ic, oc);
     return pairs;
@@ -691,14 +747,10 @@ class AUv3ImplDetail : public Clap::IHost, public Clap::IAutomation, public os::
       }
     }
 
-    _midiOutputNames.clear();
     for (decltype(numMIDIOut) i = 0; i < numMIDIOut; ++i)
     {
       clap_note_port_info_t info;
-      if (noteports->get(plugin, i, false, &info))
-      {
-        _midiOutputNames.push_back([NSString stringWithUTF8String:info.name]);
-      }
+      _midiOutputs.addPort(noteports->get(plugin, i, false, &info) ? &info : nullptr);
     }
   }
 
@@ -1680,10 +1732,18 @@ static const char *const _windowApi = CLAP_WINDOW_API_COCOA;
       initWithAudioUnit:self
                 busType:AUAudioUnitBusTypeInput
                  busses:makeBusses(_impl->_inputBusInfos, _impl->_inputLayoutTags)];
-  _outputBusArray = [[AUAudioUnitBusArray alloc]
-      initWithAudioUnit:self
-                busType:AUAudioUnitBusTypeOutput
-                 busses:makeBusses(_impl->_outputBusInfos, _impl->_outputLayoutTags)];
+  auto outputInfos = _impl->_outputBusInfos;
+  if (_impl->hasPlaceholderOutput())
+  {
+    BusInfo placeholder{};
+    placeholder.name = "Output";
+    placeholder.channelCount = _impl->kPlaceholderChannels;
+    outputInfos.push_back(placeholder);
+  }
+  _outputBusArray =
+      [[AUAudioUnitBusArray alloc] initWithAudioUnit:self
+                                             busType:AUAudioUnitBusTypeOutput
+                                              busses:makeBusses(outputInfos, _impl->_outputLayoutTags)];
 }
 
 - (void)_wireParameterObserver
@@ -1891,33 +1951,89 @@ static const char *const _windowApi = CLAP_WINDOW_API_COCOA;
 
 - (NSArray<NSString *> *)MIDIOutputNames
 {
-  if (_impl && !_impl->_midiOutputNames.empty())
-  {
-    NSMutableArray *names = [NSMutableArray new];
-    for (auto &name : _impl->_midiOutputNames)
-    {
-      [names addObject:name];
-    }
-    return names;
-  }
-  return @[];
+  if (!_impl || _impl->_midiOutputs.empty()) return @[];
+  return (NSArray<NSString *> *)CFBridgingRelease(_impl->_midiOutputs.copyNames());
 }
 
-// Advertise the MIDI protocol we want our input delivered in. Returning
-// kMIDIProtocol_2_0 tells the host to deliver MIDI 2.0 UMP (via
-// AURenderEventMIDIEventList); we request it only when the hosted CLAP prefers
-// the MIDI2 note dialect. Otherwise MIDI 1.0 flows through the richer byte path.
-- (MIDIProtocolID)audioUnitMIDIProtocol
+// A host may set these at any time, not only before it allocates render resources.
+- (void)setMIDIOutputEventBlock:(AUMIDIOutputEventBlock)block
 {
-  if (_impl && _impl->_midi_preferred_dialect == CLAP_NOTE_DIALECT_MIDI2) return kMIDIProtocol_2_0;
+  [super setMIDIOutputEventBlock:block];
+  [self _updateMIDIOutput];
+}
+
+- (void)setMIDIOutputEventListBlock:(AUMIDIEventListBlock)block API_AVAILABLE(macos(12.0), ios(15.0))
+{
+  [super setMIDIOutputEventListBlock:block];
+  [self _updateMIDIOutput];
+}
+
+- (void)setHostMIDIProtocol:(MIDIProtocolID)protocol API_AVAILABLE(macos(12.0), ios(15.0))
+{
+  [super setHostMIDIProtocol:protocol];
+  [self _updateMIDIOutput];
+}
+
+// Hands the host's MIDI output blocks to the render.
+- (void)_updateMIDIOutput
+{
+  if (!_impl) return;
+
+  // holds the previous blocks at the end, and releases them when no render can be using them
+  free_audio::auv3_wrapper::AUv3ImplDetail::HostMIDIOutput next;
+  next.eventBlock = self.MIDIOutputEventBlock;
+  if (__builtin_available(macOS 12.0, iOS 15.0, *))
+  {
+    // Whichever block the host sets, the framework offers the audio unit both and translates. But
+    // lists lose the sample offsets of their packets on the way to a host that only takes the
+    // older block, which is one that names no protocol.
+    const MIDIProtocolID hostProtocol = self.hostMIDIProtocol;
+    if (!next.eventBlock || hostProtocol != 0) next.eventListBlock = self.MIDIOutputEventListBlock;
+    if (hostProtocol == kMIDIProtocol_2_0) next.protocol = kMIDIProtocol_2_0;
+  }
+
+  if (_impl->isRenderThread())
+  {
+    std::swap(_impl->_nextHostMIDIOutput, next);
+    _impl->_hostMIDIOutputChanged = true;
+    return;
+  }
+  ClapWrapper::detail::shared::SpinLockGuard processGuard(_impl->_processLock);
+  _impl->exchangeHostMIDIOutput(next);
+}
+
+// The protocol MIDI input is delivered in, which the framework translates to. Either way it comes
+// as AURenderEventMIDIEventList. MIDI 2.0 only if that is what the CLAP is going to be sent.
+- (MIDIProtocolID)AudioUnitMIDIProtocol API_AVAILABLE(macos(12.0), ios(15.0))
+{
+  if (_impl && _impl->midiInputDialect() == CLAP_NOTE_DIALECT_MIDI2) return kMIDIProtocol_2_0;
   return kMIDIProtocol_1_0;
 }
 
-// Sample rate for time-based properties. A CLAP with no audio output ports
-// (note effect → aumi) has an empty output bus array, and indexing it raises
-// NSRangeException — fall back to the input side, then to 0 ("unknown").
+- (BOOL)supportsMPE
+{
+  return _impl && (_impl->_midi_supported_dialects & CLAP_NOTE_DIALECT_MIDI_MPE) != 0;
+}
+
+- (void)reset
+{
+  [super reset];
+  if (!_impl || !_impl->_plugin) return;
+
+  ClapWrapper::detail::shared::SpinLockGuard processGuard(_impl->_processLock);
+  if (_impl->_processAdapter) _impl->_processAdapter->resetMIDIInput();
+  _impl->_channelStates.resetControllers();
+  _impl->_midiOutputs.endAllNotes();
+  if (_impl->_initialized) _impl->_plugin->reset();
+}
+
+// The sample rate the host has set, or 0 for "unknown". Indexing an empty bus
+// array raises NSRangeException. The placeholder output only counts if there is
+// no input: the host need not set a format on it.
 - (double)_busSampleRate
 {
+  if (_impl && _impl->hasPlaceholderOutput() && self.inputBusses.count > 0)
+    return self.inputBusses[0].format.sampleRate;
   if (self.outputBusses.count > 0) return self.outputBusses[0].format.sampleRate;
   if (self.inputBusses.count > 0) return self.inputBusses[0].format.sampleRate;
   return 0;
@@ -1953,7 +2069,8 @@ static const char *const _windowApi = CLAP_WINDOW_API_COCOA;
 
   // The main-bus pairs the probe found - the plugin's own first - or, without
   // the extension, the pairs the CLAP audio ports give, matching AUv2's
-  // SupportedNumChannels(). A scope with no ports reports 0 on that side.
+  // SupportedNumChannels(). Without input ports that side reports 0, without
+  // output ports the other one reports the placeholder.
   NSMutableArray<NSNumber *> *caps = [NSMutableArray new];
   for (const auto &pair : _impl->advertisedMainPairs())
   {
@@ -1971,6 +2088,8 @@ static const char *const _windowApi = CLAP_WINDOW_API_COCOA;
 - (BOOL)_bus:(NSUInteger)index isInput:(BOOL)isInput acceptsChannels:(uint32_t)channels
 {
   const auto &infos = isInput ? _impl->_inputBusInfos : _impl->_outputBusInfos;
+  if (!isInput && index == 0 && _impl->hasPlaceholderOutput())
+    return channels == _impl->kPlaceholderChannels;
   if (index >= infos.size())
   {
     AUV3LOG("shouldChangeToFormat: %{public}s bus %lu out of range", isInput ? "input" : "output",
@@ -2009,6 +2128,8 @@ static const char *const _windowApi = CLAP_WINDOW_API_COCOA;
   uint32_t otherChannels = 0;
   if (other >= 0 && static_cast<NSUInteger>(other) < otherBusses.count)
     otherChannels = otherBusses[static_cast<NSUInteger>(other)].format.channelCount;
+  else if (isInput && _impl->hasPlaceholderOutput())
+    otherChannels = _impl->kPlaceholderChannels;
 
   const uint32_t in = isInput ? channels : otherChannels;
   const uint32_t out = isInput ? otherChannels : channels;
@@ -2265,16 +2386,12 @@ static const char *const _windowApi = CLAP_WINDOW_API_COCOA;
     return NO;
   }
 
-  // Get sample rate from output bus format
-  double sampleRate = 44100.0;
-  if (self.outputBusses.count > 0)
-  {
-    sampleRate = self.outputBusses[0].format.sampleRate;
-  }
-  else if (self.inputBusses.count > 0)
-  {
-    sampleRate = self.inputBusses[0].format.sampleRate;
-  }
+  // A host that allocates twice: the plugin must be inactive for what follows, and the render must
+  // not be using the adapter that is about to be replaced.
+  [self _releaseClapRenderResources];
+
+  const double busSampleRate = [self _busSampleRate];
+  const double sampleRate = busSampleRate > 0 ? busSampleRate : 44100.0;
   AUV3LOG("allocateRenderResources: sampleRate=%.0f maxFrames=%u", sampleRate,
           (unsigned)self.maximumFramesToRender);
 
@@ -2309,7 +2426,7 @@ static const char *const _windowApi = CLAP_WINDOW_API_COCOA;
   {
     inputChs.push_back((uint32_t)self.inputBusses[i].format.channelCount);
   }
-  for (NSUInteger i = 0; i < self.outputBusses.count; ++i)
+  for (NSUInteger i = 0; i < self.outputBusses.count && !_impl->hasPlaceholderOutput(); ++i)
   {
     outputChs.push_back((uint32_t)self.outputBusses[i].format.channelCount);
   }
@@ -2323,7 +2440,8 @@ static const char *const _windowApi = CLAP_WINDOW_API_COCOA;
       (uint32_t)inputChs.size(), inputChs.empty() ? nullptr : inputChs.data(),
       (uint32_t)outputChs.size(), outputChs.empty() ? nullptr : outputChs.data(),
       _impl->_plugin->_plugin, _impl->_plugin->_ext._params, _impl.get(), self.maximumFramesToRender,
-      _impl->_midi_preferred_dialect, _impl->_midi_supported_dialects);
+      _impl->_midi_preferred_dialect, _impl->_midi_supported_dialects, &_impl->_midiOutputs);
+  _impl->_processAdapter->setChannelStates(_impl->_channelStates);
 
   // Set transport state and musical context blocks
   _impl->_processAdapter->setTransportStateBlock(self.transportStateBlock);
@@ -2338,16 +2456,7 @@ static const char *const _windowApi = CLAP_WINDOW_API_COCOA;
     _impl->_processAdapter->_cookieCache = _impl->_paramCookieCache;
   }
 
-  // Set MIDI output block (legacy 3-byte path)
-  _impl->_processAdapter->midiOutputEventBlock = self.MIDIOutputEventBlock;
-
-  // Modern MIDI 2.0 / UMP output block + the host's desired output protocol
-  // (macOS 12 / iOS 15+). Preferred over the legacy block when present.
-  if (__builtin_available(macOS 12.0, iOS 15.0, *))
-  {
-    _impl->_processAdapter->midiOutputEventListBlock = self.MIDIOutputEventListBlock;
-    _impl->_processAdapter->hostMIDIProtocol = self.hostMIDIProtocol;
-  }
+  [self _updateMIDIOutput];
 
   // How long the idle timer waits before it decides the host has paused the
   // render. A fixed number of ticks cannot work: at 4096 frames and 44.1kHz a
@@ -2461,6 +2570,17 @@ static const char *const _windowApi = CLAP_WINDOW_API_COCOA;
   AUV3LOG("deallocateRenderResources: entered (thread=%{public}s)",
           [NSThread.currentThread.name UTF8String] ?: "unnamed");
 
+  [self _releaseClapRenderResources];
+
+  AUV3LOG("deallocateRenderResources: calling [super deallocateRenderResources]");
+  [super deallocateRenderResources];
+  AUV3LOG("deallocateRenderResources: completed");
+}
+
+- (void)_releaseClapRenderResources
+{
+  if (_impl && !_impl->_processAdapter) return;
+
   // Unpublish the adapter, then wait for any in-flight render callback to
   // leave before stopping the plugin and freeing the adapter. The wait is
   // bounded by one render quantum.
@@ -2513,13 +2633,13 @@ static const char *const _windowApi = CLAP_WINDOW_API_COCOA;
       _impl->_processAdapter->flush();
     }
 
+    // The plugin has dropped its notes, so the next render ends what the host was sent.
+    _impl->_midiOutputs.endAllNotes();
+    if (_impl->_processAdapter) _impl->_channelStates = _impl->_processAdapter->channelStates();
+
     AUV3LOG("deallocateRenderResources: resetting process adapter");
     _impl->_processAdapter.reset();
   }
-
-  AUV3LOG("deallocateRenderResources: calling [super deallocateRenderResources]");
-  [super deallocateRenderResources];
-  AUV3LOG("deallocateRenderResources: completed");
 }
 
 // --- Render block ---
@@ -2561,8 +2681,11 @@ static const char *const _windowApi = CLAP_WINDOW_API_COCOA;
       // holding the lock, cannot form a cycle with a render waiting here.
       ClapWrapper::detail::shared::SpinLockGuard processGuard(impl->_processLock);
       auto audioGuard = impl->_plugin->AlwaysAudioThread();
+      impl->_renderThread.store(pthread_self());
       status = adapter->process(actionFlags, timestamp, frameCount, outputBusNumber, outputData,
                                 realtimeEventListHead, pullInputBlock);
+      impl->finishRender();
+      impl->_renderThread.store(nullptr);
     }
     // This render carried whatever was queued in either direction, so the
     // next idle tick has nothing to make up for.
