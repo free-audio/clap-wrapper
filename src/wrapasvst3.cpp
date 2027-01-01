@@ -760,6 +760,7 @@ tresult PLUGIN_API ClapAsVst3::getParamStringByValue(Vst::ParamID id, Vst::Param
   // plug-in's idle. \see _mainThreadLock
   std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
   auto param = (Vst3Parameter *)this->getParameterObject(id);
+  if (!param) return kResultFalse;  // the plugin may have removed it
   auto val = param->asClapValue(valueNormalized);
 
   if (param->getInfo().flags & Vst::ParameterInfo::kIsProgramChange)
@@ -805,6 +806,7 @@ tresult PLUGIN_API ClapAsVst3::getParamValueByString(Vst::ParamID id, Vst::TChar
   // plug-in's idle. \see _mainThreadLock
   std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
   auto param = (Vst3Parameter *)this->getParameterObject(id);
+  if (!param) return kResultFalse;  // the plugin may have removed it
   Steinberg::String m(string);
   char inbuf[128];
   m.copyTo8(inbuf, 0, 128);
@@ -1772,6 +1774,47 @@ Steinberg::tresult PLUGIN_API ClapAsVst3::getProgramName(Vst::ProgramListID list
   return Steinberg::kResultOk;
 }
 
+void ClapAsVst3::rebuildParameters()
+{
+  std::map<std::pair<uint8_t, uint8_t>, Vst::ParamValue> midiValues;
+  const auto count = parameters.getParameterCount();
+  for (int32 i = 0; i < count; ++i)
+  {
+    auto *p = static_cast<Vst3Parameter *>(parameters.getParameterByIndex(i));
+    if (p->isMidi) midiValues[{p->channel, p->controller}] = p->getNormalized();
+  }
+
+  // The preset in effect, or where the selector stands if that is not known. Left at 0,
+  // a host that streams the selector's value would load the first preset.
+  auto preset = _presetIndexInEffect.load(std::memory_order_relaxed);
+  if (auto *selector = presetSelector(); selector && preset < 0)
+  {
+    preset = static_cast<int64_t>(selector->asClapValue(selector->getNormalized()));
+  }
+
+  setupParameters(_plugin->_plugin, _plugin->_ext._params);
+
+  const auto newCount = parameters.getParameterCount();
+  for (int32 i = 0; i < newCount; ++i)
+  {
+    auto *p = static_cast<Vst3Parameter *>(parameters.getParameterByIndex(i));
+    if (!p->isMidi) continue;
+    if (auto it = midiValues.find({p->channel, p->controller}); it != midiValues.end())
+    {
+      p->setNormalized(it->second);
+    }
+  }
+  if (auto *selector = presetSelector(); selector && preset >= 0 && preset < selector->presetCount())
+  {
+    selector->setNormalized(selector->asVst3Value(static_cast<double>(preset)));
+  }
+
+  // the unit the host had selected may be gone
+  const auto selected = std::find_if(units.begin(), units.end(),
+                                     [this](const auto &u) { return u->getID() == selectedUnit; });
+  if (selected == units.end()) selectedUnit = Vst::kRootUnitId;
+}
+
 void ClapAsVst3::param_rescan(clap_param_rescan_flags flags)
 {
   // A plugin may ask for a rescan from its own init(), which runs inside
@@ -1783,8 +1826,11 @@ void ClapAsVst3::param_rescan(clap_param_rescan_flags flags)
   auto vstflags = 0u;
   if (flags & CLAP_PARAM_RESCAN_ALL)
   {
-    setupParameters(_plugin->_plugin, _plugin->_ext._params);
-    vstflags |= Vst::RestartFlags::kMidiCCAssignmentChanged;
+    rebuildParameters();
+    // Everything the host knows about the parameters is void. The note expressions are
+    // rebuilt too, but never differ: what the plugin supports is asked only once.
+    vstflags |= Vst::RestartFlags::kParamValuesChanged | Vst::RestartFlags::kParamTitlesChanged |
+                Vst::RestartFlags::kMidiCCAssignmentChanged;
   }
 
   vstflags |=
@@ -1815,7 +1861,8 @@ void ClapAsVst3::param_rescan(clap_param_rescan_flags flags)
       // the host's program control after parameter 0.
       if (p->isWrapperOwned()) continue;
       clap_param_info_t info;
-      if (_plugin->_ext._params->get_info(_plugin->_plugin, p->param_index_for_clap_get_info, &info))
+      if (_plugin->_ext._params->get_info(_plugin->_plugin, p->param_index_for_clap_get_info, &info) &&
+          info.id == p->id)
       {
         str8ToStr16(p->getInfo().title, info.name, str16BufferSize(p->getInfo().title));
       }
@@ -1824,18 +1871,67 @@ void ClapAsVst3::param_rescan(clap_param_rescan_flags flags)
 
   // a plugin can request a rescan from within state load(), which a host may
   // call before it hands us the component handler
-  if (this->componentHandler) this->componentHandler->restartComponent(vstflags);
+  if (!this->componentHandler) return;
+  this->componentHandler->restartComponent(vstflags);
+
+  if (flags & CLAP_PARAM_RESCAN_ALL)
+  {
+    // units and program lists were rebuilt along with the parameters
+    if (auto unitHandler = Steinberg::FUnknownPtr<Vst::IUnitHandler>(componentHandler))
+    {
+      const auto numLists = getProgramListCount();
+      for (int32 i = 0; i < numLists; ++i)
+      {
+        Vst::ProgramListInfo info;
+        // -1: every program in the list
+        if (getProgramListInfo(i, info) == kResultOk) unitHandler->notifyProgramListChange(info.id, -1);
+      }
+    }
+    if (auto unitHandler2 = Steinberg::FUnknownPtr<Vst::IUnitHandler2>(componentHandler))
+    {
+      unitHandler2->notifyUnitByBusChange();
+    }
+  }
 }
 
 void ClapAsVst3::param_clear(clap_id param, clap_param_clear_flags flags)
 {
-  auto vst3id = param & 0x7FFFFFFF;
-  // auto* p = (Vst3Parameter*)(parameters.getParameter(param & 0x7FFFFFFF));
-  if (flags & CLAP_PARAM_CLEAR_ALL)
+  // VST3 can't drop only the automations or the modulations of a parameter
+  if (!_plugin || !(flags & CLAP_PARAM_CLEAR_ALL)) return;
+
+  // The process adapter uses the container on the audio thread. CLAP requires a
+  // CLAP_PARAM_RESCAN_ALL on the deactivated plugin to follow, which removes it then.
+  if (_active) return;
+
+  const Vst::ParamID vst3id = param & 0x7FFFFFFF;
+  auto *removed = static_cast<Vst3Parameter *>(parameters.getParameter(vst3id));
+  if (!removed || removed->isWrapperOwned()) return;
+
+  // ParameterContainer::removeParameter() does not correct the positions it keeps for the
+  // ids behind the removed one, so add the remaining parameters anew.
+  std::vector<Steinberg::IPtr<Vst::Parameter>> remaining;
+  const auto count = parameters.getParameterCount();
+  remaining.reserve(count);
+  for (int32 i = 0; i < count; ++i)
   {
-    this->parameters.removeParameter(vst3id);
+    auto *p = parameters.getParameterByIndex(i);
+    if (p != removed) remaining.emplace_back(p);
   }
-  // all other flags can not be really mapped to VST3 functions
+  parameters.removeAll();
+  for (auto &p : remaining)
+  {
+    parameters.addParameter(p.take());
+  }
+
+  // an edit still open on it would never end
+  const auto gesture = std::find(_gesturedparameters.begin(), _gesturedparameters.end(), vst3id);
+  if (gesture != _gesturedparameters.end())
+  {
+    _gesturedparameters.erase(gesture);
+    onEndEdit(vst3id);
+  }
+
+  // the host hears about it with the rescan
 }
 
 // request_flush requests a defered call to flush if there is no processing
@@ -2147,7 +2243,8 @@ void ClapAsVst3::onIdle()
       {
         auto param = (Vst3Parameter *)(parameters.getParameter(n._data._value.param_id & 0x7FFFFFFF));
         auto v = n._data._value.value;
-        performEdit(param->getInfo().id, param->asVst3Value(v));
+        // it may have been removed since the value was queued
+        if (param) performEdit(param->getInfo().id, param->asVst3Value(v));
       }
       break;
       case queueEvent::type_t::editend:

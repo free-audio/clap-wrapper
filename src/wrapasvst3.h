@@ -513,6 +513,9 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   // what tells the host to look again. The selector always exists once an index
   // does - hidden while the crawl runs - and onIdle() grows it in place.
   void setupPresets();
+  // setupParameters() for a rescan: the values of the wrapper's own parameters
+  // survive, as there is no CLAP counterpart to read them back from.
+  void rebuildParameters();
   void onPresetIndexComplete();
   // The selector parameter, or nullptr. Its presetCount() - never the live size
   // of _presetIndex - is what the host has been told about.

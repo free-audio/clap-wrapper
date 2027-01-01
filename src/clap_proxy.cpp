@@ -40,6 +40,7 @@ void rescan(const clap_host_t *host, clap_param_rescan_flags flags)
 // [main-thread]
 void clear(const clap_host_t *host, clap_id param_id, clap_param_clear_flags flags)
 {
+  self(host)->param_clear(param_id, flags);
 }
 
 // Request a parameter flush.
