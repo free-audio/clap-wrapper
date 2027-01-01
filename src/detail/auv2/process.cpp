@@ -398,155 +398,7 @@ void ProcessAdapter::reset()
   for (size_t i = 0; i < _events.size(); ++i) _eventindices.emplace_back(i);
   _limit = {};
   _sysexBuffers.reset();
-  for (auto &channel : _channels) channel.resetControllers();
-}
-
-void ProcessAdapter::addExpressionInOrder(const clap_event_header_t &at, clap_note_expression expression,
-                                          int32_t note_id, int16_t channel, int16_t key, double value)
-{
-  // never reallocate here; only a queue that ran full can get this far
-  if (_events.size() == _events.capacity()) return;
-
-  clap_multi_event n;
-  n.header.size = sizeof(clap_event_note_expression_t);
-  n.header.time = at.time;
-  n.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-  n.header.type = CLAP_EVENT_NOTE_EXPRESSION;
-  n.header.flags = at.flags;
-  n.noteexpression.expression_id = expression;
-  n.noteexpression.note_id = note_id;
-  n.noteexpression.port_index = 0;
-  n.noteexpression.channel = channel;
-  n.noteexpression.key = key;
-  n.noteexpression.value = value;
-  _translatedindices.emplace_back(_events.size());
-  _events.emplace_back(n);
-}
-
-// Runs over the sorted events of the block, because the order in which the host queued them
-// need not be the order in which they apply. Pitch bend and channel pressure are still raw
-// MIDI here and are replaced by their expression; other controllers stay as they are.
-void ProcessAdapter::translateControllers()
-{
-  _translatedindices.clear();
-  for (size_t i = 0; i < _eventindices.size(); ++i)
-  {
-    const auto index = _eventindices[i];
-    _translatedindices.emplace_back(index);
-
-    const auto event = _events[index];
-    if (event.header.type == CLAP_EVENT_NOTE_ON)
-    {
-      const auto &note = event.note;
-      const auto &state = _channels[note.channel & 0x0F];
-      if (const double tuning = state.tuning(); tuning != 0.0)
-      {
-        // StartNote() queues the fraction of its pitch right behind the note: one value for both
-        auto *next = (i + 1 < _eventindices.size()) ? &_events[_eventindices[i + 1]] : nullptr;
-        if (note.note_id >= 0 && next && next->header.type == CLAP_EVENT_NOTE_EXPRESSION &&
-            next->noteexpression.expression_id == CLAP_NOTE_EXPRESSION_TUNING &&
-            next->noteexpression.note_id == note.note_id)
-          next->noteexpression.value += tuning;
-        else
-          addExpressionInOrder(event.header, CLAP_NOTE_EXPRESSION_TUNING, note.note_id, note.channel,
-                               note.key, tuning);
-      }
-      if (state.pressure != 0)
-      {
-        addExpressionInOrder(event.header, CLAP_NOTE_EXPRESSION_PRESSURE, note.note_id, note.channel,
-                             note.key, state.pressure / 127.0);
-      }
-      continue;
-    }
-    if (event.header.type != CLAP_EVENT_MIDI) continue;
-
-    const int16_t channel = event.midi.data[0] & 0x0F;
-    const uint8_t data1 = event.midi.data[1] & 0x7F;
-    const uint8_t data2 = event.midi.data[2] & 0x7F;
-    auto &state = _channels[channel];
-    const auto replaceByExpression = [&](clap_note_expression expression, double value)
-    {
-      auto &n = _events[index];
-      n.header.type = CLAP_EVENT_NOTE_EXPRESSION;
-      n.header.size = sizeof(clap_event_note_expression_t);
-      n.noteexpression.expression_id = expression;
-      n.noteexpression.note_id = -1;
-      n.noteexpression.port_index = 0;
-      n.noteexpression.channel = channel;
-      n.noteexpression.key = -1;  // channel-wide (wildcard key)
-      n.noteexpression.value = value;
-    };
-
-    switch (event.midi.data[0] & 0xF0)
-    {
-      case 0xD0:
-        state.pressure = data1;
-        replaceByExpression(CLAP_NOTE_EXPRESSION_PRESSURE, data1 / 127.0);  // range 0..1
-        break;
-      case 0xE0:
-        state.bend = static_cast<uint16_t>((data2 << 7) | data1);
-        replaceByExpression(CLAP_NOTE_EXPRESSION_TUNING, state.tuning());  // semitones
-        break;
-      case 0xB0:
-        switch (data1)
-        {
-          case 101:
-            state.rpnMSB = data2;
-            break;
-          case 100:
-            state.rpnLSB = data2;
-            break;
-          case 99:  // an NRPN is selected instead
-          case 98:
-            state.rpnMSB = state.rpnLSB = 127;
-            break;
-          case 6:
-            if (state.rpnMSB != 0) break;
-            if (state.rpnLSB == 0)
-            {
-              state.bendRange = data2;
-            }
-            else if (state.rpnLSB == 6 && (channel == 0 || channel == 15))
-            {
-              // MPE configuration: the zone's member channels start at +/- 48 semitones, and
-              // those that are no longer in it go back to the default
-              const int step = (channel == 0) ? 1 : -1;
-              const int members = std::min<int>(data2, 15);
-              const int changed = std::max<int>(members, state.zoneMembers);
-              state.bendRange = 2.0;
-              for (int m = 1; m <= changed; ++m)
-                _channels[channel + m * step].bendRange = (m <= members) ? 48.0 : 2.0;
-              state.zoneMembers = static_cast<uint8_t>(members);
-              if (members > 0)
-              {
-                // the other zone keeps what this one and the two manager channels leave
-                auto &other = _channels[15 - channel].zoneMembers;
-                other = static_cast<uint8_t>(std::min<int>(other, std::max(0, 14 - members)));
-              }
-            }
-            break;
-          case 38:  // cents
-            if (state.rpnMSB == 0 && state.rpnLSB == 0)
-              state.bendRange = std::floor(state.bendRange) + data2 / 100.0;
-            break;
-          case 121:
-            // The plugin gets the controller too, but need not know that it concerns the
-            // expressions it was sent instead of pitch bend and pressure.
-            if (state.tuning() != 0.0)
-              addExpressionInOrder(event.header, CLAP_NOTE_EXPRESSION_TUNING, -1, channel, -1, 0.0);
-            if (state.pressure != 0)
-              addExpressionInOrder(event.header, CLAP_NOTE_EXPRESSION_PRESSURE, -1, channel, -1, 0.0);
-            state.resetControllers();
-            break;
-          default:
-            break;
-        }
-        break;
-      default:
-        break;
-    }
-  }
-  _eventindices.swap(_translatedindices);
+  _channels.resetControllers();
 }
 
 void ProcessAdapter::process(ProcessData &data)
@@ -566,7 +418,8 @@ void ProcessAdapter::process(ProcessData &data)
     }
   }
   sortEventIndices();
-  if (_preferred_midi_dialect == CLAP_NOTE_DIALECT_CLAP) translateControllers();
+  if (_preferred_midi_dialect == CLAP_NOTE_DIALECT_CLAP)
+    _channels.translate(_events, _eventindices, _translatedindices);
   _processData.frames_count = data.numSamples;
   _transport.flags = 0;
 
@@ -888,7 +741,7 @@ void ProcessAdapter::addMIDIEvent(UInt32 inStatus, UInt32 inData1, UInt32 inData
     case 0xD:  // channel pressure (2 bytes)
     case 0xE:  // pitch bend
       // For the CLAP dialect process() turns these into expressions, where the order of the
-      // events and with it the state of the channel is known. See translateControllers().
+      // events and with it the state of the channel is known. See ChannelExpressions.
     case 0xB:  // control change
     case 0xC:  // program change (2 bytes)
       // CLAP has no generic typed event for the controllers and programs; forward as raw MIDI.

@@ -1,25 +1,26 @@
 #pragma once
 
 /*
-    AUv2 MIDI output
+    MIDI output of the AUv2 and AUv3 wrappers
 
     Copyright (c) 2023 Timo Kaluza (defiantnerd)
 
     This file is part of the clap-wrappers project which is released under MIT License.
     See file LICENSE or go to https://github.com/free-audio/clap-wrapper for full license details.
 
-    Translates the MIDI a plugin pushes into the lists an AU host takes: a MIDIEventList for
-    kAudioUnitProperty_MIDIOutputEventListCallback, otherwise a MIDIPacketList for
-    kAudioUnitProperty_MIDIOutputCallback.
+    Translates the MIDI a plugin pushes into what an AU host takes:
+    - a MIDIEventList for kAudioUnitProperty_MIDIOutputEventListCallback (AUv2) and
+      MIDIOutputEventListBlock (AUv3),
+    - a MIDIPacketList for kAudioUnitProperty_MIDIOutputCallback (AUv2),
+    - single messages for MIDIOutputEventBlock (AUv3).
 
     Nothing in here locks. Every call, the setters for the host callbacks included, is made under
-    WrapAsAUV2::_processLock, which Render holds for its whole body. So once a setter has returned,
-    no render uses the previous callback any more. The exception is a host that sets one from inside
-    its own callback: the current block goes on with what it started with.
+    the _processLock of the wrapper, which a render holds for its whole body. So once a setter has
+    returned, no render uses the previous callback any more. The exception is an AUv2 host that sets
+    one from inside its own callback: the current block goes on with what it started with.
 */
 
 #include <AudioToolbox/AudioToolbox.h>
-#include <AudioUnitSDK/AUMIDIUtility.h>
 #include <CoreMIDI/CoreMIDI.h>
 #include <clap/clap.h>
 
@@ -34,18 +35,39 @@
 #include <utility>
 #include <vector>
 
-#include "process.h"
-#include "detail/shared/midi_translation.h"
+#include "midi_translation.h"
+#include "multi_event.h"
 
-namespace free_audio::auv2_wrapper
+// The SDK has MIDI event lists. The conditions are those of the AudioUnit SDK's
+// AUSDK_MIDI2_AVAILABLE, which the AUv3 wrapper does without.
+#if (defined(__MAC_12_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_12_0) || \
+    (defined(__IPHONE_15_0) && __IPHONE_OS_VERSION_MAX_ALLOWED >= __IPHONE_15_0)
+#define CLAP_WRAPPER_AU_MIDI2 1
+#else
+#define CLAP_WRAPPER_AU_MIDI2 0
+#endif
+
+// The wrappers own the host's blocks; the render must not retain and release them.
+#if __has_feature(objc_arc)
+#define CLAP_WRAPPER_AU_UNRETAINED __unsafe_unretained
+#else
+#define CLAP_WRAPPER_AU_UNRETAINED
+#endif
+
+namespace ClapWrapper::detail::shared
 {
+
+// AUMIDIOutputEventBlock, which only the Objective-C headers declare
+typedef OSStatus (^MIDIEventBlock)(AUEventSampleTime eventSampleTime, uint8_t cable, long length,
+                                   const uint8_t *midiBytes);
 
 // What the host installed, and the render the lists belong to.
 struct MIDIOutputTarget
 {
   AUMIDIOutputCallbackStruct packetListCallback{nullptr, nullptr};
-#if AUSDK_MIDI2_AVAILABLE
-  AUMIDIEventListBlock eventListBlock = nullptr;
+  CLAP_WRAPPER_AU_UNRETAINED MIDIEventBlock eventBlock = nullptr;
+#if CLAP_WRAPPER_AU_MIDI2
+  CLAP_WRAPPER_AU_UNRETAINED AUMIDIEventListBlock eventListBlock = nullptr;
   MIDIProtocolID protocol = kMIDIProtocol_1_0;
 #endif
   const AudioTimeStamp *timestamp = nullptr;
@@ -77,7 +99,7 @@ class MIDIOutput
   void endRender();
 
   // translates one event of the current render
-  void send(const Clap::AUv2::clap_multi_event_t &event);
+  void send(const clap_multi_event_t &event);
 
   // Notes to end at the start of the next render that has somewhere to send them.
   void endAllNotesLater()
@@ -109,13 +131,14 @@ class MIDIOutput
   enum class Format
   {
     none,
+    bytes,
     packetList,
     eventList
   };
 
   bool isMIDI2() const
   {
-#if AUSDK_MIDI2_AVAILABLE
+#if CLAP_WRAPPER_AU_MIDI2
     return _format == Format::eventList && _target->protocol == kMIDIProtocol_2_0;
 #else
     return false;
@@ -141,7 +164,7 @@ class MIDIOutput
   // These send a full list and start another one, so they always find room.
   void addBytes(const uint8_t *data, uint32_t size);
   bool tryAddBytes(const uint8_t *data, uint32_t size);
-#if AUSDK_MIDI2_AVAILABLE
+#if CLAP_WRAPPER_AU_MIDI2
   void addWords(const uint32_t *words, uint32_t count);
   bool tryAddWords(const uint32_t *words, uint32_t count);
   void addMIDI2(uint32_t word0, uint32_t word1);
@@ -163,11 +186,11 @@ class MIDIOutput
   // Only the list that will be sent is built, so both formats share the memory.
   alignas(8) uint8_t _buffer[kListSize];
   MIDIPacket *_packet = nullptr;
-#if AUSDK_MIDI2_AVAILABLE
+#if CLAP_WRAPPER_AU_MIDI2
   MIDIEventPacket *_eventPacket = nullptr;
 
   // MIDI 2.0 lists only
-  ClapWrapper::detail::shared::Midi1ToMidi2 _toMIDI2;
+  Midi1ToMidi2 _toMIDI2;
   std::bitset<16 * 128> _tunedKeys;
 #endif
 };
@@ -193,7 +216,7 @@ class MIDIOutputs
 
   // False only when there is no room to keep the event. Events the host cannot be sent (an unknown
   // port, no MIDI equivalent) are accepted.
-  bool send(const Clap::AUv2::clap_multi_event_t &event);
+  bool send(const clap_multi_event_t &event);
 
   void beginRender(const AudioTimeStamp &timestamp, uint32_t frames);
   void endRender();
@@ -202,11 +225,16 @@ class MIDIOutputs
   // events still waiting for a render are discarded.
   void endAllNotes();
 
+  // AUv3: the block the caller keeps alive until it is replaced
+  void setEventBlock(MIDIEventBlock block)
+  {
+    _target.eventBlock = block;
+  }
   void setPacketListCallback(const AUMIDIOutputCallbackStruct &callback)
   {
     _target.packetListCallback = callback;
   }
-#if AUSDK_MIDI2_AVAILABLE
+#if CLAP_WRAPPER_AU_MIDI2
   // Takes the (copied) block and returns the previous one, which the caller releases.
   [[nodiscard]] AUMIDIEventListBlock exchangeEventListBlock(AUMIDIEventListBlock block)
   {
@@ -243,15 +271,15 @@ class MIDIOutputs
 
   struct QueuedEvent
   {
-    Clap::AUv2::clap_multi_event_t event;
+    clap_multi_event_t event;
     size_t sysexOffset;
     Clock::time_point when;
     bool endsSoundingNotes;  // a note off for notes the next render ends in any case
   };
 
   template <class Function>
-  void forEachPort(const Clap::AUv2::clap_multi_event_t &event, Function &&function);
-  bool enqueue(const Clap::AUv2::clap_multi_event_t &event);
+  void forEachPort(const clap_multi_event_t &event, Function &&function);
+  bool enqueue(const clap_multi_event_t &event);
   void dropOldEvents(Clock::time_point now);
   bool endsQueuedNote(const clap_event_note_t &off) const;
 
@@ -259,7 +287,7 @@ class MIDIOutputs
   MIDIOutputTarget _target;   // as the host last set it
   MIDIOutputTarget _current;  // the copy the current block uses
   bool _rendering = false;
-#if AUSDK_MIDI2_AVAILABLE
+#if CLAP_WRAPPER_AU_MIDI2
   bool _eventListBlockIsOld = false;
 #endif
   std::vector<QueuedEvent> _queued;
@@ -272,12 +300,15 @@ inline void MIDIOutput::beginRender(const MIDIOutputTarget &target)
 {
   _target = &target;
   _time = 0;
-  _format = target.packetListCallback.midiOutputCallback ? Format::packetList : Format::none;
-#if AUSDK_MIDI2_AVAILABLE
-  // the block takes the output number as uint8_t
+  _format = target.packetListCallback.midiOutputCallback ? Format::packetList
+            : target.eventBlock                          ? Format::bytes
+                                                         : Format::none;
+  // the blocks take the output number as uint8_t
+  if (_format == Format::bytes && _index > 0xFF) _format = Format::none;
+#if CLAP_WRAPPER_AU_MIDI2
   if (target.eventListBlock && _index <= 0xFF)
   {
-    if (__builtin_available(macOS 11.0, *)) _format = Format::eventList;
+    if (__builtin_available(macOS 11.0, iOS 14.0, *)) _format = Format::eventList;
   }
 #endif
   startList();
@@ -299,7 +330,7 @@ inline void MIDIOutput::endRender()
   _target = nullptr;
 }
 
-inline void MIDIOutput::send(const Clap::AUv2::clap_multi_event_t &event)
+inline void MIDIOutput::send(const clap_multi_event_t &event)
 {
   if (_format == Format::none) return;
 
@@ -343,15 +374,15 @@ inline void MIDIOutput::noteOn(const clap_event_note_t &note)
   const auto channel = static_cast<uint8_t>(note.channel);
   const auto key = static_cast<uint8_t>(note.key);
   // Velocity 0 would be a note off to a MIDI 1.0 receiver.
-#if AUSDK_MIDI2_AVAILABLE
+#if CLAP_WRAPPER_AU_MIDI2
   if (isMIDI2())
   {
-    const uint32_t velocity = std::max(1u, ClapWrapper::detail::shared::unitToInt(note.velocity, 65535));
-    addMIDI2(ClapWrapper::detail::shared::midi2Word0(0x90, channel, key), velocity << 16);
+    const uint32_t velocity = std::max(1u, unitToInt(note.velocity, 65535));
+    addMIDI2(midi2Word0(0x90, channel, key), velocity << 16);
     return;
   }
 #endif
-  const uint32_t velocity = std::max(1u, ClapWrapper::detail::shared::unitToInt(note.velocity, 127));
+  const uint32_t velocity = std::max(1u, unitToInt(note.velocity, 127));
   addMessage(0x90 | channel, key, static_cast<uint8_t>(velocity));
 }
 
@@ -377,17 +408,16 @@ inline bool MIDIOutput::endNotes(const clap_event_note_t &pattern, double veloci
 
 inline void MIDIOutput::addNoteOff(int16_t channel, int16_t key, double velocity)
 {
-#if AUSDK_MIDI2_AVAILABLE
+#if CLAP_WRAPPER_AU_MIDI2
   if (isMIDI2())
   {
-    addMIDI2(ClapWrapper::detail::shared::midi2Word0(0x80, static_cast<uint8_t>(channel),
-                                                     static_cast<uint8_t>(key)),
-             ClapWrapper::detail::shared::unitToInt(velocity, 65535) << 16);
+    addMIDI2(midi2Word0(0x80, static_cast<uint8_t>(channel), static_cast<uint8_t>(key)),
+             unitToInt(velocity, 65535) << 16);
     return;
   }
 #endif
   addMessage(static_cast<uint8_t>(0x80 | channel), static_cast<uint8_t>(key),
-             static_cast<uint8_t>(ClapWrapper::detail::shared::unitToInt(velocity, 127)));
+             static_cast<uint8_t>(unitToInt(velocity, 127)));
 }
 
 inline void MIDIOutput::noteExpression(const clap_event_note_expression_t &expression)
@@ -419,23 +449,22 @@ inline void MIDIOutput::noteExpression(const clap_event_note_expression_t &expre
 
 inline void MIDIOutput::addExpression(const clap_event_note_expression_t &expression)
 {
-#if AUSDK_MIDI2_AVAILABLE
+#if CLAP_WRAPPER_AU_MIDI2
   if (isMIDI2())
   {
-    namespace shared = ClapWrapper::detail::shared;
     const auto channel = static_cast<uint8_t>(std::max<int16_t>(expression.channel, 0));
     const auto key = static_cast<uint8_t>(std::max<int16_t>(expression.key, 0));
     switch (expression.expression_id)
     {
       case CLAP_NOTE_EXPRESSION_PRESSURE:
-        addMIDI2(shared::midi2Word0(expression.key >= 0 ? 0xA0 : 0xD0, channel, key),
-                 shared::unitToInt(expression.value, 0xFFFFFFFFu));
+        addMIDI2(midi2Word0(expression.key >= 0 ? 0xA0 : 0xD0, channel, key),
+                 unitToInt(expression.value, 0xFFFFFFFFu));
         break;
       case CLAP_NOTE_EXPRESSION_TUNING:
         if (expression.key >= 0)
           addNoteTuning(channel, key, expression.value);
         else  // the same +/-2 semitones as in MIDI 1.0
-          addMIDI2(shared::midi2Word0(0xE0, channel, 0), shared::bendToUint32(expression.value, 2.0));
+          addMIDI2(midi2Word0(0xE0, channel, 0), bendToUint32(expression.value, 2.0));
         break;
       default:
         break;
@@ -446,7 +475,7 @@ inline void MIDIOutput::addExpression(const clap_event_note_expression_t &expres
   // Pressure maps to poly/channel aftertouch and tuning to pitch bend;
   // expressions MIDI 1.0 cannot represent (volume/pan/vibrato/…) are dropped.
   uint8_t bytes[3];
-  if (ClapWrapper::detail::shared::noteExpressionToMidi1(expression, bytes) > 0)
+  if (noteExpressionToMidi1(expression, bytes) > 0)
   {
     addMessage(bytes[0], bytes[1], bytes[2]);
   }
@@ -482,7 +511,7 @@ inline void MIDIOutput::midi2(const uint32_t *words)
       midi(status, static_cast<uint8_t>(words[0] >> 8), static_cast<uint8_t>(words[0]));
       return;
     }
-#if AUSDK_MIDI2_AVAILABLE
+#if CLAP_WRAPPER_AU_MIDI2
     case 0x3:  // SysEx7, which a packet list could only take reassembled
       if (_format == Format::eventList)
       {
@@ -497,7 +526,7 @@ inline void MIDIOutput::midi2(const uint32_t *words)
       return;
   }
 
-#if AUSDK_MIDI2_AVAILABLE
+#if CLAP_WRAPPER_AU_MIDI2
   if (isMIDI2())
   {
     const auto command = static_cast<uint8_t>((words[0] >> 16) & 0xF0);
@@ -515,7 +544,7 @@ inline void MIDIOutput::midi2(const uint32_t *words)
   }
 #endif
   uint8_t bytes[3];
-  if (ClapWrapper::detail::shared::midi2ChannelVoiceToMidi1(words, bytes) > 0)
+  if (midi2ChannelVoiceToMidi1(words, bytes) > 0)
   {
     midi(bytes[0], bytes[1], bytes[2]);
   }
@@ -524,7 +553,7 @@ inline void MIDIOutput::midi2(const uint32_t *words)
 inline void MIDIOutput::sysEx(const uint8_t *data, uint32_t size)
 {
   if (!data || size == 0) return;
-#if AUSDK_MIDI2_AVAILABLE
+#if CLAP_WRAPPER_AU_MIDI2
   if (_format == Format::eventList)
   {
     // 6 bytes per 2 words: keep the message in one list if it fits into one. A longer one continues
@@ -535,15 +564,20 @@ inline void MIDIOutput::sysEx(const uint8_t *data, uint32_t size)
       const auto *end = reinterpret_cast<const uint8_t *>(MIDIEventPacketNext(_eventPacket));
       if (static_cast<size_t>(end - _buffer) + needed > kListSize) deliver();
     }
-    ClapWrapper::detail::shared::packSysEx7(data, size,
-                                            [this](uint32_t w0, uint32_t w1)
-                                            {
-                                              const uint32_t words[2] = {w0, w1};
-                                              addWords(words, 2);
-                                            });
+    packSysEx7(data, size,
+               [this](uint32_t w0, uint32_t w1)
+               {
+                 const uint32_t words[2] = {w0, w1};
+                 addWords(words, 2);
+               });
     return;
   }
 #endif
+  if (_format == Format::bytes)
+  {
+    addBytes(data, size);
+    return;
+  }
   constexpr uint32_t maxPacket = kListSize - sizeof(UInt32) - offsetof(MIDIPacket, data) - 4;
   if (size <= maxPacket)
   {
@@ -602,23 +636,23 @@ inline bool MIDIOutput::endNotesLater(const clap_event_note_t &pattern)
 
 inline void MIDIOutput::addMessage(uint8_t status, uint8_t data1, uint8_t data2)
 {
-  const uint32_t size = ClapWrapper::detail::shared::midi1MessageSize(status);
+  const uint32_t size = midi1MessageSize(status);
   if (size == 0) return;
   const uint8_t bytes[3] = {status, static_cast<uint8_t>(size > 1 ? data1 & 0x7F : 0),
                             static_cast<uint8_t>(size > 2 ? data2 & 0x7F : 0)};
-  if (_format == Format::packetList)
+  if (_format != Format::eventList)
   {
     addBytes(bytes, size);
     return;
   }
-#if AUSDK_MIDI2_AVAILABLE
+#if CLAP_WRAPPER_AU_MIDI2
   if (status < 0xF0 && isMIDI2())
   {
     uint32_t words[2];
     if (_toMIDI2.convert(bytes[0], bytes[1], bytes[2], words)) addMIDI2(words[0], words[1]);
     return;
   }
-  uint32_t word = ClapWrapper::detail::shared::midi1ToUmpWord(bytes[0], bytes[1], bytes[2]);
+  uint32_t word = midi1ToUmpWord(bytes[0], bytes[1], bytes[2]);
   if (status >= 0xF0) word = (word & 0x0FFFFFFFu) | (0x1u << 28);  // system messages have their own type
   addWords(&word, 1);
 #endif
@@ -626,6 +660,13 @@ inline void MIDIOutput::addMessage(uint8_t status, uint8_t data1, uint8_t data2)
 
 inline void MIDIOutput::addBytes(const uint8_t *data, uint32_t size)
 {
+  if (_format == Format::bytes)
+  {
+    // one message per call, of any size
+    const auto time = static_cast<AUEventSampleTime>(_target->timestamp->mSampleTime) + _time;
+    (void)_target->eventBlock(time, static_cast<uint8_t>(_index), size, data);
+    return;
+  }
   if (tryAddBytes(data, size)) return;
   deliver();
   tryAddBytes(data, size);
@@ -642,7 +683,7 @@ inline bool MIDIOutput::tryAddBytes(const uint8_t *data, uint32_t size)
   return true;
 }
 
-#if AUSDK_MIDI2_AVAILABLE
+#if CLAP_WRAPPER_AU_MIDI2
 inline void MIDIOutput::addWords(const uint32_t *words, uint32_t count)
 {
   if (tryAddWords(words, count)) return;
@@ -652,7 +693,7 @@ inline void MIDIOutput::addWords(const uint32_t *words, uint32_t count)
 
 inline bool MIDIOutput::tryAddWords(const uint32_t *words, uint32_t count)
 {
-  if (__builtin_available(macOS 11.0, *))
+  if (__builtin_available(macOS 11.0, iOS 14.0, *))
   {
     auto *next = MIDIEventListAdd(reinterpret_cast<MIDIEventList *>(_buffer), kListSize, _eventPacket,
                                   _time, count, words);
@@ -665,7 +706,6 @@ inline bool MIDIOutput::tryAddWords(const uint32_t *words, uint32_t count)
 
 inline void MIDIOutput::addMIDI2(uint32_t word0, uint32_t word1)
 {
-  namespace shared = ClapWrapper::detail::shared;
   const auto channel = static_cast<uint8_t>((word0 >> 16) & 0x0F);
   const auto key = static_cast<uint8_t>((word0 >> 8) & 0x7F);
   const size_t tuned = channel * 128u + key;
@@ -674,9 +714,9 @@ inline void MIDIOutput::addMIDI2(uint32_t word0, uint32_t word1)
     // A per-note bend stays with the key, while in CLAP it ends with the note. Detach the old note,
     // which may still be fading, and start the new one untuned.
     _tunedKeys[tuned] = false;
-    const uint32_t detachAndReset[2] = {shared::midi2Word0(0xF0, channel, key) | 0x3u, 0};
+    const uint32_t detachAndReset[2] = {midi2Word0(0xF0, channel, key) | 0x3u, 0};
     addWords(detachAndReset, 2);
-    const uint32_t center[2] = {shared::midi2Word0(0x60, channel, key), 0x80000000u};
+    const uint32_t center[2] = {midi2Word0(0x60, channel, key), 0x80000000u};
     addWords(center, 2);
   }
   const uint32_t words[2] = {word0, word1};
@@ -685,16 +725,15 @@ inline void MIDIOutput::addMIDI2(uint32_t word0, uint32_t word1)
 
 inline void MIDIOutput::addNoteTuning(uint8_t channel, uint8_t key, double semitones)
 {
-  namespace shared = ClapWrapper::detail::shared;
   constexpr uint32_t range = 48;
   const size_t tuned = channel * 128u + key;
   if (!_tunedKeys[tuned])
   {
     // registered controller 0/7, the sensitivity of the per-note bend, so that nobody has to guess
     _tunedKeys[tuned] = true;
-    addMIDI2(shared::midi2Word0(0x20, channel, 0) | 7u, range << 25);
+    addMIDI2(midi2Word0(0x20, channel, 0) | 7u, range << 25);
   }
-  addMIDI2(shared::midi2Word0(0x60, channel, key), shared::bendToUint32(semitones, range));
+  addMIDI2(midi2Word0(0x60, channel, key), bendToUint32(semitones, range));
 }
 #endif
 
@@ -705,10 +744,10 @@ inline void MIDIOutput::startList()
   {
     _packet = MIDIPacketListInit(reinterpret_cast<MIDIPacketList *>(_buffer));
   }
-#if AUSDK_MIDI2_AVAILABLE
+#if CLAP_WRAPPER_AU_MIDI2
   else if (_format == Format::eventList)
   {
-    if (__builtin_available(macOS 11.0, *))
+    if (__builtin_available(macOS 11.0, iOS 14.0, *))
     {
       _eventPacket = MIDIEventListInit(reinterpret_cast<MIDIEventList *>(_buffer),
                                        isMIDI2() ? kMIDIProtocol_2_0 : kMIDIProtocol_1_0);
@@ -724,7 +763,7 @@ inline void MIDIOutput::deliver()
   // The host copies the list before it returns. Its result is not used: a host that reports
   // kAudioUnitErr_MIDIOutputBufferFull does not say how much it took, and sending the list again
   // could play notes twice.
-#if AUSDK_MIDI2_AVAILABLE
+#if CLAP_WRAPPER_AU_MIDI2
   if (_format == Format::eventList)
   {
     (void)_target->eventListBlock(static_cast<AUEventSampleTime>(_target->timestamp->mSampleTime),
@@ -770,7 +809,7 @@ inline CFArrayRef MIDIOutputs::copyNames() const
 }
 
 template <class Function>
-void MIDIOutputs::forEachPort(const Clap::AUv2::clap_multi_event_t &event, Function &&function)
+void MIDIOutputs::forEachPort(const clap_multi_event_t &event, Function &&function)
 {
   int32_t port = 0;
   switch (event.header.type)
@@ -805,7 +844,7 @@ void MIDIOutputs::forEachPort(const Clap::AUv2::clap_multi_event_t &event, Funct
   }
 }
 
-inline bool MIDIOutputs::send(const Clap::AUv2::clap_multi_event_t &event)
+inline bool MIDIOutputs::send(const clap_multi_event_t &event)
 {
   if (!_rendering) return enqueue(event);
   forEachPort(event, [&](MIDIOutput &port) { port.send(event); });
@@ -814,7 +853,7 @@ inline bool MIDIOutputs::send(const Clap::AUv2::clap_multi_event_t &event)
 
 // Pushed during a parameter flush, where no render is running that the host could be sent MIDI in.
 // Flushes run on the main thread, see WrapAsAUV2::onIdle().
-inline bool MIDIOutputs::enqueue(const Clap::AUv2::clap_multi_event_t &event)
+inline bool MIDIOutputs::enqueue(const clap_multi_event_t &event)
 {
   bool anyPort = false;
   forEachPort(event, [&](MIDIOutput &) { anyPort = true; });
@@ -829,7 +868,7 @@ inline bool MIDIOutputs::enqueue(const Clap::AUv2::clap_multi_event_t &event)
 
   // The end of a note the host is playing must arrive however late the next render is.
   bool endsNotes = false;
-  const auto off = ClapWrapper::detail::shared::asNoteOff(event.header);
+  const auto off = asNoteOff(event.header);
   if (off)
   {
     forEachPort(event, [&](MIDIOutput &port) { endsNotes |= port.endNotesLater(*off); });
@@ -928,7 +967,7 @@ inline void MIDIOutputs::beginRender(const AudioTimeStamp &timestamp, uint32_t f
     {
       // Those have just been ended. What is left to end is a note from the queue, and without one
       // a second note off would go out.
-      const auto off = ClapWrapper::detail::shared::asNoteOff(q.event.header);
+      const auto off = asNoteOff(q.event.header);
       forEachPort(q.event, [&](MIDIOutput &port) { port.endNotes(*off); });
       continue;
     }
@@ -952,4 +991,4 @@ inline void MIDIOutputs::endAllNotes()
   _queuedSysEx.clear();
 }
 
-}  // namespace free_audio::auv2_wrapper
+}  // namespace ClapWrapper::detail::shared

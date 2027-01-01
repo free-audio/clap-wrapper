@@ -1905,7 +1905,7 @@ OSStatus WrapAsAUV2::Reset(AudioUnitScope scope, AudioUnitElement element)
   if (result != noErr) return result;
   if (_processAdapter) _processAdapter->reset();
   if (_flushAdapter) _flushAdapter->reset();
-  for (auto &channel : _channelStates) channel.resetControllers();
+  _channelStates.resetControllers();
 #if AUSDK_MIDI2_AVAILABLE
   _sysexReassembler.reset();
 #endif

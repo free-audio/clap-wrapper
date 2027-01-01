@@ -29,7 +29,7 @@
 #include <thread>
 
 #include "process.h"
-#include "midi_output.h"
+#include "detail/shared/au_midi_output.h"
 #include "parameter.h"
 #include "detail/shared/fixedqueue.h"
 #include "detail/shared/spinlock.h"
@@ -1031,7 +1031,7 @@ class WrapAsAUV2 : public ausdk::AUBase,
   ClapWrapper::detail::shared::fixedqueue<queueEvent, 8192> _queueToUI;
 
   // the output ports and the host's MIDI callbacks; used under _processLock
-  MIDIOutputs _midiOutputs;
+  ClapWrapper::detail::shared::MIDIOutputs _midiOutputs;
   void setMIDIOutputCallback(const AUMIDIOutputCallbackStruct &callback);
 #if AUSDK_MIDI2_AVAILABLE
   // Installs a (copied) event list block or null, and releases the previous one.

@@ -21,27 +21,23 @@
 #import <AudioToolbox/AudioToolbox.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMIDI/CoreMIDI.h>
+#include <array>
 #include <vector>
 #include <map>
 #include <unordered_map>
 #include <limits>
 #include "../clap/automation.h"
 #include "../shared/fixedqueue.h"
+#include "../shared/au_midi_output.h"
+#include "../shared/channel_expressions.h"
 #include "../shared/midi_translation.h"
+#include "../shared/multi_event.h"
 
 namespace Clap::AUv3
 {
 
-typedef union clap_multi_event
-{
-  clap_event_header_t header;
-  clap_event_note_t note;
-  clap_event_midi_t midi;
-  clap_event_midi_sysex_t sysex;
-  clap_event_midi2_t midi2;
-  clap_event_param_value_t param;
-  clap_event_note_expression_t noteexpression;
-} clap_multi_event_t;
+using clap_multi_event = ClapWrapper::detail::shared::clap_multi_event;
+using clap_multi_event_t = ClapWrapper::detail::shared::clap_multi_event_t;
 
 class ProcessAdapter
 {
@@ -55,7 +51,8 @@ class ProcessAdapter
                        uint32_t numOutputBusses, const uint32_t *outputChannelCounts,
                        const clap_plugin_t *plugin, const clap_plugin_params_t *ext_params,
                        Clap::IAutomation *automation, uint32_t numMaxSamples,
-                       uint32_t preferredMIDIDialect, uint32_t supportedMIDIDialects);
+                       uint32_t preferredMIDIDialect, uint32_t supportedMIDIDialects,
+                       ClapWrapper::detail::shared::MIDIOutputs *midiOutputs);
 
   // Main render call - invoked from the AUv3 internalRenderBlock.
   // Translates AUv3 events, pulls input, calls CLAP process, and writes output.
@@ -100,20 +97,19 @@ class ProcessAdapter
   // current state ([active ? audio-thread : main-thread]).
   void flush();
 
-  // MIDI output event block (set by the AU host) — legacy 3-byte MIDI 1.0 path
-  AUMIDIOutputEventBlock __nullable midiOutputEventBlock;
+  // The plugin has dropped its notes: forgets the held ones, the controllers and unfinished SysEx.
+  void resetMIDIInput();
 
-  // Modern MIDI 2.0 / Universal MIDI Packet output block (macOS 12 / iOS 15+),
-  // preferred over midiOutputEventBlock when the host provides it. Captured at
-  // allocate time like midiOutputEventBlock.
-  API_AVAILABLE(macos(12.0), ios(15.0))
-  AUMIDIEventListBlock __nullable midiOutputEventListBlock;
-
-  // Protocol the host negotiated via the AU's hostMIDIProtocol property. The
-  // UMP output list is deliberately always built as protocol-1.0 — the
-  // framework up-converts it to this protocol; kept for future native
-  // MIDI 2.0 output.
-  MIDIProtocolID hostMIDIProtocol = kMIDIProtocol_1_0;
+  // The host sends controllers once, so their state has to outlive this adapter.
+  using ChannelStates = ClapWrapper::detail::shared::ChannelExpressions;
+  const ChannelStates &channelStates() const
+  {
+    return _channels;
+  }
+  void setChannelStates(const ChannelStates &states)
+  {
+    _channels = states;
+  }
 
  private:
   static uint32_t input_events_size(const struct clap_input_events *list);
@@ -124,18 +120,23 @@ class ProcessAdapter
 
   void sortEventIndices();
   bool enqueueOutputEvent(const clap_event_header_t *event);
+  void sendParameterOutput();
   void translateAUv3Events(const AURenderEvent *head, AUEventSampleTime bufferStartTime,
                            AVAudioFrameCount frameCount);
 
-  // Translate one MIDI 1.0 channel-voice message (3 bytes) into CLAP events using
-  // the canonical rich mapping. Shared by the legacy AURenderEventMIDI path and
-  // the MIDI 1.0 messages arriving inside a UMP AURenderEventMIDIEventList.
+  // Translate one complete MIDI 1.0 message, SysEx excepted, into a CLAP event of the plugin's
+  // dialect. Shared by the legacy AURenderEventMIDI path and the MIDI 1.0 messages arriving inside
+  // a UMP AURenderEventMIDIEventList.
   void translateMidi1Bytes(uint8_t status, uint8_t data1, uint8_t data2, uint32_t sampleOffset);
+  void translateEventList(const MIDIEventList &list, uint32_t sampleOffset, AVAudioFrameCount frameCount)
+      API_AVAILABLE(macos(11.0), ios(14.0));
+  void addMIDI2Event(const uint32_t *words, uint32_t numWords, uint32_t sampleOffset);
+  void addSysExEvent(const uint8_t *data, uint32_t size, uint32_t sampleOffset);
+  void addEvent(const clap_multi_event_t &event);
 
-  // Post-sort pass that guards against the AU scheduler reordering
-  // same-block NOTE_ON/NOTE_OFF pairs. See process.mm for the full
-  // rationale and behaviour.
-  void reorderSameSampleOrphanOffs(AVAudioFrameCount frameCount);
+  // Post-sort pass over the notes of the block for the CLAP dialect: gives them their note ids and
+  // guards against the AU scheduler reordering same-block NOTE_ON/NOTE_OFF pairs. See process.mm.
+  void resolveNotes(AVAudioFrameCount frameCount);
 
  public:
   // Snapshot of the parameter-id → cookie map, copied at allocate time
@@ -165,50 +166,42 @@ class ProcessAdapter
 
   std::vector<clap_multi_event_t> _events;
   std::vector<size_t> _eventindices;
+  std::vector<size_t> _translatedindices;  // scratch of _channels
+  ChannelStates _channels;
   std::vector<clap_multi_event_t> _outevents;
 
   uint32_t _preferred_midi_dialect = CLAP_NOTE_DIALECT_CLAP;
-  bool _midi_understands_midi2 = false;
 
+  static constexpr size_t kEventCapacity = 16384;
+  static constexpr size_t kSysExSlotBytes = 8192;
+  static constexpr size_t kMaxSysExBytes = 16 * 1024 * 1024;
   // reassembles UMP SysEx7 across multi-packet messages on input
-  ClapWrapper::detail::shared::SysEx7Reassembler _sysexReassembler;
+  ClapWrapper::detail::shared::SysEx7GroupReassembler _sysexReassembler{kSysExSlotBytes, kMaxSysExBytes};
   // owns the payloads referenced by CLAP_EVENT_MIDI_SYSEX events assembled from
   // UMP for one process() cycle (clap_event_midi_sysex_t only borrows a pointer);
   // reset at the top of each cycle. Pooled, so steady-state cycles do not
   // allocate on the render thread.
   ClapWrapper::detail::shared::SysExBufferPool _sysexBuffers;
-  // owns the payloads of CLAP_EVENT_MIDI_SYSEX events the plugin pushed to the
-  // output queue: the plugin only guarantees the buffer during try_push, but
-  // _outevents is drained after process() returns; reset together with
-  // _outevents. Pooled like _sysexBuffers.
-  ClapWrapper::detail::shared::SysExBufferPool _sysexOutBuffers;
+  // owned by the wrapper, as the notes the host has been sent outlive this adapter
+  ClapWrapper::detail::shared::MIDIOutputs *_midiOutputs = nullptr;
 
-  // Active note tracking for note expression targeting
-  struct ActiveNote
+  // AUv3 MIDI events carry no per-note identifier, so the wrapper synthesizes increasing note ids
+  // and pairs them with the matching note off and per-key expressions. Plugins that key voice
+  // tracking off note_id (rather than the (channel, key) pair) get a usable identity instead of -1
+  // everywhere. A key that was started more than once has no single id: its events then go out
+  // with -1, which addresses all of its notes.
+  struct HeldKey
   {
-    bool used = false;
-    int32_t note_id;
-    int16_t port_index;
-    int16_t channel;
-    int16_t key;
+    int32_t noteId = -1;
+    bool held = false;
   };
-  std::vector<ActiveNote> _activeNotes;
-
-  // Scratch for reorderSameSampleOrphanOffs — member so the render thread
-  // never constructs/destroys a vector per cycle.
-  std::vector<uint32_t> _reorderScratch;
-
-  void addToActiveNotes(const clap_event_note_t *note);
-  void removeFromActiveNotes(const clap_event_note_t *note);
-
-  // AUv3 MIDI events carry no per-note identifier, so the wrapper synthesizes
-  // monotonically increasing note_ids at NOTE_ON time and pairs them back
-  // with the matching NOTE_OFF / per-key expressions via the active-notes
-  // shadow. Plugins that key voice tracking off note_id (rather than the
-  // (channel, key) pair) get a usable identity instead of -1 everywhere.
+  std::array<HeldKey, 16 * 128> _heldKeys;
+  HeldKey &heldKey(int16_t channel, int16_t key)
+  {
+    return _heldKeys[static_cast<size_t>((channel & 0x0F) * 128 + (key & 0x7F))];
+  }
   int32_t _nextNoteId = 0;
   int32_t synthesizeNoteId();
-  int32_t lookupNoteId(int16_t port_index, int16_t channel, int16_t key) const;
 
   AUHostTransportStateBlock __nullable _transportStateBlock = nil;
   AUHostMusicalContextBlock __nullable _musicalContextBlock = nil;

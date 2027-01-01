@@ -29,7 +29,9 @@
 #include <AudioToolbox/AudioUnitUtilities.h>
 #include <AudioUnit/AUComponent.h>
 #include "../clap/automation.h"
+#include "../shared/channel_expressions.h"
 #include "../shared/midi_translation.h"
+#include "../shared/multi_event.h"
 #include "parameter.h"
 #include <array>
 #include <atomic>
@@ -79,16 +81,8 @@ struct ProcessData
   Float64 _currentDownBeat;
 };
 
-typedef union clap_multi_event
-{
-  clap_event_header_t header;
-  clap_event_note_t note;
-  clap_event_midi_t midi;
-  clap_event_midi_sysex_t sysex;
-  clap_event_midi2_t midi2;
-  clap_event_param_value_t param;
-  clap_event_note_expression_t noteexpression;
-} clap_multi_event_t;
+using clap_multi_event = ClapWrapper::detail::shared::clap_multi_event;
+using clap_multi_event_t = ClapWrapper::detail::shared::clap_multi_event_t;
 
 class IMIDIOutputs
 {
@@ -101,30 +95,7 @@ class IMIDIOutputs
 class ProcessAdapter
 {
  public:
-  // Pitch bend and pressure belong to the channel in MIDI, but to the voice as CLAP note
-  // expressions, and a new voice starts at the default. So they are remembered here and
-  // given to each new note. Follows the delivered events, not the queued ones.
-  struct ChannelState
-  {
-    uint16_t bend = 8192;
-    uint8_t pressure = 0;
-    uint8_t rpnMSB = 127, rpnLSB = 127;  // 127/127: none selected
-    double bendRange = 2.0;              // semitones, RPN 0
-    uint8_t zoneMembers = 0;             // manager channels (0 and 15): size of their MPE zone
-
-    // what "reset all controllers" resets, which is not the bend range (MIDI RP-015)
-    void resetControllers()
-    {
-      bend = 8192;
-      pressure = 0;
-      rpnMSB = rpnLSB = 127;
-    }
-    double tuning() const
-    {
-      return (bend - 8192) / 8192.0 * bendRange;
-    }
-  };
-  using ChannelStates = std::array<ChannelState, 16>;
+  using ChannelStates = ClapWrapper::detail::shared::ChannelExpressions;
   // The host sends these once, so they have to outlive this adapter: see WrapAsAUV2::_channelStates.
   const ChannelStates &channelStates() const
   {
@@ -237,11 +208,6 @@ class ProcessAdapter
                     clap_multi_event_t &event);
   static int releaseSlot(const clap_multi_event_t &event);
 
-  // for the CLAP dialect: turns the channel controllers of this block into note expressions
-  void translateControllers();
-  void addExpressionInOrder(const clap_event_header_t &at, clap_note_expression expression,
-                            int32_t note_id, int16_t channel, int16_t key, double value);
-
   // the plugin
   const clap_plugin_t *_plugin = nullptr;
   const clap_plugin_params_t *_ext_params = nullptr;
@@ -272,7 +238,7 @@ class ProcessAdapter
 
   std::vector<clap_multi_event_t> _events;
   std::vector<size_t> _eventindices;
-  std::vector<size_t> _translatedindices;  // scratch of translateControllers()
+  std::vector<size_t> _translatedindices;  // scratch of _channels
   QueueLimit _limit;
 
   // see beginDelivery(); only touched under the process lock, like the queue itself
