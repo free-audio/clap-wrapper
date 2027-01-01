@@ -186,6 +186,7 @@ bool buildUnitsFromClap(const std::string &clapfile, const std::string &clapname
     u.manunm = manuName;
 
     auto f = clapPlug->features[0];
+    bool inferredEffect = false;
     if (!itype.empty())
     {
       u.type = itype;
@@ -197,6 +198,7 @@ bool buildUnitsFromClap(const std::string &clapfile, const std::string &clapname
     else if (strcmp(f, CLAP_PLUGIN_FEATURE_AUDIO_EFFECT) == 0)
     {
       u.type = "aufx";
+      inferredEffect = true;
     }
     else if (strcmp(f, CLAP_PLUGIN_FEATURE_NOTE_EFFECT) == 0)
     {
@@ -243,6 +245,7 @@ bool buildUnitsFromClap(const std::string &clapfile, const std::string &clapname
         if (v2inf.au_type[0] != 0)
         {
           u.type = v2inf.au_type;
+          inferredEffect = false;
         }
         if (v2inf.au_subt[0] != 0)
         {
@@ -254,6 +257,14 @@ bool buildUnitsFromClap(const std::string &clapfile, const std::string &clapname
         doExport = false;
         std::cout << "  - Skipping Audio Unit Export for index " << idx << "/" << u.clapid << std::endl;
       }
+    }
+
+    // Only a hint: the type is part of the identity, so changing it is up to the plugin.
+    if (doExport && inferredEffect)
+    {
+      std::cout << "  - [HINT] '" << u.clapid << "' is exported as 'aufx', to which hosts send no MIDI."
+                << " If it has a note input, set the type to 'aumf' (INSTRUMENT_TYPE in CMake, or"
+                << " au_type in the auv2 info of the factory)." << std::endl;
     }
 
     if (doExport)

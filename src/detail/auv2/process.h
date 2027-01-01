@@ -31,11 +31,18 @@
 #include "../clap/automation.h"
 #include "../shared/midi_translation.h"
 #include "parameter.h"
+#include <array>
 #include <atomic>
+#include <bitset>
 #include <map>
+#include <vector>
 
 namespace Clap::AUv2
 {
+// Limit for a SysEx message that comes in packets, which is also what current macOS makes of
+// MusicDeviceSysEx, and for all messages that wait for the same block.
+static constexpr size_t kMaxSysExBytes = 16 * 1024 * 1024;
+
 using ParameterTree = std::map<uint32_t, std::unique_ptr<Clap::AUv2::Parameter>>;
 
 struct ProcessData
@@ -87,12 +94,47 @@ class IMIDIOutputs
 {
  public:
   virtual ~IMIDIOutputs() {};
-  virtual void send(const clap_multi_event_t &event) = 0;
+  // false if the event was lost for lack of room
+  virtual bool send(const clap_multi_event_t &event) = 0;
 };
 
 class ProcessAdapter
 {
  public:
+  // Pitch bend and pressure belong to the channel in MIDI, but to the voice as CLAP note
+  // expressions, and a new voice starts at the default. So they are remembered here and
+  // given to each new note. Follows the delivered events, not the queued ones.
+  struct ChannelState
+  {
+    uint16_t bend = 8192;
+    uint8_t pressure = 0;
+    uint8_t rpnMSB = 127, rpnLSB = 127;  // 127/127: none selected
+    double bendRange = 2.0;              // semitones, RPN 0
+    uint8_t zoneMembers = 0;             // manager channels (0 and 15): size of their MPE zone
+
+    // what "reset all controllers" resets, which is not the bend range (MIDI RP-015)
+    void resetControllers()
+    {
+      bend = 8192;
+      pressure = 0;
+      rpnMSB = rpnLSB = 127;
+    }
+    double tuning() const
+    {
+      return (bend - 8192) / 8192.0 * bendRange;
+    }
+  };
+  using ChannelStates = std::array<ChannelState, 16>;
+  // The host sends these once, so they have to outlive this adapter: see WrapAsAUV2::_channelStates.
+  const ChannelStates &channelStates() const
+  {
+    return _channels;
+  }
+  void setChannelStates(const ChannelStates &states)
+  {
+    _channels = states;
+  }
+
   void setupProcessing(ausdk::AUScope &audioInputs, ausdk::AUScope &audioOutputs,
                        const clap_plugin_t *plugin, const clap_plugin_params_t *ext_params,
                        Clap::IAutomation *automationInterface, ParameterTree *parameters,
@@ -105,6 +147,22 @@ class ProcessAdapter
 
   /// Drops queued notes and SysEx while retaining parameter changes and gesture boundaries.
   void reset();
+
+  // Between these two the thread that holds the process lock runs plugin and host code, and
+  // either may call straight back in with more events. The plugin is reading the queue then,
+  // so they are kept aside and join the queue for the next block. See WrapAsAUV2::DeliveryScope.
+  void beginDelivery();
+  void endDelivery();
+
+  // The block the queued events were meant for was never rendered: brings them into the order
+  // that block would have had and moves them to offset 0, ahead of the next block's own events.
+  void settlePendingEvents();
+
+  // the dialect MIDI input is translated to
+  uint32_t inputDialect() const
+  {
+    return _preferred_midi_dialect;
+  }
 
   // kMusicDeviceProperty_DualSchedulingMode as the host last set it. Main thread
   // writes, the event entry points read it on the host's MIDI/render thread.
@@ -135,6 +193,8 @@ class ProcessAdapter
   // survive this one being destroyed. Returns how many moved. See
   // WrapAsAUV2::deactivateCLAP().
   size_t transferPendingParametersTo(ProcessAdapter &other);
+  // The same for everything that is queued: for a restart of the plugin underneath a running AU.
+  size_t transferPendingEventsTo(ProcessAdapter &other);
   // Discards the queued parameter events and keeps everything else. Returns how
   // many were dropped. See WrapAsAUV2::prepareParameterEventsForLoad().
   size_t dropPendingParameters();
@@ -159,8 +219,28 @@ class ProcessAdapter
 
   void processOutputEvents();
 
-  void addToActiveNotes(const clap_event_note *note);
-  void removeFromActiveNotes(const clap_event_note *note);
+  // MIDI events waiting for a block. Beyond this the host is sending without rendering.
+  static constexpr size_t kMaxQueuedMIDI = 8192;
+  // Room for what a full queue still takes (one release per key and pedal, at most 16 x 137)
+  // and for parameter events, without reallocating.
+  static constexpr size_t kQueueCapacity = kMaxQueuedMIDI + 4096;
+
+  struct QueueLimit
+  {
+    size_t numMIDI = 0;
+    bool full = false;
+    std::bitset<16 * 256> released;  // see releaseSlot(); only used while full
+  };
+
+  void enqueue(clap_multi_event_t event);
+  static bool admit(std::vector<clap_multi_event_t> &events, QueueLimit &limit,
+                    clap_multi_event_t &event);
+  static int releaseSlot(const clap_multi_event_t &event);
+
+  // for the CLAP dialect: turns the channel controllers of this block into note expressions
+  void translateControllers();
+  void addExpressionInOrder(const clap_event_header_t &at, clap_note_expression expression,
+                            int32_t note_id, int16_t channel, int16_t key, double value);
 
   // the plugin
   const clap_plugin_t *_plugin = nullptr;
@@ -169,16 +249,7 @@ class ProcessAdapter
   // for automation gestures
   std::vector<clap_id> _gesturedParameters;
 
-  // for INoteExpression
-  struct ActiveNote
-  {
-    bool used = false;
-    int32_t note_id;  // -1 if unspecified, otherwise >=0
-    int16_t port_index;
-    int16_t channel;  // 0..15
-    int16_t key;      // 0..127
-  };
-  std::vector<ActiveNote> _activeNotes;
+  ChannelStates _channels;
 
   // number of AU-scope audio elements (may exceed the CLAP port counts when we
   // present a placeholder silent bus for a note-only plugin)
@@ -201,7 +272,17 @@ class ProcessAdapter
 
   std::vector<clap_multi_event_t> _events;
   std::vector<size_t> _eventindices;
+  std::vector<size_t> _translatedindices;  // scratch of translateControllers()
+  QueueLimit _limit;
 
+  // see beginDelivery(); only touched under the process lock, like the queue itself
+  bool _delivering = false;
+  std::vector<clap_multi_event_t> _deferredEvents;
+  QueueLimit _deferredLimit;
+  size_t _sysexInDelivery = 0;
+
+  // at least this much is reserved for each SysEx message
+  static constexpr size_t kSysExSlotBytes = 8192;
   // owns the payloads referenced by CLAP_EVENT_MIDI_SYSEX events for the
   // duration of one process() cycle (clap_event_midi_sysex_t only borrows a
   // pointer). Reset together with _events at the end of each cycle; buffers

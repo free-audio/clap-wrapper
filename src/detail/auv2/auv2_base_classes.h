@@ -26,8 +26,10 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 
 #include "process.h"
+#include "midi_output.h"
 #include "parameter.h"
 #include "detail/shared/fixedqueue.h"
 #include "detail/shared/spinlock.h"
@@ -164,192 +166,6 @@ inline UInt32 Clumps::addClump(const char *fullpath)
   return r->second;
 }
 
-class MIDIOutput
-{
- public:
-  MIDIOutput() = delete;
-  ~MIDIOutput()
-  {
-  }
-  MIDIOutput(int auport, const clap_note_port_info &info);
-  MIDIOutput(const MIDIOutput &) = delete;
-  MIDIOutput(MIDIOutput &&) = delete;
-  MIDIPacketList *getMIDIPacketList()
-  {
-    return _midiPacketList;
-  }
-#if AUSDK_MIDI2_AVAILABLE
-  // parallel Universal MIDI Packet view of the same events (protocol 1.0 / MT 0x2);
-  // the framework converts to the host's negotiated protocol on delivery.
-  MIDIEventList *getMIDIEventList()
-  {
-    return _umpList;
-  }
-#endif
-  bool addNoteOn(uint8_t channel, uint8_t note, uint8_t velocity);
-  bool addNoteOff(uint8_t channel, uint8_t note, uint8_t velocity);
-  bool addMIDI3Byte(const uint8_t *threebytes);
-  bool addSysEx(const uint8_t *data, uint32_t size);
-
-  void clear();
-  const clap_note_port_info _info;
-  const int _auport;
-  bool hasEvents() const
-  {
-    return _numEvents != 0;
-  }
-
- private:
-#if AUSDK_MIDI2_AVAILABLE
-  // wrap a MIDI 1.0 channel-voice message into one MT 0x2 UMP word
-  void appendUMP1(uint8_t status, uint8_t data1, uint8_t data2)
-  {
-    // _umpCurrent is null when running on macOS < 11 (the list is never
-    // initialized there) and once the list is full (MIDIEventListAdd returns
-    // nullptr and must not be called with a null curPacket) - drop the event.
-    if (!_umpCurrent) return;
-    if (__builtin_available(macOS 11.0, *))
-    {
-      uint32_t word = ClapWrapper::detail::shared::midi1ToUmpWord(status, data1, data2);
-      _umpCurrent = MIDIEventListAdd(_umpList, sizeof(_umpBuffer), _umpCurrent, 0, 1, &word);
-    }
-  }
-  // pack a SysEx payload (0xF0/0xF7 framing stripped) into MT 0x3 SysEx7 packets
-  void appendUMPSysEx(const uint8_t *data, uint32_t size);
-#endif
-
-  MIDIPacket *_current = nullptr;
-  MIDIPacketList *_midiPacketList = nullptr;
-  uint8_t _buffer[2048];
-  uint32_t _numEvents = 0;
-#if AUSDK_MIDI2_AVAILABLE
-  MIDIEventPacket *_umpCurrent = nullptr;
-  MIDIEventList *_umpList = nullptr;
-  uint8_t _umpBuffer[2048];
-#endif
-};
-
-MIDIOutput::MIDIOutput(int auport, const clap_note_port_info &info) : _info(info), _auport(auport)
-{
-  _midiPacketList = (MIDIPacketList *)_buffer;
-  _current = MIDIPacketListInit(_midiPacketList);
-  _numEvents = 0;
-#if AUSDK_MIDI2_AVAILABLE
-  // on macOS < 11 the CoreMIDI EventList API is unavailable; _umpList and
-  // _umpCurrent stay null and every UMP append becomes a no-op
-  if (__builtin_available(macOS 11.0, *))
-  {
-    _umpList = (MIDIEventList *)_umpBuffer;
-    _umpCurrent = MIDIEventListInit(_umpList, kMIDIProtocol_1_0);
-  }
-#endif
-}
-
-void MIDIOutput::clear()
-{
-  _current = MIDIPacketListInit(_midiPacketList);
-  _numEvents = 0;
-#if AUSDK_MIDI2_AVAILABLE
-  if (__builtin_available(macOS 11.0, *))
-  {
-    if (_umpList) _umpCurrent = MIDIEventListInit(_umpList, kMIDIProtocol_1_0);
-  }
-#endif
-}
-
-bool MIDIOutput::addNoteOn(uint8_t channel, uint8_t note, uint8_t velocity)
-{
-  // once the list is full MIDIPacketListAdd returns nullptr; it must never be
-  // called with a null curPacket, so further events this block are dropped
-  if (!_current) return false;
-  uint8_t ev[3] = {static_cast<uint8_t>((uint8_t)0x90u | (channel & 0xF)),
-                   static_cast<uint8_t>((note & 0x7F)), static_cast<uint8_t>((velocity & 0x7F))};
-  _current = MIDIPacketListAdd(_midiPacketList, sizeof(_buffer), _current, 0, 3, (Byte *)ev);
-#if AUSDK_MIDI2_AVAILABLE
-  appendUMP1(ev[0], ev[1], ev[2]);
-#endif
-  ++_numEvents;
-  return (_current != nullptr);
-}
-bool MIDIOutput::addNoteOff(uint8_t channel, uint8_t note, uint8_t velocity)
-{
-  if (!_current) return false;
-  uint8_t ev[3] = {static_cast<uint8_t>((uint8_t)0x80u | (channel & 0xF)),
-                   static_cast<uint8_t>((note & 0x7F)), static_cast<uint8_t>((velocity & 0x7F))};
-  _current = MIDIPacketListAdd(_midiPacketList, sizeof(_buffer), _current, 0, 3, (Byte *)ev);
-#if AUSDK_MIDI2_AVAILABLE
-  appendUMP1(ev[0], ev[1], ev[2]);
-#endif
-  ++_numEvents;
-  return (_current != nullptr);
-}
-
-bool MIDIOutput::addMIDI3Byte(const uint8_t *threebytes)
-{
-  if (!_current) return false;
-  auto cmd = (threebytes[0] >> 4) & 0xFu;
-  switch (cmd)
-  {
-    case 0x08:
-    case 0x09:
-    case 0x0A:
-    case 0x0B:
-    case 0x0E:
-      _current = MIDIPacketListAdd(_midiPacketList, sizeof(_buffer), _current, 0, 3, threebytes);
-#if AUSDK_MIDI2_AVAILABLE
-      appendUMP1(threebytes[0], threebytes[1], threebytes[2]);
-#endif
-      break;
-    case 0x0C:
-    case 0x0D:
-      _current = MIDIPacketListAdd(_midiPacketList, sizeof(_buffer), _current, 0, 2, threebytes);
-#if AUSDK_MIDI2_AVAILABLE
-      appendUMP1(threebytes[0], threebytes[1], 0);
-#endif
-      break;
-    default:
-      return false;
-  }
-
-  ++_numEvents;
-  return (_current != nullptr);
-}
-
-bool MIDIOutput::addSysEx(const uint8_t *data, uint32_t size)
-{
-  if (!_current || !data || size == 0) return false;
-  // MIDIPacketListAdd splits the payload across packets as needed, but the
-  // whole list is still bounded by our fixed _buffer; very long SysEx that does
-  // not fit is dropped (returns nullptr). The CLAP buffer already contains the
-  // full message including the 0xF0/0xF7 framing.
-  _current = MIDIPacketListAdd(_midiPacketList, sizeof(_buffer), _current, 0, size, (Byte *)data);
-  if (_current == nullptr) return false;
-#if AUSDK_MIDI2_AVAILABLE
-  appendUMPSysEx(data, size);
-#endif
-  ++_numEvents;
-  return true;
-}
-
-#if AUSDK_MIDI2_AVAILABLE
-void MIDIOutput::appendUMPSysEx(const uint8_t *data, uint32_t size)
-{
-  if (__builtin_available(macOS 11.0, *))
-  {
-    ClapWrapper::detail::shared::packSysEx7(
-        data, size,
-        [this](uint32_t w0, uint32_t w1)
-        {
-          // stop appending once the list is full or was never initialized
-          // (macOS < 11): MIDIEventListAdd must not be called with a null curPacket
-          if (!_umpCurrent) return;
-          uint32_t words[2] = {w0, w1};
-          _umpCurrent = MIDIEventListAdd(_umpList, sizeof(_umpBuffer), _umpCurrent, 0, 2, words);
-        });
-  }
-}
-#endif
-
 class WrapAsAUV2 : public ausdk::AUBase,
                    public Clap::IHost,
                    public Clap::IAutomation,
@@ -433,6 +249,9 @@ class WrapAsAUV2 : public ausdk::AUBase,
                        void *outData) override;
   OSStatus SetProperty(AudioUnitPropertyID inID, AudioUnitScope inScope, AudioUnitElement inElement,
                        const void *inData, UInt32 inDataSize) override;
+  // AudioUnitSetProperty with no data
+  OSStatus RemovePropertyValue(AudioUnitPropertyID inID, AudioUnitScope inScope,
+                               AudioUnitElement inElement) override;
 
   // Render Notification
   OSStatus SetRenderNotification(AURenderCallback inProc, void *inRefCon) override;
@@ -441,20 +260,15 @@ class WrapAsAUV2 : public ausdk::AUBase,
   OSStatus MIDIEvent(UInt32 inStatus, UInt32 inData1, UInt32 inData2,
                      UInt32 inOffsetSampleFrame) override
   {
-    const UInt32 strippedStatus = inStatus & 0xf0U;  // NOLINT
-    const UInt32 channel = inStatus & 0x0fU;         // NOLINT
-
     // Every path that queues onto the adapter takes the process lock. A host
     // may call the MusicDevice entry points from its MIDI thread at any time,
     // including while the idle tick is flushing (see onIdle()) -- and the
     // adapter's event queue takes one writer at a time.
-    ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
-    if (_processAdapter)
+    const QueueGuard queueGuard(*this, true);
+    if (auto *adapter = midiInputAdapter())
     {
-      _processAdapter->addMIDIEvent(inStatus, inData1, inData2, inOffsetSampleFrame, true);
+      adapter->addMIDIEvent(inStatus, inData1, inData2, inOffsetSampleFrame, true);
     }
-    (void)strippedStatus;
-    (void)channel;
     return noErr;  //  HandleMIDIEvent(strippedStatus, channel, inData1, inData2, inOffsetSampleFrame);
   }
 
@@ -469,8 +283,10 @@ class WrapAsAUV2 : public ausdk::AUBase,
   {
     // Held across the whole list rather than per event; handleUMPSysEx7() is
     // called from inside it and must not take it again. See MIDIEvent().
-    ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
-    if (!_processAdapter || !evtlist) return noErr;
+    const QueueGuard queueGuard(*this, true);
+    auto *adapter = midiInputAdapter();
+    if (!adapter || !evtlist) return noErr;
+    const bool wantsUMP = (adapter->inputDialect() == CLAP_NOTE_DIALECT_MIDI2);
 
     const bool midi2 = (evtlist->protocol == kMIDIProtocol_2_0);
     const MIDIEventPacket *pkt = &evtlist->packet[0];
@@ -493,7 +309,7 @@ class WrapAsAUV2 : public ausdk::AUBase,
           if (_midi_understands_midi2)
           {
             // MIDI 2.0 channel voice message, forwarded raw
-            _processAdapter->addMIDI2Event(&pkt->words[i], nWords, offset);
+            adapter->addMIDI2Event(&pkt->words[i], nWords, offset);
           }
           else
           {
@@ -504,24 +320,29 @@ class WrapAsAUV2 : public ausdk::AUBase,
             uint8_t bytes[3];
             if (ClapWrapper::detail::shared::midi2ChannelVoiceToMidi1(&pkt->words[i], bytes) > 0)
             {
-              _processAdapter->addMIDIEvent(bytes[0], bytes[1], bytes[2], offset, false);
+              adapter->addMIDIEvent(bytes[0], bytes[1], bytes[2], offset, false);
             }
           }
         }
-        else if (mt == 0x2u)
+        else if (wantsUMP && (mt == 0x1u || mt == 0x5u))
         {
-          // MIDI 1.0 channel voice message packed into one UMP word
+          // system common / realtime and 8 bit data (SysEx8), for a plugin that takes packets
+          adapter->addMIDI2Event(&pkt->words[i], nWords, offset);
+        }
+        else if (mt == 0x1u || mt == 0x2u)
+        {
+          // MIDI 1.0 channel voice or system message packed into one UMP word
           const UInt32 status = (w0 >> 16) & 0xFFu;
           const UInt32 data1 = (w0 >> 8) & 0xFFu;
           const UInt32 data2 = w0 & 0xFFu;
-          _processAdapter->addMIDIEvent(status, data1, data2, offset, false);
+          adapter->addMIDIEvent(status, data1, data2, offset, false);
         }
         else if (mt == 0x3u)
         {
           // UMP SysEx7 (may span several packets); assembled then delivered
-          handleUMPSysEx7(pkt->words[i], (nWords > 1) ? pkt->words[i + 1] : 0u, offset);
+          handleUMPSysEx7(*adapter, pkt->words[i], (nWords > 1) ? pkt->words[i + 1] : 0u, offset);
         }
-        // other message types (utility / system) are not translated
+        // other message types (utility, flex data, stream) are not translated
         i += nWords;
       }
       pkt = MIDIEventPacketNext(pkt);
@@ -533,24 +354,22 @@ class WrapAsAUV2 : public ausdk::AUBase,
   // shared reassembler; on a complete message it is already framed with 0xF0/0xF7.
   // Called only from MIDIEventList(), which holds the process lock for the
   // whole list -- do not take it here, it is not recursive.
-  void handleUMPSysEx7(uint32_t w0, uint32_t w1, UInt32 offset)
+  void handleUMPSysEx7(Clap::AUv2::ProcessAdapter &adapter, uint32_t w0, uint32_t w1, UInt32 offset)
   {
-    if (!_processAdapter) return;
-    if (_sysexReassembler.feed(w0, w1))
+    if (const auto *msg = _sysexReassembler.feed(w0, w1))
     {
-      const auto &msg = _sysexReassembler.framedMessage();
-      _processAdapter->addSysExEvent(msg.data(), static_cast<uint32_t>(msg.size()), offset);
+      adapter.addSysExEvent(msg->data(), static_cast<uint32_t>(msg->size()), offset);
     }
   }
 #endif
 
   OSStatus SysEx(const UInt8 *inData, UInt32 inLength) override
   {
-    ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
-    if (_processAdapter)
+    const QueueGuard queueGuard(*this, true);
+    if (auto *adapter = midiInputAdapter())
     {
       // the AU SysEx entry point carries no sample offset; deliver at frame 0
-      _processAdapter->addSysExEvent(inData, inLength, 0);
+      adapter->addSysExEvent(inData, inLength, 0);
     }
     return noErr;
   }
@@ -560,8 +379,8 @@ class WrapAsAUV2 : public ausdk::AUBase,
                      NoteInstanceID *outNoteInstanceID, UInt32 inOffsetSampleFrame,
                      const MusicDeviceNoteParams &inParams) override
   {
-    ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
-    if (!_processAdapter) return kAudioUnitErr_Uninitialized;
+    const QueueGuard queueGuard(*this, true);
+    if (!queueAdapter()) return kAudioUnitErr_Uninitialized;
 
     const int16_t channel = static_cast<int16_t>(inGroupID & 0x0F);
     const int32_t key = static_cast<int32_t>(inParams.mPitch + 0.5f) & 0x7F;  // nearest MIDI key
@@ -571,18 +390,19 @@ class WrapAsAUV2 : public ausdk::AUBase,
     const int32_t note_id = (serial << 7) | key;
     *outNoteInstanceID = note_id;
 
-    _processAdapter->startNote(note_id, channel, inParams.mPitch, inParams.mVelocity,
-                               inOffsetSampleFrame);
+    if (auto *adapter = midiInputAdapter())
+      adapter->startNote(note_id, channel, inParams.mPitch, inParams.mVelocity, inOffsetSampleFrame);
     return noErr;
   }
 
   OSStatus StopNote(MusicDeviceGroupID inGroupID, NoteInstanceID inNoteInstanceID,
                     UInt32 inOffsetSampleFrame) override
   {
-    ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
-    if (!_processAdapter) return kAudioUnitErr_Uninitialized;
+    const QueueGuard queueGuard(*this, true);
+    if (!queueAdapter()) return kAudioUnitErr_Uninitialized;
     const int16_t channel = static_cast<int16_t>(inGroupID & 0x0F);
-    _processAdapter->stopNote(static_cast<int32_t>(inNoteInstanceID), channel, inOffsetSampleFrame);
+    if (auto *adapter = midiInputAdapter())
+      adapter->stopNote(static_cast<int32_t>(inNoteInstanceID), channel, inOffsetSampleFrame);
     return noErr;
   }
 
@@ -850,7 +670,7 @@ class WrapAsAUV2 : public ausdk::AUBase,
   }
 
   // --------------- IMIDIOutputs
-  void send(const Clap::AUv2::clap_multi_event_t &event) override;
+  bool send(const Clap::AUv2::clap_multi_event_t &event) override;
 
  protected:
   void addAudioBusFrom(int bus, const clap_audio_port_info_t *info, bool is_input);
@@ -880,11 +700,13 @@ class WrapAsAUV2 : public ausdk::AUBase,
   // Returns false when the plugin rejects the bus formats or fails to start;
   // caller must treat that as a failed initialization.
   bool activateCLAP();
-  void deactivateCLAP();
+  // restarting: activateCLAP() follows at once, so MIDI is kept for the plugin instead of dropped
+  void deactivateCLAP(bool restarting = false);
   // the process adapter used while the CLAP is deactivated: SetParameter queues
   // the host's values on it and flushParameters() delivers them. Built on first
   // use; call under _processLock. Null when the plugin has no params extension.
-  Clap::AUv2::ProcessAdapter *ensureFlushAdapter();
+  // During a restart it also collects MIDI, and then it is built without that extension too.
+  Clap::AUv2::ProcessAdapter *ensureFlushAdapter(bool forMIDI = false);
   // parameter-only round trip on the deactivated-case adapter, for when no render
   // is running to carry the events. Only legal while the CLAP is deactivated.
   void flushParameters();
@@ -898,8 +720,6 @@ class WrapAsAUV2 : public ausdk::AUBase,
   // after a state or preset load: re-reads every value into the AU elements and
   // tells the host; main thread
   void refreshParameterValuesAfterLoad();
-  // the AU-level half of the teardown, which an internal restart must not do
-  void releaseHostMIDIOutput();
   bool IsBypassEffect()
   {
     return _isBypassed;
@@ -929,6 +749,9 @@ class WrapAsAUV2 : public ausdk::AUBase,
   // activateCLAP() -- whichever comes first -- delivers them. Lives across
   // flushes so gestures pair up; see ensureFlushAdapter().
   std::unique_ptr<Clap::AUv2::ProcessAdapter> _flushAdapter;
+  // Bend range, MPE zones and controllers while there is no _processAdapter: a host that
+  // uninitializes the unit, for another block size say, does not send them again.
+  Clap::AUv2::ProcessAdapter::ChannelStates _channelStates;
   std::atomic<bool> _initialized = false;
   // Whether clap_plugin.activate() succeeded and has not been matched by a
   // deactivate() yet -- not the same fact as _initialized, which also goes
@@ -991,7 +814,8 @@ class WrapAsAUV2 : public ausdk::AUBase,
   int32_t _noteInstanceCounter = 0;
 #if AUSDK_MIDI2_AVAILABLE
   // reassembles UMP SysEx7 across multi-packet messages on input
-  ClapWrapper::detail::shared::SysEx7Reassembler _sysexReassembler;
+  ClapWrapper::detail::shared::SysEx7GroupReassembler _sysexReassembler{8192,
+                                                                        Clap::AUv2::kMaxSysExBytes};
 #endif
   // std::vector<clap_note_port_info_t> _midi_outports_info;
 
@@ -1033,19 +857,6 @@ class WrapAsAUV2 : public ausdk::AUBase,
   // what keeps SetBypassEffect() - which sets _isBypassed itself before
   // writing the parameter - from announcing the host's own write back to it.
   void noteBypassParameterValue(clap_id id, double value);
-
-  // ------------- for the MIDI output
-  AUMIDIOutputCallbackStruct _midioutput_hostcallback = {nullptr, nullptr};
-#if AUSDK_MIDI2_AVAILABLE
-  // modern MIDI 2.0 / UMP output path (preferred by the host over the callback
-  // above). Atomic because a host may install or clear the block while Render is
-  // invoking it on the audio thread; replaced blocks are parked in
-  // _retiredEventListBlocks instead of being released under the render thread's
-  // feet, and drained in deactivateCLAP()/~WrapAsAUV2 when no render can run.
-  std::atomic<AUMIDIEventListBlock> _midioutput_hosteventlistblock{nullptr};
-  std::vector<AUMIDIEventListBlock> _retiredEventListBlocks;
-  MIDIProtocolID _host_midi_protocol = kMIDIProtocol_1_0;
-#endif
 
   // ARA: the instance may be bound to a document controller only once
   bool _araBound = false;
@@ -1113,10 +924,121 @@ class WrapAsAUV2 : public ausdk::AUBase,
   // an in-flight render before it rebuilds the plugin. See onIdle().
   ClapWrapper::detail::shared::SpinLock _processLock;
 
+  // The thread that holds _processLock and is inside plugin or host code right now, else none.
+  // Only ever compared with the calling thread's own ID, and each thread sets and clears its
+  // own, so relaxed access is enough. It says nothing about any other thread.
+  std::atomic<std::thread::id> _deliveryThread{};
+  // set by a Render() that could not run, see settleMissedRender()
+  std::atomic_bool _renderMissed = false;
+  // Under _processLock: the plugin is being restarted and _flushAdapter collects the MIDI.
+  bool _restarting = false;
+
+  // where events are queued at the moment; null while the AU is not initialized.
+  // Callers hold _processLock.
+  Clap::AUv2::ProcessAdapter *queueAdapter() const
+  {
+    return _processAdapter ? _processAdapter.get() : (_restarting ? _flushAdapter.get() : nullptr);
+  }
+  // the same for MIDI: a plugin without a note input port gets none
+  Clap::AUv2::ProcessAdapter *midiInputAdapter() const
+  {
+    return _midi_wants_midi_input ? queueAdapter() : nullptr;
+  }
+
+  // Render() cannot touch the queue when it does not get the lock. So whoever has the lock next
+  // moves what was queued for that block to the start of the coming one, before adding to it.
+  void settleMissedRender()
+  {
+    if (!_renderMissed.exchange(false)) return;
+    if (auto *adapter = _processAdapter ? _processAdapter.get() : _flushAdapter.get())
+      adapter->settlePendingEvents();
+  }
+
+  // The process lock for everything that queues events. A host may call back into the unit from
+  // the callbacks Render() invokes, or from a listener the plugin's parameter output triggers.
+  // That thread has the lock already, and waiting for it would never end.
+  class QueueGuard
+  {
+   public:
+    explicit QueueGuard(WrapAsAUV2 &owner, [[maybe_unused]] bool isMIDI = false)
+      : _owner(owner)
+      , _reentrant(owner._deliveryThread.load(std::memory_order_relaxed) == std::this_thread::get_id())
+    {
+#if CLAP_WRAPPER_LOGLEVEL > 0
+      if (isMIDI) owner.countMIDICall(_reentrant);
+      if (_reentrant) return;
+      if (!_owner._processLock.try_lock())
+      {
+        if (isMIDI) ++_owner._midiThreads.lockTaken;
+        _owner._processLock.lock();
+      }
+#else
+      if (_reentrant) return;
+      _owner._processLock.lock();
+#endif
+      _owner.settleMissedRender();
+    }
+    ~QueueGuard()
+    {
+      if (!_reentrant) _owner._processLock.unlock();
+    }
+    QueueGuard(const QueueGuard &) = delete;
+    QueueGuard &operator=(const QueueGuard &) = delete;
+
+   private:
+    WrapAsAUV2 &_owner;
+    const bool _reentrant;
+  };
+
+  // Around every process() and flush(), with _processLock held: marks this thread for
+  // QueueGuard, and has the adapter keep aside what comes in that way.
+  class DeliveryScope
+  {
+   public:
+    DeliveryScope(WrapAsAUV2 &owner, Clap::AUv2::ProcessAdapter &adapter)
+      : _owner(owner), _adapter(adapter)
+    {
+      _owner.settleMissedRender();
+      _adapter.beginDelivery();
+      _owner._deliveryThread.store(std::this_thread::get_id(), std::memory_order_relaxed);
+    }
+    ~DeliveryScope()
+    {
+      _owner._deliveryThread.store(std::thread::id(), std::memory_order_relaxed);
+      _adapter.endDelivery();
+    }
+    DeliveryScope(const DeliveryScope &) = delete;
+    DeliveryScope &operator=(const DeliveryScope &) = delete;
+
+   private:
+    WrapAsAUV2 &_owner;
+    Clap::AUv2::ProcessAdapter &_adapter;
+  };
+
+#if CLAP_WRAPPER_LOGLEVEL > 0
+  // Debug builds only: does a host send MIDI from another thread than it renders on, and does
+  // that collide with the render? Reported by reportMIDIThreads().
+  struct MIDIThreadStats
+  {
+    std::atomic<std::thread::id> renderThread{};
+    std::atomic<uint32_t> calls{0}, otherThread{0}, lockTaken{0}, reentrant{0}, rendersLocked{0};
+  } _midiThreads;
+  void countMIDICall(bool reentrant);
+  void reportMIDIThreads();
+#endif
+
   // the queue from audiothread to UI thread
   ClapWrapper::detail::shared::fixedqueue<queueEvent, 8192> _queueToUI;
 
-  std::vector<std::unique_ptr<MIDIOutput>> _midi_outports;
+  // the output ports and the host's MIDI callbacks; used under _processLock
+  MIDIOutputs _midiOutputs;
+  void setMIDIOutputCallback(const AUMIDIOutputCallbackStruct &callback);
+#if AUSDK_MIDI2_AVAILABLE
+  // Installs a (copied) event list block or null, and releases the previous one.
+  void setMIDIOutputEventListBlock(AUMIDIEventListBlock block);
+  AUMIDIEventListBlock keepWhileRendering(AUMIDIEventListBlock block);
+  std::vector<AUMIDIEventListBlock> _eventListBlocksInUse;
+#endif
 };
 
 }  // namespace free_audio::auv2_wrapper

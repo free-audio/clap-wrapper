@@ -9,6 +9,9 @@
 #include <cmath>
 #include <mutex>
 #include <Block.h>
+#if CLAP_WRAPPER_LOGLEVEL > 0
+#include <os/log.h>
+#endif
 
 extern bool fillAudioUnitCocoaView(AudioUnitCocoaViewInfo *viewInfo, std::shared_ptr<Clap::Plugin>);
 
@@ -221,9 +224,7 @@ WrapAsAUV2::~WrapAsAUV2()
   _presetNameStrings.clear();
 
 #if AUSDK_MIDI2_AVAILABLE
-  if (auto blk = _midioutput_hosteventlistblock.exchange(nullptr)) Block_release(blk);
-  for (auto blk : _retiredEventListBlocks) Block_release(blk);
-  _retiredEventListBlocks.clear();
+  setMIDIOutputEventListBlock(nullptr);
 #endif
   if (_plugin)
   {
@@ -541,16 +542,10 @@ void WrapAsAUV2::setupMIDIBusses(const clap_plugin_t *plugin, const clap_plugin_
       _midi_understands_midi2 = (info.supported_dialects & CLAP_NOTE_DIALECT_MIDI2);
     }
   }
-  if (numMIDIOutPorts > 0)
+  for (decltype(numMIDIOutPorts) i = 0; i < numMIDIOutPorts; ++i)
   {
-    for (decltype(numMIDIOutPorts) i = 0; i < numMIDIOutPorts; ++i)
-    {
-      clap_note_port_info_t info;
-      if (noteports->get(plugin, i, false, &info))
-      {
-        _midi_outports.emplace_back(std::make_unique<MIDIOutput>(_midi_outports.size(), info));
-      }
-    }
+    clap_note_port_info_t info{};
+    _midiOutputs.addPort(noteports->get(plugin, i, false, &info) ? &info : nullptr);
   }
 }
 
@@ -828,7 +823,7 @@ OSStatus WrapAsAUV2::SetParameter(AudioUnitParameterID inID, AudioUnitScope inSc
       // queue. Render() holding the lock is not enough on its own: AUBase calls
       // this from ScheduleParameter(), i.e. on the render thread but outside the
       // render, so without this the queue would have two writers.
-      ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
+      const QueueGuard queueGuard(*this);
       auto &param = p->second.get()->info();
       if (_processAdapter)
       {
@@ -995,8 +990,18 @@ void WrapAsAUV2::Cleanup()
   {
     LOGINFO("[clap-wrapper] UI still open on uninitialize: left to its view");
   }
+#if CLAP_WRAPPER_LOGLEVEL > 0
+  reportMIDIThreads();
+#endif
   deactivateCLAP();
-  releaseHostMIDIOutput();
+#if AUSDK_MIDI2_AVAILABLE
+  {
+    // The MIDI output callbacks stay: a host installs them before Initialize() and uninitializes
+    // just to change the sample rate, without setting them again.
+    ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
+    _midiOutputs.onUninitialize();
+  }
+#endif
   Base::Cleanup();
 }
 
@@ -1105,6 +1110,7 @@ OSStatus WrapAsAUV2::GetPropertyInfo(AudioUnitPropertyID inID, AudioUnitScope in
         break;
 
       case kAudioUnitProperty_MIDIOutputCallbackInfo:
+        if (_midiOutputs.empty()) return kAudioUnitErr_InvalidProperty;
         outDataSize = sizeof(CFArrayRef);
         outWritable = false;
         return noErr;
@@ -1114,6 +1120,12 @@ OSStatus WrapAsAUV2::GetPropertyInfo(AudioUnitPropertyID inID, AudioUnitScope in
         outDataSize = sizeof(AUMIDIOutputCallbackStruct);
         return noErr;
         break;
+      case kAudioUnitProperty_SupportsMPE:
+        // only for a plugin that says so, the others keep answering as an unknown property
+        if (!(_midi_supported_dialects & CLAP_NOTE_DIALECT_MIDI_MPE)) break;
+        outWritable = false;
+        outDataSize = sizeof(UInt32);
+        return noErr;
 #if AUSDK_MIDI2_AVAILABLE
       case kAudioUnitProperty_AudioUnitMIDIProtocol:
         outWritable = false;
@@ -1274,33 +1286,19 @@ OSStatus WrapAsAUV2::GetProperty(AudioUnitPropertyID inID, AudioUnitScope inScop
         return kAudioUnitErr_InvalidProperty;
         break;
       case kAudioUnitProperty_MIDIOutputCallbackInfo:
-        if (_midi_outports.size() > 0)
-        {
-          CFMutableArrayRef callbackArray =
-              CFArrayCreateMutable(NULL, _midi_outports.size(), &kCFTypeArrayCallBacks);
-
-          for (const auto &portinfo : _midi_outports)
-          {
-            CFStringRef str =
-                CFStringCreateWithCString(NULL, portinfo->_info.name, kCFStringEncodingUTF8);
-            CFArrayAppendValue(callbackArray, str);
-          }
-
-          CFArrayRef array = CFArrayCreateCopy(NULL, callbackArray);
-
-          *(CFArrayRef *)outData = array;
-
-          CFRelease(callbackArray);
-
-          return noErr;
-        }
-        return kAudioUnitErr_InvalidProperty;
+        if (_midiOutputs.empty()) return kAudioUnitErr_InvalidProperty;
+        *(CFArrayRef *)outData = _midiOutputs.copyNames();
+        return noErr;
         break;
       case kMusicDeviceProperty_SupportsStartStopNote:
         // TODO: change this when figured out how the NoteParamsControlValue actually do work.
         *static_cast<UInt32 *>(outData) = 1;
         return noErr;
         break;
+      case kAudioUnitProperty_SupportsMPE:
+        if (!(_midi_supported_dialects & CLAP_NOTE_DIALECT_MIDI_MPE)) break;
+        *static_cast<UInt32 *>(outData) = 1;
+        return noErr;
 #if AUSDK_MIDI2_AVAILABLE
       case kAudioUnitProperty_AudioUnitMIDIProtocol:
         // the protocol we want our MIDI input delivered in: MIDI 2.0 only when
@@ -1371,40 +1369,25 @@ OSStatus WrapAsAUV2::SetProperty(AudioUnitPropertyID inID, AudioUnitScope inScop
       case kAudioUnitProperty_MIDIOutputEventListCallback:
       {
         if (inDataSize < sizeof(AUMIDIEventListBlock)) return kAudioUnitErr_InvalidPropertyValue;
-        AUMIDIEventListBlock newblk = nullptr;
-        if (inData)
-        {
-          auto blk = *static_cast<const AUMIDIEventListBlock *>(inData);
-          if (blk) newblk = Block_copy(blk);
-        }
-        // Render may be invoking the current block on the audio thread right now:
-        // swap atomically and retire the old block instead of releasing it here.
-        // Retired blocks are released in deactivateCLAP()/~WrapAsAUV2.
-        auto oldblk = _midioutput_hosteventlistblock.exchange(newblk);
-        if (oldblk) _retiredEventListBlocks.push_back(oldblk);
+        AUMIDIEventListBlock blk = *static_cast<const AUMIDIEventListBlock *>(inData);
+        if (blk) blk = Block_copy(blk);
+        setMIDIOutputEventListBlock(blk);
         return noErr;
       }
       case kAudioUnitProperty_HostMIDIProtocol:
+      {
         if (inDataSize < sizeof(SInt32)) return kAudioUnitErr_InvalidPropertyValue;
-        _host_midi_protocol = static_cast<MIDIProtocolID>(*static_cast<const SInt32 *>(inData));
+        const QueueGuard queueGuard(*this);
+        _midiOutputs.setProtocol(static_cast<MIDIProtocolID>(*static_cast<const SInt32 *>(inData)));
         return noErr;
-        break;
+      }
 #else
       case kAudioUnitProperty_MIDIOutputEventListCallback:
         break;
 #endif
       case kAudioUnitProperty_MIDIOutputCallback:
         if (inDataSize < sizeof(AUMIDIOutputCallbackStruct)) return kAudioUnitErr_InvalidPropertyValue;
-
-        if (inData)
-        {
-          _midioutput_hostcallback = *static_cast<const AUMIDIOutputCallbackStruct *>(inData);
-        }
-        else
-        {
-          _midioutput_hostcallback.midiOutputCallback = nullptr;
-          _midioutput_hostcallback.userData = nullptr;
-        }
+        setMIDIOutputCallback(*static_cast<const AUMIDIOutputCallbackStruct *>(inData));
         return noErr;
         break;
 
@@ -1735,6 +1718,7 @@ bool WrapAsAUV2::activateCLAP()
       if (_flushAdapter)
       {
         auto guarantee_mainthread = _plugin->AlwaysMainThread();
+        const DeliveryScope delivery(*this, *_flushAdapter);
         _flushAdapter->flush();
       }
 
@@ -1748,7 +1732,10 @@ bool WrapAsAUV2::activateCLAP()
 #endif
       // The deactivated-state flush adapter has no further use: its parameter
       // events have just been delivered, and the gestures it was tracking belong
-      // to the real one now.
+      // to the real one now. So does the MIDI it collected during a restart.
+      if (_flushAdapter) _flushAdapter->transferPendingEventsTo(*_processAdapter);
+      _processAdapter->setChannelStates(_channelStates);
+      _restarting = false;
       _flushAdapter.reset();
     }
 
@@ -1773,7 +1760,7 @@ bool WrapAsAUV2::activateCLAP()
   return false;
 }
 
-void WrapAsAUV2::deactivateCLAP()
+void WrapAsAUV2::deactivateCLAP(bool restarting)
 {
   if (_plugin)
   {
@@ -1805,9 +1792,19 @@ void WrapAsAUV2::deactivateCLAP()
       // plugin here -- it is still active until the deactivate() below, and a
       // flush at this point would have to claim the audio thread during
       // teardown.
-      if (auto *flushAdapter = ensureFlushAdapter())
+      //
+      // In a restart the MIDI goes the same way, and what arrives until the plugin is back is
+      // queued there too: the host does not know of the restart and will not send it again.
+      _restarting = restarting;
+#if AUSDK_MIDI2_AVAILABLE
+      if (!restarting) _sysexReassembler.reset();
+#endif
+      if (auto *flushAdapter = ensureFlushAdapter(restarting))
       {
-        if (_processAdapter && _processAdapter->transferPendingParametersTo(*flushAdapter) > 0)
+        settleMissedRender();
+        if (_processAdapter &&
+            (restarting ? _processAdapter->transferPendingEventsTo(*flushAdapter)
+                        : _processAdapter->transferPendingParametersTo(*flushAdapter)) > 0)
         {
           // Nothing else would ask: the transfer is not a SetParameter, and the
           // idle tick only flushes when something has asked it to.
@@ -1815,7 +1812,9 @@ void WrapAsAUV2::deactivateCLAP()
         }
       }
 
+      if (_processAdapter) _channelStates = _processAdapter->channelStates();
       _processAdapter.reset();
+      _midiOutputs.endAllNotes();
     }
     if (_clapProcessing)
     {
@@ -1830,22 +1829,74 @@ void WrapAsAUV2::deactivateCLAP()
   }
 }
 
-// Only when the AU itself is going away. A restart the plugin asked for cycles
-// the CLAP underneath a still-initialized AU, and the host does not reinstall
-// what it handed us through SetProperty -- so dropping these there would lose
-// MIDI output for the rest of the session.
-void WrapAsAUV2::releaseHostMIDIOutput()
+OSStatus WrapAsAUV2::RemovePropertyValue(AudioUnitPropertyID inID, AudioUnitScope inScope,
+                                         AudioUnitElement inElement)
 {
-  _midioutput_hostcallback = {nullptr, nullptr};
+  if (inScope == kAudioUnitScope_Global)
+  {
+    switch (inID)
+    {
+      case kAudioUnitProperty_MIDIOutputCallback:
+        setMIDIOutputCallback({nullptr, nullptr});
+        return noErr;
 #if AUSDK_MIDI2_AVAILABLE
-  // No render can run once the AU is uninitialized: drop the event-list block
-  // too (a stale block would shadow a legacy callback installed on the next
-  // initialization) and release everything retired by SetProperty swaps.
-  if (auto blk = _midioutput_hosteventlistblock.exchange(nullptr)) Block_release(blk);
-  for (auto blk : _retiredEventListBlocks) Block_release(blk);
-  _retiredEventListBlocks.clear();
+      case kAudioUnitProperty_MIDIOutputEventListCallback:
+        setMIDIOutputEventListBlock(nullptr);
+        return noErr;
+      case kAudioUnitProperty_HostMIDIProtocol:
+      {
+        const QueueGuard queueGuard(*this);
+        _midiOutputs.setProtocol(kMIDIProtocol_1_0);
+        return noErr;
+      }
+#endif
+      default:
+        break;
+    }
+  }
+  return Base::RemovePropertyValue(inID, inScope, inElement);
+}
+
+// Render holds the lock while it uses the callbacks. So after the swap the previous one is out of
+// use: the host may free its user data, and a block can be released right here. Only the swap itself
+// is under the lock, because a render that finds it taken is silent. A host that gets here from
+// inside its own MIDI callback has the lock already, see QueueGuard.
+void WrapAsAUV2::setMIDIOutputCallback(const AUMIDIOutputCallbackStruct &callback)
+{
+#if AUSDK_MIDI2_AVAILABLE
+  AUMIDIEventListBlock oldBlock = nullptr;
+#endif
+  {
+    const QueueGuard queueGuard(*this);
+    _midiOutputs.setPacketListCallback(callback);
+#if AUSDK_MIDI2_AVAILABLE
+    if (callback.midiOutputCallback) oldBlock = keepWhileRendering(_midiOutputs.takeOldEventListBlock());
+#endif
+  }
+#if AUSDK_MIDI2_AVAILABLE
+  if (oldBlock) Block_release(oldBlock);
 #endif
 }
+
+#if AUSDK_MIDI2_AVAILABLE
+void WrapAsAUV2::setMIDIOutputEventListBlock(AUMIDIEventListBlock block)
+{
+  AUMIDIEventListBlock oldBlock = nullptr;
+  {
+    const QueueGuard queueGuard(*this);
+    oldBlock = keepWhileRendering(_midiOutputs.exchangeEventListBlock(block));
+  }
+  if (oldBlock) Block_release(oldBlock);
+}
+
+// A block that is replaced from inside itself is still running: Render releases it when it is done.
+AUMIDIEventListBlock WrapAsAUV2::keepWhileRendering(AUMIDIEventListBlock block)
+{
+  if (!block || !_midiOutputs.isRendering()) return block;
+  _eventListBlocksInUse.push_back(block);
+  return nullptr;
+}
+#endif
 
 OSStatus WrapAsAUV2::Reset(AudioUnitScope scope, AudioUnitElement element)
 {
@@ -1854,6 +1905,11 @@ OSStatus WrapAsAUV2::Reset(AudioUnitScope scope, AudioUnitElement element)
   if (result != noErr) return result;
   if (_processAdapter) _processAdapter->reset();
   if (_flushAdapter) _flushAdapter->reset();
+  for (auto &channel : _channelStates) channel.resetControllers();
+#if AUSDK_MIDI2_AVAILABLE
+  _sysexReassembler.reset();
+#endif
+  _midiOutputs.endAllNotes();
   if (_initialized) _plugin->reset();
   return noErr;
 }
@@ -1873,8 +1929,15 @@ OSStatus WrapAsAUV2::Render(AudioUnitRenderActionFlags &inFlags, const AudioTime
   // which is plugin code of unbounded duration. A block the render thread would
   // have had to wait for is a block it renders silent instead.
   std::unique_lock<ClapWrapper::detail::shared::SpinLock> processGuard(_processLock, std::try_to_lock);
+#if CLAP_WRAPPER_LOGLEVEL > 0
+  _midiThreads.renderThread = std::this_thread::get_id();
+  if (!processGuard.owns_lock()) ++_midiThreads.rendersLocked;
+#endif
   if (processGuard.owns_lock() && _initialized && !(inFlags & cannotProcess))
   {
+    // up to the end of this block, host callbacks for MIDI output included
+    const DeliveryScope delivery(*this, *_processAdapter);
+
     // do the render dance
     // The adapter hands these to PullInput, which ORs in whatever the upstream
     // unit reports -- including its own OutputIsSilence. Ours is set below, on
@@ -1914,47 +1977,18 @@ OSStatus WrapAsAUV2::Render(AudioUnitRenderActionFlags &inFlags, const AudioTime
 
     auto it_is = _plugin->AlwaysAudioThread();
 
+    // MIDI the plugin pushes is translated as it comes, and sent at the end or when a list is full
+    _midiOutputs.beginRender(inTimeStamp, inFrames);
     _processAdapter->process(data);
+    _midiOutputs.endRender();
+#if AUSDK_MIDI2_AVAILABLE
+    for (auto block : _eventListBlocksInUse) Block_release(block);
+    _eventListBlocksInUse.clear();
+#endif
 
     // This render carried whatever was queued in either direction, so the next
     // idle tick has nothing to make up for. See onIdle().
     _renderedSinceIdle = true;
-
-    {
-      for (auto &i : _midi_outports)
-      {
-        if (i->hasEvents())
-        {
-#if AUSDK_MIDI2_AVAILABLE
-          // prefer the modern UMP/EventList path when the host provided one
-          // (load once: SetProperty may swap the block concurrently)
-          if (auto evtblock = _midioutput_hosteventlistblock.load())
-          {
-            auto evtlist = i->getMIDIEventList();
-            [[maybe_unused]] OSStatus result =
-                evtblock(static_cast<AUEventSampleTime>(inTimeStamp.mSampleTime),
-                         static_cast<uint8_t>(i->_auport), evtlist);
-            assert(result == noErr);
-          }
-          else
-#endif
-              if (_midioutput_hostcallback.midiOutputCallback)
-          {
-            auto userd = _midioutput_hostcallback.userData;
-            auto pktlist = i->getMIDIPacketList();
-            auto fn = _midioutput_hostcallback.midiOutputCallback;
-            [[maybe_unused]] OSStatus result = (*fn)(userd, &inTimeStamp, i->_auport, pktlist);
-            assert(result == noErr);
-          }
-        }
-        i->clear();
-      }
-    }
-    // currently, the output events a     re processed directly
-    //    _processAdapter->foreachOutputEvent([this]
-    //                                        ()
-    //                                        {}
-    //                                        );
 
     // The plugin rendered: whatever silence the host or an upstream unit
     // claimed on the way in does not describe this output.
@@ -1962,6 +1996,8 @@ OSStatus WrapAsAUV2::Render(AudioUnitRenderActionFlags &inFlags, const AudioTime
   }
   else
   {
+    _renderMissed = true;
+
     // Nothing rendered this cycle (the CLAP is down while onIdle() cycles it for
     // a restart, or that tick still holds the process lock), and AUBase will not
     // silence anything for us: the AU stays initialized throughout, so
@@ -1984,6 +2020,34 @@ OSStatus WrapAsAUV2::Render(AudioUnitRenderActionFlags &inFlags, const AudioTime
   }
   return noErr;
 }
+
+#if CLAP_WRAPPER_LOGLEVEL > 0
+void WrapAsAUV2::countMIDICall(bool reentrant)
+{
+  ++_midiThreads.calls;
+  if (reentrant) ++_midiThreads.reentrant;
+  const auto renderThread = _midiThreads.renderThread.load();
+  if (renderThread != std::thread::id() && renderThread != std::this_thread::get_id())
+    ++_midiThreads.otherThread;
+}
+
+// To the system log as well, where it can be read for a host without a terminal:
+//   log stream --predicate 'eventMessage contains "clap-wrapper MIDI threads"'
+void WrapAsAUV2::reportMIDIThreads()
+{
+  const auto calls = _midiThreads.calls.exchange(0);
+  const auto text = fmt::format(
+      "clap-wrapper MIDI threads: {}: {} MIDI calls, {} from another thread than the last "
+      "render, {} found the lock taken, {} from inside a render; {} renders found the lock "
+      "taken",
+      _desc ? _desc->name : "", calls, _midiThreads.otherThread.exchange(0),
+      _midiThreads.lockTaken.exchange(0), _midiThreads.reentrant.exchange(0),
+      _midiThreads.rendersLocked.exchange(0));
+  if (calls == 0) return;
+  os_log(OS_LOG_DEFAULT, "%{public}s", text.c_str());
+  LOGINFO("{}", text);
+}
+#endif
 
 #define NOTIFYDIRECT
 
@@ -2216,7 +2280,7 @@ void WrapAsAUV2::onIdle()
 
     if (wasInitialized)
     {
-      deactivateCLAP();
+      deactivateCLAP(true);
       // Cannot fail for the format-pair reason Initialize guards against:
       // the formats have not changed since the last successful activation.
       // If it fails anyway, _initialized stays false and renders are silent
@@ -2224,6 +2288,10 @@ void WrapAsAUV2::onIdle()
       if (!activateCLAP())
       {
         LOGINFO("[clap-wrapper] restart: could not reactivate the plugin");
+        // nobody left to play the MIDI that was kept for it
+        ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
+        _restarting = false;
+        if (_flushAdapter) _flushAdapter->reset();
       }
     }
   }
@@ -2308,6 +2376,7 @@ void WrapAsAUV2::onIdle()
     if (_initialized && _processAdapter)
     {
       auto guarantee_audiothread = _plugin->AlwaysAudioThread();
+      const DeliveryScope delivery(*this, *_processAdapter);
       _processAdapter->flush();
     }
     else
@@ -2344,9 +2413,9 @@ void WrapAsAUV2::onIdle()
 // process adapter is before the first Initialize -- where the host is setting
 // properties on an uninitialized unit from the main thread and no render exists
 // to call ScheduleParameter at all.
-Clap::AUv2::ProcessAdapter *WrapAsAUV2::ensureFlushAdapter()
+Clap::AUv2::ProcessAdapter *WrapAsAUV2::ensureFlushAdapter(bool forMIDI)
 {
-  if (!_plugin || !_plugin->_ext._params) return nullptr;
+  if (!_plugin || (!_plugin->_ext._params && !forMIDI)) return nullptr;
 
   if (!_flushAdapter)
   {
@@ -2365,6 +2434,7 @@ void WrapAsAUV2::flushParameters()
 {
   if (auto *flushAdapter = ensureFlushAdapter())
   {
+    const DeliveryScope delivery(*this, *flushAdapter);
     flushAdapter->flush();
   }
 }
@@ -2387,6 +2457,7 @@ void WrapAsAUV2::drainParameterEvents()
   if (_initialized && _processAdapter)
   {
     auto guarantee_audiothread = _plugin->AlwaysAudioThread();
+    const DeliveryScope delivery(*this, *_processAdapter);
     _processAdapter->flush();
   }
   else
@@ -2967,106 +3038,10 @@ UInt32 WrapAsAUV2::GetAudioChannelLayout(AudioUnitScope scope, AudioUnitElement 
   return Base::GetAudioChannelLayout(scope, element, outLayoutPtr, outWritable);
 }
 
-void WrapAsAUV2::send(const Clap::AUv2::clap_multi_event_t &event)
+// Called from inside the plugin's process() or flush(), so _processLock is held.
+bool WrapAsAUV2::send(const Clap::AUv2::clap_multi_event_t &event)
 {
-  // port index maps back to MIDI out
-  auto type = event.header.type;
-  switch (type)
-  {
-    case CLAP_EVENT_NOTE_ON:
-    {
-      auto portid = event.note.port_index;
-      for (auto &i : _midi_outports)
-      {
-        if (i->_info.id == portid)
-        {
-          i->addNoteOn(event.note.channel, event.note.key, event.note.velocity * 127.f);
-          break;
-        }
-      }
-    }
-    break;
-    case CLAP_EVENT_NOTE_OFF:
-    {
-      auto portid = event.note.port_index;
-      for (auto &i : _midi_outports)
-      {
-        if (i->_info.id == portid)
-        {
-          i->addNoteOff(event.note.channel, event.note.key, event.note.velocity * 127.f);
-          break;
-        }
-      }
-    }
-    break;
-    case CLAP_EVENT_MIDI:
-    {
-      auto portid = event.midi.port_index;
-      for (auto &i : _midi_outports)
-      {
-        if (i->_info.id == portid)
-        {
-          i->addMIDI3Byte(event.midi.data);
-          break;
-        }
-      }
-    }
-    break;
-    case CLAP_EVENT_NOTE_EXPRESSION:
-    {
-      // Pressure maps to poly/channel aftertouch and tuning to pitch bend;
-      // expressions MIDI 1.0 cannot represent (volume/pan/vibrato/…) are dropped.
-      uint8_t bytes[3];
-      if (ClapWrapper::detail::shared::noteExpressionToMidi1(event.noteexpression, bytes) > 0)
-      {
-        auto portid = event.noteexpression.port_index;
-        for (auto &i : _midi_outports)
-        {
-          if (i->_info.id == portid)
-          {
-            i->addMIDI3Byte(bytes);
-            break;
-          }
-        }
-      }
-    }
-    break;
-    case CLAP_EVENT_MIDI_SYSEX:
-    {
-      const auto &sx = event.sysex;
-      auto portid = sx.port_index;
-      for (auto &i : _midi_outports)
-      {
-        if (i->_info.id == portid)
-        {
-          i->addSysEx(sx.buffer, sx.size);
-          break;
-        }
-      }
-    }
-    break;
-    case CLAP_EVENT_MIDI2:
-    {
-      // A plugin emitting raw UMP is rare. Down-convert MIDI 2.0 channel-voice
-      // to MIDI 1.0 and route through the normal output; this works for both the
-      // legacy callback and the UMP EventList path (which the framework then
-      // up-converts to the host's negotiated protocol).
-      uint8_t bytes[3];
-      if (ClapWrapper::detail::shared::midi2ChannelVoiceToMidi1(event.midi2.data, bytes) > 0)
-      {
-        auto portid = event.midi2.port_index;
-        for (auto &i : _midi_outports)
-        {
-          if (i->_info.id == portid)
-          {
-            i->addMIDI3Byte(bytes);
-            break;
-          }
-        }
-      }
-    }
-    break;
-  }
+  return _midiOutputs.send(event);
 }
 
 }  // namespace free_audio::auv2_wrapper
