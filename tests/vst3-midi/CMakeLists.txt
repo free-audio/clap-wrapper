@@ -11,6 +11,7 @@ add_executable(vst3-midi-tests
 target_include_directories(vst3-midi-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
 target_link_libraries(vst3-midi-tests PRIVATE clap base-sdk-vst3 clap-wrapper-extensions
         clap-wrapper-compile-options-public)
+add_test(NAME vst3-midi COMMAND vst3-midi-tests)
 if (NOT WIN32)
     target_compile_options(vst3-midi-tests PRIVATE -Wno-pragma-pack)
 endif()

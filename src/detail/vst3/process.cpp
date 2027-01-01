@@ -739,20 +739,7 @@ bool ProcessAdapter::enqueueOutputEvent(const clap_event_header_t *event)
       oe.noteOn.noteId = nevt->note_id;
       if (!sendToHost(oe, *event)) return false;
 
-      // Remember it for wildcards and chokes. Bounded, so that a plugin that never ends
-      // its notes does not make this allocate.
-      const bool known = std::any_of(_outputNotes.begin(), _outputNotes.end(),
-                                     [&](const ActiveNote &n)
-                                     {
-                                       return n.note_id == nevt->note_id &&
-                                              n.port_index == nevt->port_index &&
-                                              n.channel == nevt->channel && n.key == nevt->key;
-                                     });
-      if (!known && _outputNotes.size() < _outputNotes.capacity())
-      {
-        _outputNotes.push_back(
-            ActiveNote{true, false, nevt->note_id, nevt->port_index, nevt->channel, nevt->key});
-      }
+      trackOutputNote(nevt->note_id, nevt->port_index, nevt->channel, nevt->key);
     }
       return true;
     case CLAP_EVENT_NOTE_OFF:
@@ -841,7 +828,8 @@ bool ProcessAdapter::enqueueOutputEvent(const clap_event_header_t *event)
       break;
 
     case CLAP_EVENT_MIDI:
-      return sendMidiToHost(reinterpret_cast<const clap_event_midi *>(event)->data, *event);
+      return sendMidiToHost(reinterpret_cast<const clap_event_midi *>(event)->data, *event,
+                            reinterpret_cast<const clap_event_midi *>(event)->port_index);
     case CLAP_EVENT_MIDI2:
     {
       auto mevt = reinterpret_cast<const clap_event_midi2 *>(event);
@@ -860,7 +848,7 @@ bool ProcessAdapter::enqueueOutputEvent(const clap_event_header_t *event)
         default:
           return true;
       }
-      return sendMidiToHost(data, *event);
+      return sendMidiToHost(data, *event, mevt->port_index);
     }
     case CLAP_EVENT_MIDI_SYSEX:
     {
@@ -891,7 +879,8 @@ bool ProcessAdapter::sendToHost(Steinberg::Vst::Event &event, const clap_event_h
 }
 
 // VST3 has no raw MIDI output: notes become note events, the rest legacy CC events.
-bool ProcessAdapter::sendMidiToHost(const uint8_t data[3], const clap_event_header_t &source)
+bool ProcessAdapter::sendMidiToHost(const uint8_t data[3], const clap_event_header_t &source,
+                                    int16_t port)
 {
   const uint8_t status = data[0] & 0xF0;
   const int16_t channel = data[0] & 0x0F;
@@ -951,13 +940,41 @@ bool ProcessAdapter::sendMidiToHost(const uint8_t data[3], const clap_event_head
         break;
     }
   }
-  return sendToHost(oe, source);
+  if (!sendToHost(oe, source)) return false;
+
+  if (oe.type == Steinberg::Vst::Event::kNoteOnEvent)
+  {
+    trackOutputNote(-1, port, channel, d1);
+  }
+  else if (oe.type == Steinberg::Vst::Event::kNoteOffEvent)
+  {
+    _outputNotes.erase(std::remove_if(_outputNotes.begin(), _outputNotes.end(), [&](const ActiveNote &n)
+                                      { return n.matches(-1, port, channel, d1); }),
+                       _outputNotes.end());
+  }
+  return true;
+}
+
+// Remembers a note the host got, for wildcards and chokes. Bounded, so that a plugin
+// that never ends its notes does not make this allocate.
+void ProcessAdapter::trackOutputNote(int32_t noteId, int16_t port, int16_t channel, int16_t key)
+{
+  if (!_vstdata || !_vstdata->outputEvents) return;
+  for (const auto &n : _outputNotes)
+  {
+    if (n.note_id == noteId && n.port_index == port && n.channel == channel && n.key == key) return;
+  }
+  if (_outputNotes.size() < _outputNotes.capacity())
+    _outputNotes.push_back(ActiveNote{true, false, noteId, port, channel, key, 0});
 }
 
 // A note off, or a choke, which VST3 does not have. Ends every note it matches, so that
 // a wildcard reaches the host as the notes it stands for.
 bool ProcessAdapter::sendNoteOffToHost(const clap_event_note &note)
 {
+  // nothing reaches the host in this block, so the notes are still to be ended
+  if (!_vstdata || !_vstdata->outputEvents) return true;
+
   const bool choke = note.header.type == CLAP_EVENT_NOTE_CHOKE;
 
   Steinberg::Vst::Event oe{};
@@ -982,7 +999,7 @@ bool ProcessAdapter::sendNoteOffToHost(const clap_event_note &note)
   }
 
   // not one of ours, but it names a note: the host may know it
-  if (!found && !choke && note.channel >= 0 && note.key >= 0)
+  if (!found && note.channel >= 0 && note.key >= 0)
   {
     oe.noteOff.channel = note.channel;
     oe.noteOff.pitch = note.key;
@@ -1015,7 +1032,7 @@ bool ProcessAdapter::sendPressureToHost(const clap_event_note_expression &expres
   if (key < 0)
   {
     const uint8_t data[3] = {static_cast<uint8_t>(0xD0 | (channel & 0x0F)), to7Bit(expression.value), 0};
-    return sendMidiToHost(data, expression.header);
+    return sendMidiToHost(data, expression.header, expression.port_index);
   }
 
   Steinberg::Vst::Event oe{};
@@ -1083,9 +1100,17 @@ void ProcessAdapter::releaseActiveNotes(const clap_event_note *note)
 
 void ProcessAdapter::removeFromActiveNotes(const clap_event_note *note)
 {
+  const auto matches = [&](const ActiveNote &i)
+  { return i.matches(note->note_id, note->port_index, note->channel, note->key); };
+
+  // A NOTE_END without an id may come from the tail of a released note while the same
+  // key is held again. The released note is the one that ended then.
+  const bool releasedOnly = note->header.type == CLAP_EVENT_NOTE_END && note->note_id == -1 &&
+                            std::any_of(_activeNotes.begin(), _activeNotes.end(),
+                                        [&](const ActiveNote &i) { return i.released && matches(i); });
   for (auto &i : _activeNotes)
   {
-    if (i.matches(note->note_id, note->port_index, note->channel, note->key)) i.used = false;
+    if (matches(i) && (i.released || !releasedOnly)) i.used = false;
   }
 }
 

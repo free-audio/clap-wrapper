@@ -105,8 +105,9 @@ class ProcessAdapter
   // Hands an event to the host, at the time and with the flags of the CLAP event
   // it was made from. Returns false only if the host's list refused it.
   bool sendToHost(Steinberg::Vst::Event &event, const clap_event_header_t &source);
-  bool sendMidiToHost(const uint8_t data[3], const clap_event_header_t &source);
+  bool sendMidiToHost(const uint8_t data[3], const clap_event_header_t &source, int16_t port);
   bool sendNoteOffToHost(const clap_event_note &note);
+  void trackOutputNote(int32_t noteId, int16_t port, int16_t channel, int16_t key);
   bool sendPressureToHost(const clap_event_note_expression &expression);
 
   void addToActiveNotes(const clap_event_note *note);
@@ -150,7 +151,7 @@ class ProcessAdapter
   std::vector<ActiveNote> _activeNotes;
   uint64_t _activeNoteOrder = 0;
 
-  // CLAP notes the plugin has sent to the host and not yet ended. VST3 has neither
+  // Notes the plugin has sent to the host and not yet ended. VST3 has neither
   // wildcards nor a choke, so those have to become one note off per note.
   std::vector<ActiveNote> _outputNotes;
 

@@ -1514,34 +1514,35 @@ void ClapAsVst3::setupParameters(const clap_plugin_t *plugin, const clap_plugin_
   }
 
   // setting up noteexpression
+  // no units: the SDK writes them over the short title, even if they are empty
 
   if (_expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_VOLUME)
     _noteExpressions.addNoteExpressionType(
         new Vst::NoteExpressionType(Vst::NoteExpressionTypeIDs::kVolumeTypeID, S16("Volume"), S16("Vol"),
-                                    S16(""), 0, 0.25 /* 0 dB */, 0., 1., 0, 0));
+                                    nullptr, 0, 0.25 /* 0 dB */, 0., 1., 0, 0));
   if (_expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_PAN)
 
     _noteExpressions.addNoteExpressionType(new Vst::NoteExpressionType(
-        Vst::NoteExpressionTypeIDs::kPanTypeID, S16("Panorama"), S16("Pan"), S16(""), 0, nullptr, 0));
+        Vst::NoteExpressionTypeIDs::kPanTypeID, S16("Panorama"), S16("Pan"), nullptr, 0, nullptr, 0));
 
   if (_expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_TUNING)
     _noteExpressions.addNoteExpressionType(new Vst::NoteExpressionType(
-        Vst::NoteExpressionTypeIDs::kTuningTypeID, S16("Tuning"), S16("Tun"), S16(""), 0, nullptr, 0));
+        Vst::NoteExpressionTypeIDs::kTuningTypeID, S16("Tuning"), S16("Tun"), nullptr, 0, nullptr, 0));
 
   if (_expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_VIBRATO)
     _noteExpressions.addNoteExpressionType(
         new Vst::NoteExpressionType(Vst::NoteExpressionTypeIDs::kVibratoTypeID, S16("Vibrato"),
-                                    S16("Vibr"), S16(""), 0, nullptr, 0));
+                                    S16("Vibr"), nullptr, 0, nullptr, 0));
 
   if (_expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_EXPRESSION)
     _noteExpressions.addNoteExpressionType(
         new Vst::NoteExpressionType(Vst::NoteExpressionTypeIDs::kExpressionTypeID, S16("Expression"),
-                                    S16("Expr"), S16(""), 0, nullptr, 0));
+                                    S16("Expr"), nullptr, 0, nullptr, 0));
 
   if (_expressionmap & clap_supported_note_expressions::AS_VST3_NOTE_EXPRESSION_BRIGHTNESS)
     _noteExpressions.addNoteExpressionType(
         new Vst::NoteExpressionType(Vst::NoteExpressionTypeIDs::kBrightnessTypeID, S16("Brightness"),
-                                    S16("Brit"), S16(""), 0, nullptr, 0));
+                                    S16("Brit"), nullptr, 0, nullptr, 0));
 
   // PRESSURE is handled by IMidiMapping (-> Polypressure)
 

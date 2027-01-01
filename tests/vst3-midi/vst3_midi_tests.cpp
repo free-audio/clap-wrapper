@@ -459,6 +459,18 @@ void testActiveNotes()
     CHECK(expressionsFor(f, 8) == 1);
   }
   {
+    // the tail of a released note ends without an id while its key is held again
+    Fixture f;
+    EventList in(4), out(4);
+    for (auto e : {noteOn(1, 0, 60, 1), noteOff(1, 0, 60, 0), noteOn(2, 0, 60, 1)}) in.addEvent(e);
+    f.run(&in);
+    f.send(out, [](const clap_output_events_t *o) { pushNote(o, CLAP_EVENT_NOTE_END, -1, 0, 60, 0); });
+    CHECK(expressionsFor(f, 1) == 0);
+    CHECK(expressionsFor(f, 2) == 1);
+    f.send(out, [](const clap_output_events_t *o) { pushNote(o, CLAP_EVENT_NOTE_END, -1, 0, 60, 0); });
+    CHECK(expressionsFor(f, 2) == 0);
+  }
+  {
     // a plugin that never sends NOTE_END: released notes make room, held ones stay
     Fixture f;
     EventList first(1);
@@ -549,6 +561,38 @@ void testOutputNotes()
     auto &e = *out.getEventByIndex(3 + i);
     CHECK(e.type == Event::kNoteOffEvent && e.noteOff.pitch == keys[i]);
     CHECK(e.noteOff.channel == channels[i] && e.noteOff.noteId == ids[i]);
+  }
+}
+
+// notes sent as MIDI and chokes end like any other note, and only what the host got is ended
+void testOutputNoteTracking()
+{
+  Fixture f;
+  EventList out(16);
+  // without a list the host never sees this note
+  onProcess = [](const clap_process_t *p) { pushNote(p->out_events, CLAP_EVENT_NOTE_ON, 1, 0, 40, 1); };
+  f.run(nullptr);
+  onProcess = nullptr;
+  f.send(out,
+         [](const clap_output_events_t *o)
+         {
+           pushMidi(o, 0x90, 60, 100);
+           pushMidi(o, 0x91, 61, 100);
+           pushMidi(o, 0x92, 62, 100);
+           pushMidi(o, 0x82, 62, 0);
+           pushNote(o, CLAP_EVENT_NOTE_CHOKE, -1, 0, 60, 0);
+           pushNote(o, CLAP_EVENT_NOTE_OFF, -1, -1, -1, 0);  // only key 61 is left
+           pushNote(o, CLAP_EVENT_NOTE_CHOKE, 9, 0, 50, 0);  // unknown, but complete
+           pushNote(o, CLAP_EVENT_NOTE_CHOKE, 9, 0, -1, 0);  // unknown and incomplete
+         });
+  CHECK(out.getEventCount() == 7);
+  if (out.getEventCount() != 7) return;
+  const int16 keys[]{62, 60, 61, 50}, channels[]{2, 0, 1, 0};
+  for (int i = 0; i < 4; ++i)
+  {
+    auto &e = *out.getEventByIndex(3 + i);
+    CHECK(e.type == Event::kNoteOffEvent && e.noteOff.pitch == keys[i] &&
+          e.noteOff.channel == channels[i]);
   }
 }
 
@@ -651,6 +695,7 @@ int main()
   testInputOffsets();
   testOutputOverflow();
   testOutputNotes();
+  testOutputNoteTracking();
   testOutputMidi();
   testOutputPressure();
   testSysExLifetime();
