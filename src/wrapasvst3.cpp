@@ -1827,11 +1827,15 @@ void ClapAsVst3::param_rescan(clap_param_rescan_flags flags)
   if (this->componentHandler) this->componentHandler->restartComponent(vstflags);
 }
 
-void ClapAsVst3::param_clear(clap_id /*param*/, clap_param_clear_flags /*flags*/)
+void ClapAsVst3::param_clear(clap_id param, clap_param_clear_flags flags)
 {
-  // VST3 has no way to ask a host to drop its references or automations. The parameter
-  // itself stays until the CLAP_PARAM_RESCAN_ALL that CLAP requires when one goes away:
-  // removing a single one from the SDK's container shifts the ids of all after it.
+  auto vst3id = param & 0x7FFFFFFF;
+  // auto* p = (Vst3Parameter*)(parameters.getParameter(param & 0x7FFFFFFF));
+  if (flags & CLAP_PARAM_CLEAR_ALL)
+  {
+    this->parameters.removeParameter(vst3id);
+  }
+  // all other flags can not be really mapped to VST3 functions
 }
 
 // request_flush requests a defered call to flush if there is no processing
