@@ -14,6 +14,15 @@ namespace Clap
 {
 using namespace Steinberg;
 
+namespace
+{
+// 0..1 to 0..127. Rounded, because n / 127.f * 127 can be just below n.
+uint8_t to7Bit(double normalized)
+{
+  return static_cast<uint8_t>(std::round(std::clamp(normalized, 0.0, 1.0) * 127.0));
+}
+}  // namespace
+
 void ProcessAdapter::setupProcessing(const clap_plugin_t *plugin, const clap_plugin_params_t *ext_params,
                                      Vst::BusList &audioinputs, Vst::BusList &audiooutputs,
                                      uint32_t numSamples, size_t /*numEventInputs*/,
@@ -21,7 +30,8 @@ void ProcessAdapter::setupProcessing(const clap_plugin_t *plugin, const clap_plu
                                      Steinberg::Vst::ParameterContainer &params,
                                      Steinberg::Vst::IComponentHandler *componenthandler,
                                      IAutomation *automation, std::vector<clap_id> &gesturedParameters,
-                                     bool enablePolyPressure, bool supportsTuningNoteExpression)
+                                     bool enablePolyPressure, bool supportsTuningNoteExpression,
+                                     uint32_t inputDialects, uint32_t preferredInputDialect)
 {
   _plugin = plugin;
   _ext_params = ext_params;
@@ -114,10 +124,18 @@ void ProcessAdapter::setupProcessing(const clap_plugin_t *plugin, const clap_plu
   _out_events.ctx = this;
 
   _activeNotes.reserve(32);
-  _sysexOutBuffers.prepare(16);
+  _outputNotes.reserve(256);
+  for (auto &pool : _sysexOutBuffers) pool.prepare(16);
 
   _supportsPolyPressure = enablePolyPressure;
   _supportsTuningNoteExpression = supportsTuningNoteExpression;
+
+  // Notes follow the preference of the port. If that is a dialect it does not support or
+  // one the wrapper has no input for (MIDI 2.0), they are CLAP notes where possible, as
+  // only those keep the note id and the expressions.
+  const uint32_t midiDialects = inputDialects & (CLAP_NOTE_DIALECT_MIDI | CLAP_NOTE_DIALECT_MIDI_MPE);
+  _notesAsMidi = (inputDialects & CLAP_NOTE_DIALECT_CLAP) ? (midiDialects & preferredInputDialect) != 0
+                                                          : midiDialects != 0;
 }
 
 void ProcessAdapter::activateAudioBus(Steinberg::Vst::BusDirection dir, int32 index, TBool state)
@@ -170,7 +188,17 @@ void ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
 {
   // remember the ProcessData pointer during process
   _vstdata = &data;
-  _sysexOutBuffers.reset();
+  if (_sysexOutUsed)
+  {
+    _sysexOutCurrent = (_sysexOutCurrent + 1) % _sysexOutBuffers.size();
+    _sysexOutBuffers[_sysexOutCurrent].reset();
+    _sysexOutUsed = false;
+  }
+  if (_noteResetRequested.exchange(false))
+  {
+    _activeNotes.clear();
+    _outputNotes.clear();
+  }
 
   /// convert timing
   _transport.header = {sizeof(_transport), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_TRANSPORT, 0};
@@ -315,68 +343,49 @@ void ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
 
         if (param->isMidi)
         {
-          auto nums = k->getPointCount();
-
-          Vst::ParamValue value;
-          int32 offset;
-          if (k->getPoint(nums - 1, offset, value) == kResultOk)
+          // every point, not only the last one: a sustain pedal can go up and down
+          // within a block, and (N)RPNs repeat controllers
+          const auto nums = k->getPointCount();
+          for (int32 point = 0; point < nums; ++point)
           {
-            // create MIDI event
-            clap_multi_event_t n;
-            n.param.header.type = CLAP_EVENT_MIDI;
-            n.param.header.flags = 0;
-            n.param.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-            n.param.header.time = offset;
-            n.param.header.size = sizeof(clap_event_midi_t);
-            n.midi.port_index = 0;
+            Vst::ParamValue value;
+            int32 offset;
+            if (k->getPoint(point, offset, value) != kResultOk) continue;
 
+            const auto time = inputTime(offset);
+            const auto val = static_cast<uint16_t>(param->asClapValue(value));
+            const auto low = static_cast<uint8_t>(val & 0x7F);
             switch (param->controller)
             {
               case Vst::ControllerNumbers::kAfterTouch:
-                n.midi.data[0] = 0xD0 | param->channel;
-                n.midi.data[1] = param->asClapValue(value);
-                n.midi.data[2] = 0;
+                pushInputMidi(time, 0, 0xD0 | param->channel, low, 0);
                 break;
-              case Vst::ControllerNumbers::kPitchBend:
-              {
-                auto val = (uint16_t)param->asClapValue(value);
-                n.midi.data[0] = 0xE0 | param->channel;  // $Ec
-                n.midi.data[1] = (val & 0x7F);           // LSB
-                n.midi.data[2] = (val >> 7) & 0x7F;      // MSB
-              }
-              break;
+              case Vst::ControllerNumbers::kPitchBend:  // LSB, MSB
+                pushInputMidi(time, 0, 0xE0 | param->channel, low, (val >> 7) & 0x7F);
+                break;
               case Vst::ControllerNumbers::kCtrlProgramChange:
-              {
-                auto val = (uint16_t)param->asClapValue(value);
-                n.midi.data[0] = 0xC0 | param->channel;  // $Cc
-                n.midi.data[1] = (val & 0x7F);           // only one byte
-                n.midi.data[2] = 0;
-              }
-              break;
+                pushInputMidi(time, 0, 0xC0 | param->channel, low, 0);
+                break;
               default:
-                n.midi.data[0] = 0xB0 | param->channel;
-                n.midi.data[1] = param->controller;
-                n.midi.data[2] = param->asClapValue(value);
+                pushInputMidi(time, 0, 0xB0 | param->channel, param->controller, low);
                 break;
             }
-
-            _eventindices.push_back(_events.size());
-            _events.push_back(n);
           }
         }
         else
         {
-          auto nums = k->getPointCount();
-
-          Vst::ParamValue value;
-          int32 offset;
-          if (k->getPoint(nums - 1, offset, value) == kResultOk)
+          const auto nums = k->getPointCount();
+          for (int32 point = 0; point < nums; ++point)
           {
+            Vst::ParamValue value;
+            int32 offset;
+            if (k->getPoint(point, offset, value) != kResultOk) continue;
+
             clap_multi_event_t n;
             n.param.header.type = CLAP_EVENT_PARAM_VALUE;
             n.param.header.flags = 0;
             n.param.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-            n.param.header.time = offset;
+            n.param.header.time = inputTime(offset);
             n.param.header.size = sizeof(clap_event_param_value);
             n.param.param_id = param->id;
             n.param.cookie = param->cookie;
@@ -388,8 +397,7 @@ void ProcessAdapter::process(Steinberg::Vst::ProcessData &data)
             n.param.key = -1;
 
             n.param.value = param->asClapValue(value);
-            _eventindices.push_back(_events.size());
-            _events.push_back(n);
+            pushInputEvent(n);
           }
         }
       }
@@ -511,249 +519,240 @@ void ProcessAdapter::sortEventIndices()
             });
 }
 
+uint32_t ProcessAdapter::inputTime(Steinberg::int32 sampleOffset) const
+{
+  const auto last = _vstdata ? std::max<int32>(_vstdata->numSamples - 1, 0) : 0;
+  return static_cast<uint32_t>(std::clamp<int32>(sampleOffset, 0, last));
+}
+
+void ProcessAdapter::pushInputEvent(const clap_multi_event_t &event)
+{
+  _eventindices.push_back(_events.size());
+  _events.push_back(event);
+}
+
+void ProcessAdapter::pushInputMidi(uint32_t time, uint32_t flags, uint8_t status, uint8_t data1,
+                                   uint8_t data2)
+{
+  clap_multi_event_t n;
+  n.midi.header = {sizeof(clap_event_midi_t), time, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, flags};
+  n.midi.port_index = 0;
+  n.midi.data[0] = status;
+  n.midi.data[1] = data1;
+  n.midi.data[2] = data2;
+  pushInputEvent(n);
+}
+
 void ProcessAdapter::processInputEvents(Steinberg::Vst::IEventList *eventlist)
 {
-  if (eventlist)
+  if (!eventlist) return;
+
+  Vst::Event vstevent;
+  auto numev = eventlist->getEventCount();
+  for (decltype(numev) i = 0; i < numev; ++i)
   {
-    Vst::Event vstevent;
-    auto numev = eventlist->getEventCount();
-    for (decltype(numev) i = 0; i < numev; ++i)
+    if (eventlist->getEvent(i, vstevent) != kResultOk) continue;
+
+    const auto time = inputTime(vstevent.sampleOffset);
+    const uint32_t flags = (vstevent.flags & Vst::Event::kIsLive) ? CLAP_EVENT_IS_LIVE : 0;
+
+    switch (vstevent.type)
     {
-      if (eventlist->getEvent(i, vstevent) == kResultOk)
+      case Vst::Event::kNoteOnEvent:
       {
-        if (vstevent.type == Vst::Event::kNoteOnEvent)
+        const auto &on = vstevent.noteOn;
+        if (_notesAsMidi)
         {
-          clap_multi_event_t n;
-          n.note.header.type = CLAP_EVENT_NOTE_ON;
-          n.note.header.flags = (vstevent.flags & Vst::Event::kIsLive) ? CLAP_EVENT_IS_LIVE : 0;
-          n.note.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-          n.note.header.time = vstevent.sampleOffset;
-          n.note.header.size = sizeof(clap_event_note);
-          n.note.channel = vstevent.noteOn.channel;
-          n.note.note_id = vstevent.noteOn.noteId;
-          n.note.port_index = 0;
-          n.note.velocity = vstevent.noteOn.velocity;
-          n.note.key = vstevent.noteOn.pitch;
-          _eventindices.push_back(_events.size());
-          _events.push_back(n);
-          addToActiveNotes(&n.note);
+          // velocity 0 would be a note off
+          pushInputMidi(time, flags, 0x90 | (on.channel & 0x0F), on.pitch & 0x7F,
+                        std::max<uint8_t>(to7Bit(on.velocity), 1));
+          break;
+        }
 
-          // CLAP doesn't support note-on retuning but does support note expressions so
-          // convert but only if your target clap supports note expressions
-          if (_supportsTuningNoteExpression && vstevent.noteOn.tuning != 0)
-          {
-            clap_multi_event_t n;
-            n.noteexpression.header.type = CLAP_EVENT_NOTE_EXPRESSION;
-            n.noteexpression.header.flags =
-                (vstevent.flags & Vst::Event::kIsLive) ? CLAP_EVENT_IS_LIVE : 0;
-            n.noteexpression.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-            n.noteexpression.header.time = vstevent.sampleOffset;
-            n.noteexpression.header.size = sizeof(clap_event_note_expression);
-            n.noteexpression.note_id = vstevent.noteExpressionValue.noteId;
-            n.noteexpression.port_index = 0;
-            n.noteexpression.key = vstevent.noteOn.pitch;
-            n.noteexpression.channel = vstevent.noteOn.channel;
-            n.noteexpression.note_id = vstevent.noteOn.noteId;
-            n.noteexpression.value = vstevent.noteExpressionValue.value;
+        clap_multi_event_t n;
+        n.note.header = {sizeof(clap_event_note), time, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_ON,
+                         flags};
+        n.note.note_id = on.noteId;
+        n.note.port_index = 0;
+        n.note.channel = on.channel;
+        n.note.key = on.pitch;
+        n.note.velocity = on.velocity;
+        pushInputEvent(n);
+        addToActiveNotes(&n.note);
 
-            // VST3 Tuning is float in cents. We are in semitones. So
-            n.noteexpression.value = vstevent.noteOn.tuning * 0.01;
-            n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_TUNING;
-            _eventindices.push_back(_events.size());
-            _events.push_back(n);
-          }
-        }
-        if (vstevent.type == Vst::Event::kNoteOffEvent)
+        // CLAP doesn't support note-on retuning but does support note expressions so
+        // convert but only if your target clap supports note expressions
+        if (_supportsTuningNoteExpression && on.tuning != 0)
         {
-          clap_multi_event_t n;
-          n.note.header.type = CLAP_EVENT_NOTE_OFF;
-          n.note.header.flags = (vstevent.flags & Vst::Event::kIsLive) ? CLAP_EVENT_IS_LIVE : 0;
-          n.note.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-          n.note.header.time = vstevent.sampleOffset;
-          n.note.header.size = sizeof(clap_event_note);
-          n.note.channel = vstevent.noteOff.channel;
-          n.note.note_id = vstevent.noteOff.noteId;
-          n.note.port_index = 0;
-          n.note.velocity = vstevent.noteOff.velocity;
-          n.note.key = vstevent.noteOff.pitch;
-          _eventindices.push_back(_events.size());
-          _events.push_back(n);
+          clap_multi_event_t t;
+          t.noteexpression.header = {sizeof(clap_event_note_expression), time, CLAP_CORE_EVENT_SPACE_ID,
+                                     CLAP_EVENT_NOTE_EXPRESSION, flags};
+          t.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_TUNING;
+          t.noteexpression.note_id = on.noteId;
+          t.noteexpression.port_index = 0;
+          t.noteexpression.channel = on.channel;
+          t.noteexpression.key = on.pitch;
+          // VST3 Tuning is float in cents. We are in semitones. So
+          t.noteexpression.value = on.tuning * 0.01;
+          pushInputEvent(t);
         }
-        if (vstevent.type == Vst::Event::kDataEvent)
-        {
-          clap_multi_event_t n;
-          if (vstevent.data.type == Vst::DataEvent::DataTypes::kMidiSysEx)
-          {
-            n.sysex.buffer = vstevent.data.bytes;
-            n.sysex.size = vstevent.data.size;
-            n.sysex.port_index = 0;
-            n.sysex.header.type = CLAP_EVENT_MIDI_SYSEX;
-            n.sysex.header.flags = vstevent.flags & Vst::Event::kIsLive ? CLAP_EVENT_IS_LIVE : 0;
-            n.sysex.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-            n.sysex.header.time = vstevent.sampleOffset;
-            n.sysex.header.size = sizeof(n.sysex);
-            _eventindices.push_back(_events.size());
-            _events.push_back(n);
-          }
-          else
-          {
-            // there are no other event types yet
-          }
-        }
-        if (_supportsPolyPressure && vstevent.type == Vst::Event::kPolyPressureEvent)
-        {
-          clap_multi_event_t n;
-          n.noteexpression.header.type = CLAP_EVENT_NOTE_EXPRESSION;
-          n.noteexpression.header.flags =
-              (vstevent.flags & Vst::Event::kIsLive) ? CLAP_EVENT_IS_LIVE : 0;
-          n.noteexpression.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-          n.noteexpression.header.time = vstevent.sampleOffset;
-          n.noteexpression.header.size = sizeof(clap_event_note_expression);
-          n.noteexpression.note_id = vstevent.polyPressure.noteId;
-          for (auto &i : _activeNotes)
-          {
-            if (i.used && i.note_id == vstevent.polyPressure.noteId)
-            {
-              n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_PRESSURE;
-              n.noteexpression.port_index = i.port_index;
-              n.noteexpression.key = i.key;  // should be the same as vstevent.polyPressure.pitch
-              n.noteexpression.channel = i.channel;
-              n.noteexpression.value = vstevent.polyPressure.pressure;
-            }
-          }
-          _eventindices.push_back(_events.size());
-          _events.push_back(n);
-        }
-        else if (vstevent.type == Vst::Event::kPolyPressureEvent)
-        {
-          // Convert into midi1 polyphonic aftertouch event
-          clap_multi_event n;
-          n.param.header.type = CLAP_EVENT_MIDI;
-          n.param.header.flags = 0;
-          n.param.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-          n.param.header.time = vstevent.sampleOffset;
-          n.param.header.size = sizeof(clap_event_midi_t);
-          n.midi.port_index = 0;
-          n.midi.data[0] = 0xA0 + vstevent.polyPressure.channel;
-          int key{-1};
-          for (auto &i : _activeNotes)
-          {
-            if (i.used && i.note_id == vstevent.polyPressure.noteId)
-            {
-              key = i.key;
-              break;
-            }
-          }
-          if (key >= 0)
-          {
-            n.midi.data[1] = key;
-            n.midi.data[2] = vstevent.polyPressure.pressure * 127.0;
-
-            _eventindices.push_back(_events.size());
-            _events.push_back(n);
-          }
-        }
-        if (vstevent.type == Vst::Event::kNoteExpressionValueEvent)
-        {
-          clap_multi_event_t n;
-          n.noteexpression.header.type = CLAP_EVENT_NOTE_EXPRESSION;
-          n.noteexpression.header.flags =
-              (vstevent.flags & Vst::Event::kIsLive) ? CLAP_EVENT_IS_LIVE : 0;
-          n.noteexpression.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-          n.noteexpression.header.time = vstevent.sampleOffset;
-          n.noteexpression.header.size = sizeof(clap_event_note_expression);
-          n.noteexpression.note_id = vstevent.noteExpressionValue.noteId;
-          for (auto &i : _activeNotes)
-          {
-            if (i.used && i.note_id == vstevent.noteExpressionValue.noteId)
-            {
-              n.noteexpression.port_index = i.port_index;
-              n.noteexpression.key = i.key;
-              n.noteexpression.channel = i.channel;
-              n.noteexpression.value = vstevent.noteExpressionValue.value;
-              switch (vstevent.noteExpressionValue.typeId)
-              {
-                case Vst::NoteExpressionTypeIDs::kVolumeTypeID:
-                  n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_VOLUME;
-                  break;
-                case Vst::NoteExpressionTypeIDs::kPanTypeID:
-                  n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_PAN;
-                  break;
-                case Vst::NoteExpressionTypeIDs::kTuningTypeID:
-                  // VST3 has a 0...1 range; clap has a -120 ... 120 range
-                  n.noteexpression.value = (n.noteexpression.value - 0.5) * 2 * 120;
-                  n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_TUNING;
-                  break;
-                case Vst::NoteExpressionTypeIDs::kVibratoTypeID:
-                  n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_VIBRATO;
-                  break;
-                case Vst::NoteExpressionTypeIDs::kExpressionTypeID:
-                  n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_EXPRESSION;
-                  break;
-                case Vst::NoteExpressionTypeIDs::kBrightnessTypeID:
-                  n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_BRIGHTNESS;
-                  break;
-                default:
-                  continue;
-              }
-              _eventindices.push_back(_events.size());
-              _events.push_back(n);
-            }
-          }
-        }
+        break;
       }
+      case Vst::Event::kNoteOffEvent:
+      {
+        const auto &off = vstevent.noteOff;
+        if (_notesAsMidi)
+        {
+          pushInputMidi(time, flags, 0x80 | (off.channel & 0x0F), off.pitch & 0x7F,
+                        to7Bit(off.velocity));
+          break;
+        }
+
+        clap_multi_event_t n;
+        n.note.header = {sizeof(clap_event_note), time, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_OFF,
+                         flags};
+        n.note.note_id = off.noteId;
+        n.note.port_index = 0;
+        n.note.channel = off.channel;
+        n.note.key = off.pitch;
+        n.note.velocity = off.velocity;
+        pushInputEvent(n);
+        releaseActiveNotes(&n.note);
+        break;
+      }
+      case Vst::Event::kDataEvent:
+      {
+        if (vstevent.data.type != Vst::DataEvent::DataTypes::kMidiSysEx) break;  // no other types yet
+
+        clap_multi_event_t n;
+        n.sysex.header = {sizeof(clap_event_midi_sysex), time, CLAP_CORE_EVENT_SPACE_ID,
+                          CLAP_EVENT_MIDI_SYSEX, flags};
+        n.sysex.port_index = 0;
+        n.sysex.buffer = vstevent.data.bytes;
+        n.sysex.size = vstevent.data.size;
+        pushInputEvent(n);
+        break;
+      }
+      case Vst::Event::kPolyPressureEvent:
+      {
+        const auto &pp = vstevent.polyPressure;
+        if (_notesAsMidi || !_supportsPolyPressure)
+        {
+          pushInputMidi(time, flags, 0xA0 | (pp.channel & 0x0F), pp.pitch & 0x7F, to7Bit(pp.pressure));
+          break;
+        }
+
+        // The event names its key, so it does not depend on the note id. Some hosts
+        // leave a 0 there while their notes have none: only pass on an id that belongs
+        // to this key.
+        bool knownId = false;
+        if (pp.noteId != -1)
+        {
+          for (const auto &note : _activeNotes)
+          {
+            if (note.matches(pp.noteId, 0, pp.channel, pp.pitch)) knownId = true;
+          }
+        }
+
+        clap_multi_event_t n;
+        n.noteexpression.header = {sizeof(clap_event_note_expression), time, CLAP_CORE_EVENT_SPACE_ID,
+                                   CLAP_EVENT_NOTE_EXPRESSION, flags};
+        n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_PRESSURE;
+        n.noteexpression.note_id = knownId ? pp.noteId : -1;
+        n.noteexpression.port_index = 0;
+        n.noteexpression.channel = pp.channel;
+        n.noteexpression.key = pp.pitch;
+        n.noteexpression.value = pp.pressure;
+        pushInputEvent(n);
+        break;
+      }
+      case Vst::Event::kNoteExpressionValueEvent:
+      {
+        const auto &expression = vstevent.noteExpressionValue;
+        const auto *note = findActiveNote(expression.noteId);
+        if (!note) break;
+
+        clap_multi_event_t n;
+        n.noteexpression.header = {sizeof(clap_event_note_expression), time, CLAP_CORE_EVENT_SPACE_ID,
+                                   CLAP_EVENT_NOTE_EXPRESSION, flags};
+        n.noteexpression.note_id = expression.noteId;
+        n.noteexpression.port_index = note->port_index;
+        n.noteexpression.channel = note->channel;
+        n.noteexpression.key = note->key;
+        n.noteexpression.value = expression.value;
+        switch (expression.typeId)
+        {
+          case Vst::NoteExpressionTypeIDs::kVolumeTypeID:
+            // VST3: 20 * log(4 * norm), CLAP: 20 * log(x)
+            n.noteexpression.value = expression.value * 4.0;
+            n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_VOLUME;
+            break;
+          case Vst::NoteExpressionTypeIDs::kPanTypeID:
+            n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_PAN;
+            break;
+          case Vst::NoteExpressionTypeIDs::kTuningTypeID:
+            // VST3 has a 0...1 range; clap has a -120 ... 120 range
+            n.noteexpression.value = (expression.value - 0.5) * 2 * 120;
+            n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_TUNING;
+            break;
+          case Vst::NoteExpressionTypeIDs::kVibratoTypeID:
+            n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_VIBRATO;
+            break;
+          case Vst::NoteExpressionTypeIDs::kExpressionTypeID:
+            n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_EXPRESSION;
+            break;
+          case Vst::NoteExpressionTypeIDs::kBrightnessTypeID:
+            n.noteexpression.expression_id = CLAP_NOTE_EXPRESSION_BRIGHTNESS;
+            break;
+          default:
+            continue;  // with the next event
+        }
+        pushInputEvent(n);
+        break;
+      }
+      default:
+        break;
     }
   }
 }
 
 bool ProcessAdapter::enqueueOutputEvent(const clap_event_header_t *event)
 {
+  // The return value tells the plugin about an overflow only. Events that VST3 cannot
+  // carry are dropped, but accepted: pushing them again would not help.
+
+  // the types below are those of the core space, another space has its own
+  if (event->space_id != CLAP_CORE_EVENT_SPACE_ID) return true;
+
   switch (event->type)
   {
     case CLAP_EVENT_NOTE_ON:
     {
       auto nevt = reinterpret_cast<const clap_event_note *>(event);
+      if (nevt->channel < 0 || nevt->key < 0) return true;  // wildcards make no sense here
 
       Steinberg::Vst::Event oe{};
       oe.type = Steinberg::Vst::Event::kNoteOnEvent;
       oe.noteOn.channel = nevt->channel;
       oe.noteOn.pitch = nevt->key;
-      oe.noteOn.velocity = nevt->velocity;
-      oe.noteOn.length = 0;
-      oe.noteOn.tuning = 0.0f;
+      // CLAP allows velocity 0, but a host may take it for a note off
+      oe.noteOn.velocity = (std::max)(static_cast<float>(nevt->velocity), 1.f / 127.f);
       oe.noteOn.noteId = nevt->note_id;
-      oe.busIndex = 0;  // FIXME - multi-out midi still needs work
-      oe.sampleOffset = nevt->header.time;
+      if (!sendToHost(oe, *event)) return false;
 
-      if (_vstdata && _vstdata->outputEvents) _vstdata->outputEvents->addEvent(oe);
+      trackOutputNote(nevt->note_id, nevt->port_index, nevt->channel, nevt->key);
     }
       return true;
     case CLAP_EVENT_NOTE_OFF:
-    {
-      auto nevt = reinterpret_cast<const clap_event_note *>(event);
-
-      Steinberg::Vst::Event oe{};
-      oe.type = Steinberg::Vst::Event::kNoteOffEvent;
-      oe.noteOff.channel = nevt->channel;
-      oe.noteOff.pitch = nevt->key;
-      oe.noteOff.velocity = nevt->velocity;
-      oe.noteOn.length = 0;
-      oe.noteOff.tuning = 0.0f;
-      oe.noteOff.noteId = nevt->note_id;
-      oe.busIndex = 0;  // FIXME - multi-out midi still needs work
-      oe.sampleOffset = nevt->header.time;
-
-      if (_vstdata && _vstdata->outputEvents) _vstdata->outputEvents->addEvent(oe);
-    }
-      return true;
+      return sendNoteOffToHost(*reinterpret_cast<const clap_event_note *>(event));
     case CLAP_EVENT_NOTE_END:
-    case CLAP_EVENT_NOTE_CHOKE:
       removeFromActiveNotes((const clap_event_note *)(event));
       return true;
-      break;
+    case CLAP_EVENT_NOTE_CHOKE:
+      removeFromActiveNotes((const clap_event_note *)(event));
+      return sendNoteOffToHost(*reinterpret_cast<const clap_event_note *>(event));
     case CLAP_EVENT_NOTE_EXPRESSION:
-      return true;
-      break;
+      return sendPressureToHost(*reinterpret_cast<const clap_event_note_expression *>(event));
     case CLAP_EVENT_PARAM_VALUE:
     {
       auto ev = (clap_event_param_value *)event;
@@ -830,116 +829,289 @@ bool ProcessAdapter::enqueueOutputEvent(const clap_event_header_t *event)
       break;
 
     case CLAP_EVENT_MIDI:
+      return sendMidiToHost(reinterpret_cast<const clap_event_midi *>(event)->data, *event,
+                            reinterpret_cast<const clap_event_midi *>(event)->port_index);
+    case CLAP_EVENT_MIDI2:
     {
-      // VST3 has no raw MIDI output: notes become note events, the rest legacy CC events.
-      auto mevt = reinterpret_cast<const clap_event_midi *>(event);
-      const uint8_t status = mevt->data[0] & 0xF0;
-      const int16_t channel = mevt->data[0] & 0x0F;
-      const uint8_t d1 = mevt->data[1] & 0x7F, d2 = mevt->data[2] & 0x7F;
-
-      Steinberg::Vst::Event oe{};
-      oe.busIndex = 0;
-      oe.sampleOffset = mevt->header.time;
-      if (status == 0x90 && d2 > 0)
+      auto mevt = reinterpret_cast<const clap_event_midi2 *>(event);
+      uint8_t data[3] = {0, 0, 0};
+      switch (mevt->data[0] >> 28)
       {
-        oe.type = Steinberg::Vst::Event::kNoteOnEvent;
-        oe.noteOn.channel = channel;
-        oe.noteOn.pitch = d1;
-        oe.noteOn.velocity = d2 / 127.f;
-        oe.noteOn.noteId = -1;
+        case 0x1:  // system messages and
+        case 0x2:  // MIDI 1.0 channel voice have the MIDI 1.0 bytes in them
+          data[0] = (mevt->data[0] >> 16) & 0xFF;
+          data[1] = (mevt->data[0] >> 8) & 0x7F;
+          data[2] = mevt->data[0] & 0x7F;
+          break;
+        case 0x4:
+          if (!ClapWrapper::detail::shared::midi2ChannelVoiceToMidi1(mevt->data, data)) return true;
+          break;
+        default:
+          return true;
       }
-      else if (status == 0x80 || status == 0x90)
-      {
-        oe.type = Steinberg::Vst::Event::kNoteOffEvent;
-        oe.noteOff.channel = channel;
-        oe.noteOff.pitch = d1;
-        oe.noteOff.velocity = status == 0x80 ? d2 / 127.f : 0.f;
-        oe.noteOff.noteId = -1;
-      }
-      else
-      {
-        oe.type = Steinberg::Vst::Event::kLegacyMIDICCOutEvent;
-        oe.midiCCOut.channel = static_cast<Steinberg::int8>(channel);
-        switch (status)
-        {
-          case 0xB0:
-            oe.midiCCOut.controlNumber = d1;
-            oe.midiCCOut.value = d2;
-            break;
-          case 0xC0:
-            oe.midiCCOut.controlNumber = Steinberg::Vst::kCtrlProgramChange;
-            oe.midiCCOut.value = d1;
-            break;
-          case 0xD0:
-            oe.midiCCOut.controlNumber = Steinberg::Vst::kAfterTouch;
-            oe.midiCCOut.value = d1;
-            break;
-          case 0xE0:  // value is the LSB, value2 the MSB
-            oe.midiCCOut.controlNumber = Steinberg::Vst::kPitchBend;
-            oe.midiCCOut.value = d1;
-            oe.midiCCOut.value2 = d2;
-            break;
-          case 0xA0:
-            oe.midiCCOut.controlNumber = Steinberg::Vst::kCtrlPolyPressure;
-            oe.midiCCOut.value = d1;
-            oe.midiCCOut.value2 = d2;
-            break;
-          default:  // system messages have no VST3 equivalent
-            return true;
-        }
-      }
-      if (_vstdata && _vstdata->outputEvents) _vstdata->outputEvents->addEvent(oe);
+      return sendMidiToHost(data, *event, mevt->port_index);
     }
-      return true;
     case CLAP_EVENT_MIDI_SYSEX:
     {
       auto sevt = reinterpret_cast<const clap_event_midi_sysex *>(event);
       if (!sevt->buffer || sevt->size == 0 || !_vstdata || !_vstdata->outputEvents) return true;
       Steinberg::Vst::Event oe{};
-      oe.busIndex = 0;
-      oe.sampleOffset = sevt->header.time;
       oe.type = Steinberg::Vst::Event::kDataEvent;
       oe.data.type = Steinberg::Vst::DataEvent::kMidiSysEx;
       oe.data.size = sevt->size;
-      oe.data.bytes = _sysexOutBuffers.acquire(sevt->buffer, sevt->size).data();
-      _vstdata->outputEvents->addEvent(oe);
+      oe.data.bytes = _sysexOutBuffers[_sysexOutCurrent].acquire(sevt->buffer, sevt->size).data();
+      _sysexOutUsed = true;
+      return sendToHost(oe, *event);
     }
-      return true;
-    case CLAP_EVENT_MIDI2:
-      return true;
-      break;
     default:
-      break;
+      return true;
   }
-  return false;
 }
 
+bool ProcessAdapter::sendToHost(Steinberg::Vst::Event &event, const clap_event_header_t &source)
+{
+  if (!_vstdata || !_vstdata->outputEvents) return true;
+
+  event.busIndex = 0;  // FIXME - multi-out midi still needs work
+  const auto last = static_cast<uint32_t>(std::max<int32>(_vstdata->numSamples - 1, 0));
+  event.sampleOffset = static_cast<int32>((std::min)(source.time, last));
+  event.flags = (source.flags & CLAP_EVENT_IS_LIVE) ? Steinberg::Vst::Event::kIsLive : 0;
+  return _vstdata->outputEvents->addEvent(event) == kResultOk;
+}
+
+// VST3 has no raw MIDI output: notes become note events, the rest legacy CC events.
+bool ProcessAdapter::sendMidiToHost(const uint8_t data[3], const clap_event_header_t &source,
+                                    int16_t port)
+{
+  const uint8_t status = data[0] & 0xF0;
+  const int16_t channel = data[0] & 0x0F;
+  const uint8_t d1 = data[1] & 0x7F, d2 = data[2] & 0x7F;
+
+  Steinberg::Vst::Event oe{};
+  if (status == 0x90 && d2 > 0)
+  {
+    oe.type = Steinberg::Vst::Event::kNoteOnEvent;
+    oe.noteOn.channel = channel;
+    oe.noteOn.pitch = d1;
+    oe.noteOn.velocity = d2 / 127.f;
+    oe.noteOn.noteId = -1;
+  }
+  else if (status == 0x80 || status == 0x90)
+  {
+    oe.type = Steinberg::Vst::Event::kNoteOffEvent;
+    oe.noteOff.channel = channel;
+    oe.noteOff.pitch = d1;
+    oe.noteOff.velocity = status == 0x80 ? d2 / 127.f : 0.f;
+    oe.noteOff.noteId = -1;
+  }
+  else
+  {
+    oe.type = Steinberg::Vst::Event::kLegacyMIDICCOutEvent;
+    oe.midiCCOut.channel = static_cast<Steinberg::int8>(channel);
+    switch (status)
+    {
+      case 0xB0:
+        oe.midiCCOut.controlNumber = d1;
+        oe.midiCCOut.value = d2;
+        break;
+      case 0xC0:
+        oe.midiCCOut.controlNumber = Steinberg::Vst::kCtrlProgramChange;
+        oe.midiCCOut.value = d1;
+        break;
+      case 0xD0:
+        oe.midiCCOut.controlNumber = Steinberg::Vst::kAfterTouch;
+        oe.midiCCOut.value = d1;
+        break;
+      case 0xE0:  // value is the LSB, value2 the MSB
+        oe.midiCCOut.controlNumber = Steinberg::Vst::kPitchBend;
+        oe.midiCCOut.value = d1;
+        oe.midiCCOut.value2 = d2;
+        break;
+      case 0xA0:
+        oe.midiCCOut.controlNumber = Steinberg::Vst::kCtrlPolyPressure;
+        oe.midiCCOut.value = d1;
+        oe.midiCCOut.value2 = d2;
+        break;
+      default:
+        // of the system messages, only the MTC quarter frame is passed on
+        if (data[0] != 0xF1) return true;
+        oe.midiCCOut.channel = 0;
+        oe.midiCCOut.controlNumber = Steinberg::Vst::kCtrlQuarterFrame;
+        oe.midiCCOut.value = d1;
+        break;
+    }
+  }
+  if (!sendToHost(oe, source)) return false;
+
+  if (oe.type == Steinberg::Vst::Event::kNoteOnEvent)
+  {
+    trackOutputNote(-1, port, channel, d1);
+  }
+  else if (oe.type == Steinberg::Vst::Event::kNoteOffEvent)
+  {
+    _outputNotes.erase(std::remove_if(_outputNotes.begin(), _outputNotes.end(), [&](const ActiveNote &n)
+                                      { return n.matches(-1, port, channel, d1); }),
+                       _outputNotes.end());
+  }
+  return true;
+}
+
+// Remembers a note the host got, for wildcards and chokes. Bounded, so that a plugin
+// that never ends its notes does not make this allocate.
+void ProcessAdapter::trackOutputNote(int32_t noteId, int16_t port, int16_t channel, int16_t key)
+{
+  if (!_vstdata || !_vstdata->outputEvents) return;
+  for (const auto &n : _outputNotes)
+  {
+    if (n.note_id == noteId && n.port_index == port && n.channel == channel && n.key == key) return;
+  }
+  if (_outputNotes.size() < _outputNotes.capacity())
+    _outputNotes.push_back(ActiveNote{true, false, noteId, port, channel, key, 0});
+}
+
+// A note off, or a choke, which VST3 does not have. Ends every note it matches, so that
+// a wildcard reaches the host as the notes it stands for.
+bool ProcessAdapter::sendNoteOffToHost(const clap_event_note &note)
+{
+  // nothing reaches the host in this block, so the notes are still to be ended
+  if (!_vstdata || !_vstdata->outputEvents) return true;
+
+  const bool choke = note.header.type == CLAP_EVENT_NOTE_CHOKE;
+
+  Steinberg::Vst::Event oe{};
+  oe.type = Steinberg::Vst::Event::kNoteOffEvent;
+  oe.noteOff.velocity = choke ? 0.f : static_cast<float>(note.velocity);
+
+  bool found = false;
+  for (auto it = _outputNotes.begin(); it != _outputNotes.end();)
+  {
+    if (!it->matches(note.note_id, note.port_index, note.channel, note.key))
+    {
+      ++it;
+      continue;
+    }
+    found = true;
+    oe.noteOff.channel = it->channel;
+    oe.noteOff.pitch = it->key;
+    oe.noteOff.noteId = it->note_id;
+    // what was refused stays in the list, the plugin can try again
+    if (!sendToHost(oe, note.header)) return false;
+    it = _outputNotes.erase(it);
+  }
+
+  // not one of ours, but it names a note: the host may know it
+  if (!found && note.channel >= 0 && note.key >= 0)
+  {
+    oe.noteOff.channel = note.channel;
+    oe.noteOff.pitch = note.key;
+    oe.noteOff.noteId = note.note_id;
+    return sendToHost(oe, note.header);
+  }
+  return true;
+}
+
+// Pressure is the one note expression a VST3 plugin can send as an event of its own.
+bool ProcessAdapter::sendPressureToHost(const clap_event_note_expression &expression)
+{
+  if (expression.expression_id != CLAP_NOTE_EXPRESSION_PRESSURE) return true;
+
+  auto channel = expression.channel;
+  auto key = expression.key;
+  if (expression.note_id != -1 && (channel < 0 || key < 0))
+  {
+    for (const auto &note : _outputNotes)
+    {
+      if (note.matches(expression.note_id, expression.port_index, channel, key))
+      {
+        channel = note.channel;
+        key = note.key;
+        break;
+      }
+    }
+  }
+  if (channel < 0) return true;
+  if (key < 0)
+  {
+    const uint8_t data[3] = {static_cast<uint8_t>(0xD0 | (channel & 0x0F)), to7Bit(expression.value), 0};
+    return sendMidiToHost(data, expression.header, expression.port_index);
+  }
+
+  Steinberg::Vst::Event oe{};
+  oe.type = Steinberg::Vst::Event::kPolyPressureEvent;
+  oe.polyPressure.channel = channel;
+  oe.polyPressure.pitch = key;
+  oe.polyPressure.pressure = static_cast<float>(std::clamp(expression.value, 0.0, 1.0));
+  oe.polyPressure.noteId = expression.note_id;
+  return sendToHost(oe, expression.header);
+}
+
+const ProcessAdapter::ActiveNote *ProcessAdapter::findActiveNote(int32_t noteId) const
+{
+  const ActiveNote *latest = nullptr;
+  for (const auto &i : _activeNotes)
+  {
+    if (i.used && i.note_id == noteId && (!latest || i.order > latest->order)) latest = &i;
+  }
+  return latest;
+}
+
+// A plugin may never send NOTE_END. So a note takes the slot of an earlier one with the
+// same identity, then a free one, and once the reserved ones are used up that of the
+// note that was released first. The list only grows for notes that are really held.
 void ProcessAdapter::addToActiveNotes(const clap_event_note *note)
 {
+  ActiveNote *slot = nullptr;
+  ActiveNote *unused = nullptr;
+  ActiveNote *oldestReleased = nullptr;
   for (auto &i : _activeNotes)
   {
     if (!i.used)
     {
-      i.note_id = note->note_id;
-      i.port_index = note->port_index;
-      i.channel = note->channel;
-      i.key = note->key;
-      i.used = true;
-      return;
+      unused = &i;
+    }
+    else if (i.note_id == note->note_id &&
+             (i.note_id != -1 || (i.channel == note->channel && i.key == note->key)))
+    {
+      slot = &i;
+      break;
+    }
+    else if (i.released && (!oldestReleased || i.order < oldestReleased->order))
+    {
+      oldestReleased = &i;
     }
   }
-  _activeNotes.emplace_back(ActiveNote{true, note->note_id, note->port_index, note->channel, note->key});
+  if (!slot) slot = unused;
+  if (!slot && _activeNotes.size() == _activeNotes.capacity()) slot = oldestReleased;
+
+  const ActiveNote entry{true,          false,     note->note_id,     note->port_index,
+                         note->channel, note->key, ++_activeNoteOrder};
+  if (slot)
+    *slot = entry;
+  else
+    _activeNotes.push_back(entry);
+}
+
+void ProcessAdapter::releaseActiveNotes(const clap_event_note *note)
+{
+  for (auto &i : _activeNotes)
+  {
+    if (i.matches(note->note_id, note->port_index, note->channel, note->key)) i.released = true;
+  }
 }
 
 void ProcessAdapter::removeFromActiveNotes(const clap_event_note *note)
 {
+  const auto matches = [&](const ActiveNote &i)
+  { return i.matches(note->note_id, note->port_index, note->channel, note->key); };
+
+  // A NOTE_END without an id may come from the tail of a released note while the same
+  // key is held again. The released note is the one that ended then.
+  const bool releasedOnly = note->header.type == CLAP_EVENT_NOTE_END && note->note_id == -1 &&
+                            std::any_of(_activeNotes.begin(), _activeNotes.end(),
+                                        [&](const ActiveNote &i) { return i.released && matches(i); });
   for (auto &i : _activeNotes)
   {
-    if (i.used && i.port_index == note->port_index && i.channel == note->channel &&
-        i.note_id == note->note_id)
-    {
-      i.used = false;
-    }
+    if (matches(i) && (i.released || !releasedOnly)) i.used = false;
   }
 }
 

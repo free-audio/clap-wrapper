@@ -277,6 +277,12 @@ jobs:
         run: |
           find build -name "ClapFirst*" -print
 
+      - name: Run VST3 MIDI tests
+        shell: bash
+        run: |
+          cmake --build ./build --config Debug --target vst3-midi-tests
+          ctest --test-dir ./build -C Debug -R vst3-midi --no-tests=error --output-on-failure
+
       - name: Build VST3 validator
         if: ${{ matrix.run_validator}}
         shell: bash

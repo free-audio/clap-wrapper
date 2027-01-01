@@ -25,6 +25,7 @@
 
 #include <clap/ext/params.h>
 #include <public.sdk/source/vst/vstparameters.h>
+#include <algorithm>
 #include <functional>
 #include <cmath>
 
@@ -61,7 +62,11 @@ class Vst3Parameter : public Steinberg::Vst::Parameter
   {
     if (info.stepCount > 0)
     {
-      return (vst3value * info.stepCount) + min_value;
+      // A step does not always survive the way through the normalized value (1/49
+      // times 49 is below 1, and some hosts scale in float), and CLAP plugins
+      // truncate stepped values - so this has to land exactly on the step.
+      const auto step = std::round(vst3value * info.stepCount);
+      return std::clamp(step, 0.0, static_cast<double>(info.stepCount)) + min_value;
     }
     return (vst3value * (max_value - min_value)) + min_value;
   }

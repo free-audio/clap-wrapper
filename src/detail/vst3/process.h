@@ -29,6 +29,8 @@
 #pragma GCC diagnostic pop
 #endif
 
+#include <array>
+#include <atomic>
 #include <vector>
 #include <memory>
 
@@ -70,9 +72,15 @@ class ProcessAdapter
                        Steinberg::Vst::ParameterContainer &params,
                        Steinberg::Vst::IComponentHandler *componenthandler, IAutomation *automation,
                        std::vector<clap_id> &gesturedParameters, bool enablePolyPressure,
-                       bool supportsTuningNoteExpression);
+                       bool supportsTuningNoteExpression, uint32_t inputDialects,
+                       uint32_t preferredInputDialect);
   void process(Steinberg::Vst::ProcessData &data);
   void flush();
+  // Forget all notes, in and out, when the next block starts. Any thread.
+  void requestNoteReset()
+  {
+    _noteResetRequested = true;
+  }
   void processOutputParams(Steinberg::Vst::ProcessData &data);
   void activateAudioBus(Steinberg::Vst::BusDirection dir, Steinberg::int32 index,
                         Steinberg::TBool state);
@@ -89,8 +97,22 @@ class ProcessAdapter
   void sortEventIndices();
   void processInputEvents(Steinberg::Vst::IEventList *eventlist);
 
+  // the position of a host event, limited to the current block
+  uint32_t inputTime(Steinberg::int32 sampleOffset) const;
+  void pushInputEvent(const clap_multi_event_t &event);
+  void pushInputMidi(uint32_t time, uint32_t flags, uint8_t status, uint8_t data1, uint8_t data2);
+
   bool enqueueOutputEvent(const clap_event_header_t *event);
+  // Hands an event to the host, at the time and with the flags of the CLAP event
+  // it was made from. Returns false only if the host's list refused it.
+  bool sendToHost(Steinberg::Vst::Event &event, const clap_event_header_t &source);
+  bool sendMidiToHost(const uint8_t data[3], const clap_event_header_t &source, int16_t port);
+  bool sendNoteOffToHost(const clap_event_note &note);
+  void trackOutputNote(int32_t noteId, int16_t port, int16_t channel, int16_t key);
+  bool sendPressureToHost(const clap_event_note_expression &expression);
+
   void addToActiveNotes(const clap_event_note *note);
+  void releaseActiveNotes(const clap_event_note *note);
   void removeFromActiveNotes(const clap_event_note *note);
 
   // the plugin
@@ -110,12 +132,31 @@ class ProcessAdapter
   struct ActiveNote
   {
     bool used = false;
-    int32_t note_id;  // -1 if unspecified, otherwise >=0
+    bool released = false;  // got its note off, so the slot may be reused if there is no other
+    int32_t note_id;        // -1 if unspecified, otherwise >=0
     int16_t port_index;
-    int16_t channel;  // 0..15
-    int16_t key;      // 0..127
+    int16_t channel;     // 0..15
+    int16_t key;         // 0..127
+    uint64_t order = 0;  // counts up with each note on
+
+    // CLAP's rule: -1 in the event matches everything
+    bool matches(int32_t id, int16_t port, int16_t ch, int16_t k) const
+    {
+      return used && (id == -1 || id == note_id) && (port == -1 || port == port_index) &&
+             (ch == -1 || ch == channel) && (k == -1 || k == key);
+    }
   };
+  // the latest note with this id, or nullptr
+  const ActiveNote *findActiveNote(int32_t noteId) const;
+
   std::vector<ActiveNote> _activeNotes;
+  uint64_t _activeNoteOrder = 0;
+
+  // Notes the plugin has sent to the host and not yet ended. VST3 has neither
+  // wildcards nor a choke, so those have to become one note off per note.
+  std::vector<ActiveNote> _outputNotes;
+
+  std::atomic<bool> _noteResetRequested{false};
 
   std::unique_ptr<clap_audio_buffer_t[]> _input_ports;
   std::unique_ptr<clap_audio_buffer_t[]> _output_ports;
@@ -133,11 +174,16 @@ class ProcessAdapter
   std::vector<clap_multi_event_t> _events;
   std::vector<size_t> _eventindices;
 
-  // owns output SysEx payloads: the host reads them after process() returns
-  ClapWrapper::detail::shared::SysExBufferPool _sysexOutBuffers;
+  // Own the output SysEx payloads: the host reads them after process() returns, and
+  // VST3 does not say for how long. The pools take turns, so a payload is kept until
+  // the second block with SysEx after its own.
+  std::array<ClapWrapper::detail::shared::SysExBufferPool, 2> _sysexOutBuffers;
+  size_t _sysexOutCurrent = 0;
+  bool _sysexOutUsed = false;
 
   bool _supportsPolyPressure = false;
   bool _supportsTuningNoteExpression = false;
+  bool _notesAsMidi = false;  // the note port prefers MIDI, or takes nothing else
 };
 
 }  // namespace Clap
